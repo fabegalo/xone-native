@@ -3816,6 +3816,86 @@ int main(int argc, char** argv) {
                     free_memory(storage,attributes);
                 }
             }
+            {
+                // Reference 1401cb030: native 1D texture, MipLevels 0 means the full chain, initial data per subresource.
+                using Create1D=HRESULT(STDMETHODCALLTYPE*)(void*,const D3D11_TEXTURE1D_DESC*,const D3D11_SUBRESOURCE_DATA*,void**);
+                const auto create_1d=reinterpret_cast<Create1D>(vt(device)[4]);
+                D3D11_TEXTURE1D_DESC line{16,0,2,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE,0,0};
+                std::vector<std::vector<UINT32>> texels;std::vector<D3D11_SUBRESOURCE_DATA> line_initial;
+                for(UINT slice=0;slice<2;++slice) for(UINT mip=0;mip<5;++mip) {
+                    texels.emplace_back(16u>>mip);
+                    for(UINT x=0;x<texels.back().size();++x)texels.back()[x]=0x01000000u*slice+0x10000u*mip+x;
+                }
+                for(auto& level:texels)line_initial.push_back({level.data(),UINT(level.size()*4),0});
+                void* line_texture=nullptr;
+                check(create_1d(device,&line,line_initial.data(),nullptr)==S_FALSE,"1D validation without output acquires nothing");
+                auto rejected=line;rejected.Usage=D3D11_USAGE_DYNAMIC;
+                check(create_1d(device,&rejected,nullptr,&line_texture)==DXGI_ERROR_UNSUPPORTED && !line_texture,"1D refuses CPU-mapped usage like the reference");
+                rejected=line;rejected.MiscFlags=D3D11_RESOURCE_MISC_TEXTURECUBE;
+                check(create_1d(device,&rejected,nullptr,&line_texture)==DXGI_ERROR_UNSUPPORTED && !line_texture,"1D refuses misc flags outside the reference mask");
+                rejected=line;rejected.ArraySize=0;
+                check(create_1d(device,&rejected,nullptr,&line_texture)==E_INVALIDARG,"1D rejects an empty array");
+                check(create_1d(device,&line,line_initial.data(),&line_texture)==S_OK && line_texture,"1D creates a native texture with initial data");
+                if(line_texture) {
+                    struct { D3D11_TEXTURE1D_DESC desc{}; UINT guard=0xaabbccdd; } result;
+                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,D3D11_TEXTURE1D_DESC*)>(vt(line_texture)[12])(line_texture,&result.desc);
+                    auto expected=line;expected.MipLevels=5;
+                    check(!std::memcmp(&result.desc,&expected,sizeof expected) && result.guard==0xaabbccdd,"1D GetDesc returns the 32-byte desc with the full mip chain");
+                    D3D11_RESOURCE_DIMENSION type{};
+                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,D3D11_RESOURCE_DIMENSION*)>(vt(line_texture)[8])(line_texture,&type);
+                    void* typed=nullptr;
+                    check(type==D3D11_RESOURCE_DIMENSION_TEXTURE1D &&
+                        reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,REFIID,void**)>(vt(line_texture)[0])(line_texture,__uuidof(ID3D11Texture1D),&typed)==S_OK && typed==line_texture,
+                        "1D texture reports its dimension and interface");
+                    if(typed)reinterpret_cast<Count>(vt(typed)[2])(typed);
+                    using CreateSrv=HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**);
+                    void* line_view=nullptr;
+                    check(reinterpret_cast<CreateSrv>(vt(device)[7])(device,line_texture,nullptr,&line_view)==S_OK && line_view,"default 1D SRV is created natively");
+                    if(line_view) {
+                        struct { D3D11_SHADER_RESOURCE_VIEW_DESC desc{}; UINT guard=0xaabbccdd; } view_desc;
+                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,D3D11_SHADER_RESOURCE_VIEW_DESC*)>(vt(line_view)[9])(line_view,&view_desc.desc);
+                        check(view_desc.desc.ViewDimension==D3D11_SRV_DIMENSION_TEXTURE1DARRAY && view_desc.desc.Texture1DArray.MipLevels==5 &&
+                            view_desc.desc.Texture1DArray.ArraySize==2 && view_desc.guard==0xaabbccdd,"default 1D SRV covers every mip and slice");
+                        void* storage=nullptr;std::memcpy(&storage,static_cast<const unsigned char*>(line_view)+80,sizeof storage);
+                        bool packed=storage!=nullptr;SIZE_T at=0;
+                        for(const auto& level:texels){packed=packed && !std::memcmp(static_cast<unsigned char*>(storage)+at,level.data(),level.size()*4);at+=level.size()*4;}
+                        check(packed,"1D initial data fills each subresource in order");
+                        reinterpret_cast<Count>(vt(line_view)[2])(line_view);
+                    }
+                    D3D11_SHADER_RESOURCE_VIEW_DESC slice{};slice.Format=line.Format;slice.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE1DARRAY;
+                    slice.Texture1DArray={0,5,1,2};
+                    check(reinterpret_cast<CreateSrv>(vt(device)[7])(device,line_texture,&slice,&line_view)==E_INVALIDARG,"1D SRV rejects slices outside the array");
+                    reinterpret_cast<Count>(vt(line_texture)[2])(line_texture);
+                }
+            }
+            {
+                // Shapes FH2 creates after the menu: a typeless RT/UAV atlas and a BC6H array (native formats, 1401ca160).
+                using CreateSrv=HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**);
+                using CreateRtv=HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_RENDER_TARGET_VIEW_DESC*,void**);using Create2D=HRESULT(STDMETHODCALLTYPE*)(void*,const Desc*,const D3D11_SUBRESOURCE_DATA*,void**);
+                Desc atlas{};atlas.standard={64,64,1,1,DXGI_FORMAT_R8G8B8A8_TYPELESS,{1,0},D3D11_USAGE_DEFAULT,
+                    D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET|D3D11_BIND_UNORDERED_ACCESS,0,0};
+                void* atlas_texture=nullptr;
+                check(reinterpret_cast<Create2D>(vt(device)[5])(device,&atlas,nullptr,&atlas_texture)==S_OK && atlas_texture,
+                    "typeless RGBA8 render/UAV texture is created");
+                if(atlas_texture) {
+                    D3D11_SHADER_RESOURCE_VIEW_DESC srgb{};srgb.Format=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;srgb.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;srgb.Texture2D.MipLevels=1;
+                    D3D11_RENDER_TARGET_VIEW_DESC unorm{};unorm.Format=DXGI_FORMAT_R8G8B8A8_UNORM;unorm.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE2D;
+                    void* srv=nullptr;void* rtv=nullptr;void* untyped=nullptr;
+                    check(reinterpret_cast<CreateSrv>(vt(device)[7])(device,atlas_texture,&srgb,&srv)==S_OK && srv &&
+                        reinterpret_cast<CreateRtv>(vt(device)[9])(device,atlas_texture,&unorm,&rtv)==S_OK && rtv,
+                        "typeless RGBA8 exposes typed sRGB SRV and UNORM RTV views");
+                    check(reinterpret_cast<CreateSrv>(vt(device)[7])(device,atlas_texture,nullptr,&untyped)!=S_OK && !untyped,
+                        "a typeless RGBA8 view still needs a typed format");
+                    if(srv)reinterpret_cast<Count>(vt(srv)[2])(srv);
+                    if(rtv)reinterpret_cast<Count>(vt(rtv)[2])(rtv);
+                    reinterpret_cast<Count>(vt(atlas_texture)[2])(atlas_texture);
+                }
+                Desc hdr{};hdr.standard={64,64,1,3,DXGI_FORMAT_BC6H_SF16,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE,0,0};
+                void* hdr_texture=nullptr;
+                check(reinterpret_cast<Create2D>(vt(device)[5])(device,&hdr,nullptr,&hdr_texture)==S_OK && hdr_texture,
+                    "BC6H array is created with its native block format");
+                if(hdr_texture)reinterpret_cast<Count>(vt(hdr_texture)[2])(hdr_texture);
+            }
             struct VolumeDesc { D3D11_TEXTURE3D_DESC standard; std::array<UINT, 2> extension{}; } volume_desc{};
             static_assert(sizeof(VolumeDesc) == 44);
             volume_desc.standard = {16, 16, 16, 1, DXGI_FORMAT_R10G10B10A2_UNORM, D3D11_USAGE_DEFAULT,

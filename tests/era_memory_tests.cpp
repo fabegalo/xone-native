@@ -2001,6 +2001,92 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         release(canonical,attributes);
     }
     {
+        // CreateTexture1D (reference 1401cb030) keeps a native TEXTURE1D resident through the same
+        // upload/publication path as 2D textures.
+        auto* canonical=static_cast<BYTE*>(allocate(65536,attributes));
+        if(!canonical)return 1;
+        for(UINT i=0;i<32;++i)canonical[i]=BYTE(i*7+1);
+        auto context=std::make_shared<LinearTextureFixture>();context->height=1;
+        TitleTextureLayout line;
+        line.bytes=32;line.alignment=16;line.context=context;line.copy=linear_texture_copy;line.demand_coherence=true;
+        line.resource_desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE1D;line.resource_desc.Width=8;line.resource_desc.Height=1;
+        line.resource_desc.DepthOrArraySize=line.resource_desc.MipLevels=1;line.resource_desc.SampleDesc.Count=1;
+        line.resource_desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+        TitleGpuResource texture;
+        check(acquire_title_gpu_texture(canonical,line,device.Get(),texture)==S_OK && texture.resource &&
+            texture.resource->GetDesc().Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D,"1D layouts acquire a native TEXTURE1D resource");
+        if(!texture.resource)return 1;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+        device->GetCopyableFootprints(&line.resource_desc,0,1,0,&footprint,nullptr,nullptr,nullptr);
+        UINT64 value=fence->GetCompletedValue()+1;
+        const auto submit=[&]() {
+            if(FAILED(end_title_gpu_texture(texture,list.Get())) || FAILED(list->Close()))return false;
+            queue->ExecuteCommandLists(1,lists);
+            HANDLE ready=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!ready)return false;
+            const UINT64 signal=value++;HRESULT result=queue->Signal(fence.Get(),signal);
+            if(SUCCEEDED(result))result=fence->SetEventOnCompletion(signal,ready);
+            const bool done=SUCCEEDED(result) && WaitForSingleObject(ready,3000)==WAIT_OBJECT_0;CloseHandle(ready);
+            return done && complete_title_gpu_resource(texture,fence.Get(),signal)==S_OK;
+        };
+        D3D12_TEXTURE_COPY_LOCATION image{},bytes{};
+        image.pResource=texture.resource;image.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        bytes.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;bytes.PlacedFootprint=footprint;
+        bytes.pResource=readback.Get();
+        if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
+            begin_title_gpu_texture(texture,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false,nullptr,true)!=S_OK)return 1;
+        list->CopyTextureRegion(&bytes,0,0,0,&image,nullptr);
+        void* mapped=nullptr;
+        if(!submit() || FAILED(readback->Map(0,nullptr,&mapped)))return 1;
+        check(!std::memcmp(mapped,canonical,32) && context->uploads==1,"1D canonical texels reach the native resource");
+        readback->Unmap(0,nullptr);
+        if(FAILED(upload->Map(0,nullptr,&mapped)))return 1;
+        std::memset(mapped,0xc3,32);upload->Unmap(0,nullptr);
+        bytes.pResource=upload.Get();
+        if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
+            begin_title_gpu_texture(texture,list.Get(),D3D12_RESOURCE_STATE_COPY_DEST)!=S_OK)return 1;
+        list->CopyTextureRegion(&image,0,0,0,&bytes,nullptr);
+        if(!submit())return 1;
+        check(context->publications==0 && *static_cast<volatile BYTE*>(canonical+31)==0xc3 && context->publications==1,
+            "1D GPU writes publish to canonical bytes on CPU access");
+        // Titles pack small images into one DDR page (FH2 luminance chain). A neighbour in disjoint
+        // bytes keeps its own native image; only CPU access publishes the pending writer.
+        for(UINT i=0;i<32;++i)canonical[256+i]=BYTE(0x90+i); // Before the GPU write: CPU stores publish sealed pages.
+        if(FAILED(upload->Map(0,nullptr,&mapped)))return 1;
+        std::memset(mapped,0x5e,32);upload->Unmap(0,nullptr);
+        if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
+            begin_title_gpu_texture(texture,list.Get(),D3D12_RESOURCE_STATE_COPY_DEST)!=S_OK)return 1;
+        list->CopyTextureRegion(&image,0,0,0,&bytes,nullptr);
+        if(!submit())return 1;
+        auto neighbour_context=std::make_shared<LinearTextureFixture>();neighbour_context->height=1;
+        auto neighbour_line=line;neighbour_line.context=neighbour_context;
+        TitleGpuResource neighbour;
+        check(acquire_title_gpu_texture(canonical+256,neighbour_line,device.Get(),neighbour)==S_OK && neighbour.resource,
+            "a second 1D image binds disjoint bytes of the same page");
+        if(!neighbour.resource)return 1;
+        image.pResource=neighbour.resource;bytes.pResource=readback.Get();
+        if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
+            begin_title_gpu_texture(neighbour,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false,nullptr,true)!=S_OK)return 1;
+        list->CopyTextureRegion(&bytes,0,0,0,&image,nullptr);
+        if(FAILED(end_title_gpu_texture(neighbour,list.Get())) || FAILED(list->Close()))return 1;
+        queue->ExecuteCommandLists(1,lists);
+        {
+            HANDLE ready=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!ready)return 1;
+            const UINT64 signal=value++;HRESULT result=queue->Signal(fence.Get(),signal);
+            if(SUCCEEDED(result))result=fence->SetEventOnCompletion(signal,ready);
+            const bool done=SUCCEEDED(result) && WaitForSingleObject(ready,3000)==WAIT_OBJECT_0;CloseHandle(ready);
+            if(!done || complete_title_gpu_resource(neighbour,fence.Get(),signal)!=S_OK)return 1;
+        }
+        if(FAILED(readback->Map(0,nullptr,&mapped)))return 1;
+        check(context->publications==1 && neighbour_context->uploads==1 && !std::memcmp(mapped,canonical+256,32),
+            "a byte-disjoint neighbour on a shared page uploads its own bytes without publishing the pending writer");
+        readback->Unmap(0,nullptr);
+        check(*static_cast<volatile BYTE*>(canonical)==0x5e && context->publications==2 && canonical[256]==0x90 && canonical[287]==0xaf,
+            "CPU access still publishes the pending writer page-wide and keeps the neighbour's bytes");
+        if(FAILED(release_title_gpu_resource(neighbour,fence.Get(),value-1)))return 1;
+        if(FAILED(release_title_gpu_resource(texture,fence.Get(),value-1)))return 1;
+        release(canonical,attributes);
+    }
+    {
         auto* canonical=static_cast<BYTE*>(allocate(65536,attributes));
         if(!canonical)return 1;
         std::memset(canonical,0xa7,64);
@@ -2053,6 +2139,39 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             "queued native buffer copies consume immutable snapshots and preserve later CPU writes");
         readback->Unmap(0,nullptr);leases[0].reset();leases[1].reset();
         check(callback_frees==1 && lifetime.expired(),"the original allocation callback runs exactly once after all queued fences retire");
+    }
+    {
+        // Titles recreate transient buffers every frame; a retired native buffer is recycled for the
+        // next window of the same size and still receives that window's canonical bytes.
+        auto* first_bytes=static_cast<BYTE*>(allocate(65536,attributes));
+        auto* second_bytes=static_cast<BYTE*>(allocate(65536,attributes));
+        if(!first_bytes || !second_bytes)return 1;
+        std::memset(first_bytes,0x3b,64);std::memset(second_bytes,0xd4,64);
+        UINT64 value=fence->GetCompletedValue()+1;
+        const auto read=[&](TitleGpuResource& buffer) {
+            if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
+                begin_title_gpu_buffer(buffer,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true,nullptr)!=S_OK)return false;
+            list->CopyBufferRegion(readback.Get(),0,buffer.resource,0,64);
+            if(FAILED(end_title_gpu_buffer(buffer,list.Get())) || FAILED(list->Close()))return false;
+            queue->ExecuteCommandLists(1,lists);
+            HANDLE ready=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!ready)return false;
+            const UINT64 signal=value++;HRESULT result=queue->Signal(fence.Get(),signal);
+            if(SUCCEEDED(result))result=fence->SetEventOnCompletion(signal,ready);
+            const bool done=SUCCEEDED(result) && WaitForSingleObject(ready,3000)==WAIT_OBJECT_0;CloseHandle(ready);
+            return done && complete_title_gpu_resource(buffer,fence.Get(),signal)==S_OK;
+        };
+        TitleGpuResource first,second;
+        if(acquire_title_gpu_buffer(first_bytes,64,device.Get(),first,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK || !read(first))return 1;
+        ID3D12Resource* const retired=first.resource;
+        if(release_title_gpu_resource(first,fence.Get(),value-1)!=S_OK ||
+            acquire_title_gpu_buffer(second_bytes,64,device.Get(),second,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK || !read(second))return 1;
+        void* mapped=nullptr;if(FAILED(readback->Map(0,nullptr,&mapped)))return 1;
+        check(second.resource==retired,"a retired native buffer is recycled for the next window of its size");
+        check(std::all_of(static_cast<BYTE*>(mapped),static_cast<BYTE*>(mapped)+64,[](BYTE b){return b==0xd4;}),
+            "a recycled native buffer is refreshed with the new window's canonical bytes");
+        readback->Unmap(0,nullptr);
+        if(release_title_gpu_resource(second,fence.Get(),value-1)!=S_OK)return 1;
+        release(first_bytes,attributes);release(second_bytes,attributes);
     }
     {
         auto context=std::make_shared<LinearTextureFixture>();context->width=32;context->height=96;

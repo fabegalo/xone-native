@@ -98,4 +98,6 @@ HRESULT map_title_gpu_resource(TitleGpuResource& buffer, void** address, bool wa
 HRESULT unmap_title_gpu_resource(TitleGpuResource& buffer);
 // E_PENDING preserves the pin; a logical retained_owner may hand off to an existing queued lease.
 HRESULT release_title_gpu_resource(TitleGpuResource& buffer, ID3D12Fence* fence, UINT64 value,bool retained_owner=false);
+// Drops recycled buffer/upload resources of a native device after its queue has retired.
+void forget_title_gpu_pools(ID3D12Device* device);
 }

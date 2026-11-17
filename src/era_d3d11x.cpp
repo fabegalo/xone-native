@@ -158,6 +158,8 @@ struct Device : GraphicsObject {
     struct TimingWindow {
         UINT64 draws=0;
         LONGLONG draw=0,refresh=0,prepare=0,pipeline=0,bindings=0,record=0,ingress=0,wait=0,canonical=0,present=0,compute=0,clear=0,copy=0;
+        // Draw resource ingress by [buffer, texture] x [<0.1, <1, <5, >=5 ms].
+        std::array<std::array<UINT64,4>,2> ingress_count{};std::array<std::array<LONGLONG,4>,2> ingress_time{};
     } timing;
 };
 struct alignas(64) Context : GraphicsObject {
@@ -337,6 +339,8 @@ struct alignas(16) Texture : GraphicsObject {
     LegacyTexture2DDesc desc{};
     LegacyTexture3DDesc volume_desc{};
     bool volume = false;
+    bool texture1d = false; // Reference 1401cb030 object type 0x10; desc mirrors it as a one-row 2D desc.
+    D3D11_TEXTURE1D_DESC texture1d_desc{};
     UINT creation_misc_flags = 0;
     UINT64 allocation_attributes = 0; // Zero for borrowed placement storage.
     void* canonical = nullptr; // Borrowed placement memory; the registry pins its backing.
@@ -769,7 +773,7 @@ ULONG STDMETHODCALLTYPE device_release(Device* self) {
         }
         for (auto& engine : self->dma) engine.reset();
         if (self->queue) self->queue->Release();
-        if (self->d3d12) self->d3d12->Release();
+        if (self->d3d12) {forget_title_gpu_pools(self->d3d12);self->d3d12->Release();}
         delete self->immediate;
         delete self;
     }
@@ -1612,7 +1616,7 @@ Texture::~Texture() {
 
 HRESULT STDMETHODCALLTYPE texture_query(Texture* self, REFIID iid, void** out) {
     return query(self, iid, out, {iid_unknown, iid_graphics_unknown, iid_device_child, iid_resource,
-        self->volume ? __uuidof(ID3D11Texture3D) : __uuidof(ID3D11Texture2D)});
+        self->volume ? __uuidof(ID3D11Texture3D) : self->texture1d ? __uuidof(ID3D11Texture1D) : __uuidof(ID3D11Texture2D)});
 }
 ULONG STDMETHODCALLTYPE texture_add_ref(Texture* self) { return add_ref(self); }
 ULONG STDMETHODCALLTYPE texture_release(Texture* self) {
@@ -1622,12 +1626,13 @@ ULONG STDMETHODCALLTYPE texture_release(Texture* self) {
 }
 void STDMETHODCALLTYPE texture_get_device(Texture* self, void** out) { if (out) { add_ref(self->device); *out = self->device; } }
 void STDMETHODCALLTYPE texture_get_type(Texture* self, D3D11_RESOURCE_DIMENSION* out) {
-    if (out) *out = self->volume ? D3D11_RESOURCE_DIMENSION_TEXTURE3D : D3D11_RESOURCE_DIMENSION_TEXTURE2D;
+    if (out) *out = self->volume ? D3D11_RESOURCE_DIMENSION_TEXTURE3D : self->texture1d ? D3D11_RESOURCE_DIMENSION_TEXTURE1D : D3D11_RESOURCE_DIMENSION_TEXTURE2D;
 }
 void STDMETHODCALLTYPE texture_get_descriptor(Texture* self, void** out) { if (out) *out = self; }
 void STDMETHODCALLTYPE texture_get_desc(Texture* self, void* out) {
     if (out) {
         if (self->volume) std::memcpy(out, &self->volume_desc, sizeof self->volume_desc); // Original 180054230.
+        else if (self->texture1d) std::memcpy(out, &self->texture1d_desc, sizeof self->texture1d_desc); // Reference +0xe0..0xff.
         else std::memcpy(out, &self->desc, sizeof self->desc);
     }
 }
@@ -1715,6 +1720,75 @@ HRESULT make_texture2d(Device* self, const LegacyTexture2DDesc& desc, const Titl
         retain_device(self); *out = texture.release();
         return S_OK;
     } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+}
+// Reference 1401cb030 keeps 1D textures in native storage only (no XG layout or title-visible
+// memory). Residency tracking here needs canonical bytes, so they live in a private packed
+// linear image the title never receives; CPU-mapped usages are refused as in the reference.
+struct Linear1DLayout { std::vector<std::pair<SIZE_T,UINT>> subresources; };
+HRESULT copy_linear_1d(void* opaque,bool into_tiled,void* linear,void* tiled,UINT subresource,UINT row_pitch,UINT,const TitleGpuClearState*) {
+    const auto* layout=static_cast<const Linear1DLayout*>(opaque);
+    if(!layout || !linear || !tiled || subresource>=layout->subresources.size())return E_INVALIDARG;
+    const auto [offset,bytes]=layout->subresources[subresource];
+    if(row_pitch<bytes)return E_INVALIDARG;
+    auto* image=static_cast<unsigned char*>(tiled)+offset;
+    std::memcpy(into_tiled ? image : linear,into_tiled ? linear : image,bytes);
+    return S_OK;
+}
+HRESULT STDMETHODCALLTYPE device_create_texture1d(Device* self,const D3D11_TEXTURE1D_DESC* input,const D3D11_SUBRESOURCE_DATA* initial,void** out) {
+    if(out)*out=nullptr;
+    D3D11_TEXTURE1D_DESC d{};SIZE_T read=0;
+    if(!input || !ReadProcessMemory(GetCurrentProcess(),input,&d,sizeof d,&read) || read!=sizeof d || !d.Width || !d.ArraySize)return E_INVALIDARG;
+    const auto unsupported=[&]() -> HRESULT {
+        std::fprintf(stderr,"xone-era: CreateTexture1D unsupported width=%u mips=%u array=%u format=%u usage=%u bind=0x%X misc=0x%X\n",
+            d.Width,d.MipLevels,d.ArraySize,d.Format,d.Usage,d.BindFlags,d.MiscFlags);
+        if(stop_on_missing_service())return static_cast<HRESULT>(trap_slot<kind_device,4>(self,
+            reinterpret_cast<std::uintptr_t>(input),reinterpret_cast<std::uintptr_t>(initial),reinterpret_cast<std::uintptr_t>(out)));
+        return DXGI_ERROR_UNSUPPORTED;
+    };
+    if((d.MiscFlags&0xfff9ff7eu) || d.Usage==D3D11_USAGE_DYNAMIC || d.Usage==D3D11_USAGE_STAGING)return unsupported();
+    if(!out)return S_FALSE;
+    if(!d.MipLevels)d.MipLevels=std::bit_width(d.Width);
+    if(d.MipLevels>UINT(std::bit_width(d.Width)) || d.ArraySize>D3D12_REQ_TEXTURE1D_ARRAY_AXIS_DIMENSION)return E_INVALIDARG;
+    try {
+        TitleTextureLayout layout;
+        auto& r=layout.resource_desc;
+        r.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE1D;r.Width=d.Width;r.Height=1;r.DepthOrArraySize=UINT16(d.ArraySize);
+        r.MipLevels=UINT16(d.MipLevels);r.Format=d.Format;r.SampleDesc={1,0};
+        if(d.BindFlags&D3D11_BIND_RENDER_TARGET)r.Flags|=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        if(d.BindFlags&D3D11_BIND_DEPTH_STENCIL) {
+            r.Flags|=D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            if(!(d.BindFlags&D3D11_BIND_SHADER_RESOURCE))r.Flags|=D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        }
+        if(d.BindFlags&D3D11_BIND_UNORDERED_ACCESS)r.Flags|=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        auto linear=std::make_shared<Linear1DLayout>();
+        const UINT count=d.MipLevels*d.ArraySize;
+        for(UINT subresource=0;subresource<count;++subresource) {
+            UINT rows=0;UINT64 row_bytes=0;
+            self->d3d12->GetCopyableFootprints(&r,subresource,1,0,nullptr,&rows,&row_bytes,nullptr);
+            if(rows!=1 || !row_bytes || row_bytes>UINT_MAX)return E_INVALIDARG;
+            linear->subresources.emplace_back(layout.bytes,UINT(row_bytes));layout.bytes+=SIZE_T(row_bytes);
+        }
+        layout.alignment=4096;layout.demand_coherence=true;layout.copy=&copy_linear_1d;layout.context=linear;
+        auto texture=std::make_unique<Texture>();
+        texture->vtable=texture_vtable().data();texture->flags=self->legacy ? 1 : 0;texture->refcount=self->legacy ? 0 : 1;
+        texture->device=self;texture->texture1d=true;texture->texture1d_desc=d;texture->creation_misc_flags=d.MiscFlags;
+        texture->desc.standard={d.Width,1,d.MipLevels,d.ArraySize,d.Format,{1,0},d.Usage,d.BindFlags,d.CPUAccessFlags,d.MiscFlags};
+        HRESULT hr=self->d3d12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&texture->creation_fence));
+        if(FAILED(hr))return hr;
+        const auto allocate=reinterpret_cast<AllocateBufferMemory>(resolve_kernelx({"kernelx.dll","XMemAlloc",0}));
+        if(!allocate)return E_NOINTERFACE;
+        texture->allocation_attributes=(buffer_graphics_attributes&~(31ull<<24))|(UINT64(std::countr_zero(layout.alignment))<<24);
+        texture->canonical=allocate(layout.bytes,texture->allocation_attributes);
+        if(!texture->canonical)return E_OUTOFMEMORY;
+        texture->allocation_owner=own_graphics_allocation(texture->canonical,texture->allocation_attributes);
+        if(initial) {hr=initialize_texture(self,layout,initial,texture->canonical);if(FAILED(hr))return hr;}
+        hr=acquire_title_gpu_texture(texture->canonical,layout,self->d3d12,texture->gpu);
+        if(FAILED(hr))return hr;
+        texture->gpu.allocation_owner=texture->allocation_owner;
+        texture->layout=std::move(layout);
+        retain_device(self);*out=texture.release();
+        return S_OK;
+    } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
 }
 HRESULT create_texture2d(Device* self, const LegacyTexture2DDesc* input,
         const D3D11_SUBRESOURCE_DATA* initial, void** out) {
@@ -1925,7 +1999,7 @@ HRESULT STDMETHODCALLTYPE device_create_dsv(Device* self, GraphicsObject* resour
     const bool depth_stencil=d.Format==DXGI_FORMAT_R32G8X24_TYPELESS && d.SampleDesc.Count==4;
     const bool typeless_depth=d.Format==DXGI_FORMAT_R32_TYPELESS || (d.Format==DXGI_FORMAT_R16_TYPELESS && d.SampleDesc.Count==1);
     const bool multisample=d.SampleDesc.Count>1;
-    if (texture->volume || (!depth_stencil && !typeless_depth && (d.Format != DXGI_FORMAT_D32_FLOAT || d.SampleDesc.Count != 1)) || d.ArraySize != 1 ||
+    if (texture->volume || texture->texture1d || (!depth_stencil && !typeless_depth && (d.Format != DXGI_FORMAT_D32_FLOAT || d.SampleDesc.Count != 1)) || d.ArraySize != 1 ||
         !(d.BindFlags & D3D11_BIND_DEPTH_STENCIL)) return DXGI_ERROR_UNSUPPORTED;
     D3D11_DEPTH_STENCIL_VIEW_DESC desc{}; SIZE_T read = 0;
     if (input && (!ReadProcessMemory(GetCurrentProcess(),input,&desc,sizeof desc,&read) || read != sizeof desc)) return E_INVALIDARG;
@@ -1971,11 +2045,13 @@ const std::array<const void*, vtable_slots>& rtv_vtable() {
     return table;
 }
 bool typeless_color(DXGI_FORMAT format) {
-    return format==DXGI_FORMAT_R8_TYPELESS || format==DXGI_FORMAT_R10G10B10A2_TYPELESS;
+    return format==DXGI_FORMAT_R8_TYPELESS || format==DXGI_FORMAT_R10G10B10A2_TYPELESS || format==DXGI_FORMAT_R8G8B8A8_TYPELESS;
 }
 bool typed_color_view(DXGI_FORMAT resource, DXGI_FORMAT view) {
     return (resource==DXGI_FORMAT_R8_TYPELESS && (view==DXGI_FORMAT_R8_UINT || view==DXGI_FORMAT_R8_UNORM || view==DXGI_FORMAT_R8_SNORM)) ||
-        (resource==DXGI_FORMAT_R10G10B10A2_TYPELESS && (view==DXGI_FORMAT_R10G10B10A2_UNORM || view==DXGI_FORMAT_R10G10B10A2_UINT));
+        (resource==DXGI_FORMAT_R10G10B10A2_TYPELESS && (view==DXGI_FORMAT_R10G10B10A2_UNORM || view==DXGI_FORMAT_R10G10B10A2_UINT)) ||
+        (resource==DXGI_FORMAT_R8G8B8A8_TYPELESS && (view==DXGI_FORMAT_R8G8B8A8_UNORM || view==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+            view==DXGI_FORMAT_R8G8B8A8_UINT || view==DXGI_FORMAT_R8G8B8A8_SNORM));
 }
 HRESULT texture_view_descriptor(Texture* texture, DXGI_FORMAT format, std::array<UINT32,8>& descriptor, bool packed_uav=false) {
     const auto& d=texture->desc.standard;
@@ -2004,7 +2080,7 @@ HRESULT STDMETHODCALLTYPE device_create_rtv(Device* self, GraphicsObject* resour
         return DXGI_ERROR_UNSUPPORTED;
     };
     const auto& d = texture->desc.standard;
-    if (texture->volume || !(d.BindFlags & D3D11_BIND_RENDER_TARGET)) return unsupported();
+    if (texture->volume || texture->texture1d || !(d.BindFlags & D3D11_BIND_RENDER_TARGET)) return unsupported();
     const bool multisample = d.SampleDesc.Count > 1;
     const bool array=d.ArraySize>1;
     const auto dimension = multisample ? (array ? D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY:D3D11_RTV_DIMENSION_TEXTURE2DMS) : (array ? D3D11_RTV_DIMENSION_TEXTURE2DARRAY:D3D11_RTV_DIMENSION_TEXTURE2D);
@@ -2096,6 +2172,7 @@ HRESULT create_texture_uav(Device* self, Texture* texture, const D3D11_UNORDERED
     };
     const auto& d=texture->desc.standard;
     const auto& v=texture->volume_desc.standard;
+    if (texture->texture1d) return unsupported(); // 1D UAV views are not ported yet.
     const auto format=texture->volume ? v.Format : d.Format;
     const bool array=!texture->volume && d.ArraySize>1;
     const auto dimension=texture->volume ? D3D11_UAV_DIMENSION_TEXTURE3D :
@@ -2351,14 +2428,18 @@ HRESULT create_srv(Device* self, GraphicsObject* resource, const D3D11_SHADER_RE
         const UINT binds = texture->volume ? texture->volume_desc.standard.BindFlags : texture->desc.standard.BindFlags;
         const bool multisample = !texture->volume && texture->desc.standard.SampleDesc.Count > 1;
         const bool cube=!texture->volume && (texture->desc.standard.MiscFlags&D3D11_RESOURCE_MISC_TEXTURECUBE) && texture->desc.standard.ArraySize==6;
+        const bool array1d=texture->texture1d && texture->desc.standard.ArraySize>1;
         const auto dimension = texture->volume ? D3D11_SRV_DIMENSION_TEXTURE3D :
-            cube ? D3D11_SRV_DIMENSION_TEXTURECUBE : multisample ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
-        if (!(binds & D3D11_BIND_SHADER_RESOURCE) || (!texture->volume && !cube && texture->desc.standard.ArraySize != 1) ||
+            texture->texture1d ? (array1d ? D3D11_SRV_DIMENSION_TEXTURE1DARRAY : D3D11_SRV_DIMENSION_TEXTURE1D) : cube ? D3D11_SRV_DIMENSION_TEXTURECUBE : multisample ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
+        if (!(binds & D3D11_BIND_SHADER_RESOURCE) || (!texture->volume && !cube && !texture->texture1d && texture->desc.standard.ArraySize != 1) ||
             format == DXGI_FORMAT_BC7_TYPELESS) return unsupported();
         D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
         SIZE_T read = 0;
         if (input && (!ReadProcessMemory(GetCurrentProcess(), input, &desc, sizeof desc, &read) || read != sizeof desc)) return E_INVALIDARG;
-        if (!input) { desc.Format = format; desc.ViewDimension = dimension; if (!multisample) desc.Texture2D.MipLevels = mips; }
+        if (!input) { desc.Format = format; desc.ViewDimension = dimension; if (!multisample) desc.Texture2D.MipLevels = mips;
+            if (array1d) desc.Texture1DArray.ArraySize = texture->desc.standard.ArraySize; }
+        if (array1d && desc.ViewDimension==dimension && (!desc.Texture1DArray.ArraySize || desc.Texture1DArray.FirstArraySlice>=texture->desc.standard.ArraySize ||
+            desc.Texture1DArray.ArraySize>texture->desc.standard.ArraySize-desc.Texture1DArray.FirstArraySlice)) return E_INVALIDARG;
         if (desc.Format == DXGI_FORMAT_UNKNOWN) desc.Format = format;
         if (multisample && desc.Format == DXGI_FORMAT_R8_UINT && desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D) {
             const auto& d = texture->desc.standard;
@@ -2428,7 +2509,10 @@ HRESULT create_srv(Device* self, GraphicsObject* resource, const D3D11_SHADER_RE
             view->view_type = 2; view->device = self;
             view->srv_desc.Format = desc.Format; view->srv_desc.ViewDimension = desc.ViewDimension;
             if (!multisample) view->srv_desc.Texture2D = desc.Texture2D;
+            if (array1d) view->srv_desc.Texture1DArray = desc.Texture1DArray;
             view->allocation_start = texture->canonical; view->descriptor = texture->descriptor;
+            // A native-only 1D texture has no guest SRD (reference 1401cb030); keep the descriptor empty.
+            if (!texture->texture1d) {
             if (color_plane) {
                 const HRESULT hr=texture_view_descriptor(texture,desc.Format,view->descriptor);
                 if (FAILED(hr)) return hr;
@@ -2450,6 +2534,7 @@ HRESULT create_srv(Device* self, GraphicsObject* resource, const D3D11_SHADER_RE
                 view->descriptor[3]=(view->descriptor[3]&0x0fffffffu)|0xb0000000u;
                 view->descriptor[4]&=~0x1fffu;
             }
+            }
             const D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
             const HRESULT hr = self->d3d12->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&view->heap));
             if (FAILED(hr)) return hr;
@@ -2457,7 +2542,7 @@ HRESULT create_srv(Device* self, GraphicsObject* resource, const D3D11_SHADER_RE
             D3D12_SHADER_RESOURCE_VIEW_DESC native{};
             native.Format = desc.Format;
             native.ViewDimension = texture->volume ? D3D12_SRV_DIMENSION_TEXTURE3D :
-                cube ? D3D12_SRV_DIMENSION_TEXTURECUBE : multisample ? D3D12_SRV_DIMENSION_TEXTURE2DMS : D3D12_SRV_DIMENSION_TEXTURE2D;
+                texture->texture1d ? (array1d ? D3D12_SRV_DIMENSION_TEXTURE1DARRAY : D3D12_SRV_DIMENSION_TEXTURE1D) : cube ? D3D12_SRV_DIMENSION_TEXTURECUBE : multisample ? D3D12_SRV_DIMENSION_TEXTURE2DMS : D3D12_SRV_DIMENSION_TEXTURE2D;
             native.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             // Xbox exposes the physical R8 stencil plane as X. D3D12's typed
             // X32_G8 view supplies stencil in G; retain native zero/one channels.
@@ -2465,6 +2550,9 @@ HRESULT create_srv(Device* self, GraphicsObject* resource, const D3D11_SHADER_RE
                 D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1,D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0,
                 D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0,D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
             if (texture->volume) {native.Texture3D.MostDetailedMip=desc.Texture3D.MostDetailedMip;native.Texture3D.MipLevels=desc.Texture3D.MipLevels;}
+            else if (array1d) {native.Texture1DArray.MostDetailedMip=desc.Texture1DArray.MostDetailedMip;native.Texture1DArray.MipLevels=desc.Texture1DArray.MipLevels;
+                native.Texture1DArray.FirstArraySlice=desc.Texture1DArray.FirstArraySlice;native.Texture1DArray.ArraySize=desc.Texture1DArray.ArraySize;}
+            else if (texture->texture1d) {native.Texture1D.MostDetailedMip=desc.Texture1D.MostDetailedMip;native.Texture1D.MipLevels=desc.Texture1D.MipLevels;}
             else if (cube) {native.TextureCube.MostDetailedMip=desc.TextureCube.MostDetailedMip;native.TextureCube.MipLevels=desc.TextureCube.MipLevels;}
             else if (!multisample) {native.Texture2D.MostDetailedMip=desc.Texture2D.MostDetailedMip;native.Texture2D.MipLevels=desc.Texture2D.MipLevels;}
             self->d3d12->CreateShaderResourceView(texture->gpu.resource, &native, view->host);
@@ -2969,6 +3057,10 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
             const auto stages=t.refresh+t.prepare+t.pipeline+t.bindings+t.record+t.wait+t.canonical;
             std::fprintf(stderr,"xone-era: timing-window frame=%llu frames=%llu wall=%.3f draws=%llu draw=%.3f refresh=%.3f prepare=%.3f pipeline=%.3f bindings=%.3f record_ingress=%.3f resource_ingress=%.3f fence_wait=%.3f canonical=%.3f draw_cleanup=%.3f present=%.3f compute=%.3f clear=%.3f copy_resolve=%.3f outside=%.3f ms\n",
                 value,value-self->timing_frame,timing_ms(now-self->timing_tick),t.draws,timing_ms(t.draw),timing_ms(t.refresh),timing_ms(t.prepare),timing_ms(t.pipeline),timing_ms(t.bindings),timing_ms(t.record),timing_ms(t.ingress),timing_ms(t.wait),timing_ms(t.canonical),timing_ms(t.draw-stages),timing_ms(t.present),timing_ms(t.compute),timing_ms(t.clear),timing_ms(t.copy),timing_ms(now-self->timing_tick-t.draw-t.present-t.compute-t.clear-t.copy));
+            for(UINT kind=0;kind<2;++kind)
+                std::fprintf(stderr,"xone-era: timing-ingress %s count=%llu/%llu/%llu/%llu ms=%.1f/%.1f/%.1f/%.1f\n",kind ? "texture":"buffer",
+                    t.ingress_count[kind][0],t.ingress_count[kind][1],t.ingress_count[kind][2],t.ingress_count[kind][3],
+                    timing_ms(t.ingress_time[kind][0]),timing_ms(t.ingress_time[kind][1]),timing_ms(t.ingress_time[kind][2]),timing_ms(t.ingress_time[kind][3]));
             self->device->timing={};
             self->timing_tick=now;self->timing_frame=value;
             ++self->timing_samples;
@@ -3178,6 +3270,7 @@ const std::array<const void*, vtable_slots>& device_vtable() {
         t[22] = reinterpret_cast<const void*>(&device_create_raster_state);
         t[23] = reinterpret_cast<const void*>(&device_create_sampler);
         t[9] = reinterpret_cast<const void*>(&device_create_rtv);
+        t[4] = reinterpret_cast<const void*>(&device_create_texture1d);
         t[5] = reinterpret_cast<const void*>(&device_create_texture2d);
         t[7] = reinterpret_cast<const void*>(&device_create_srv);
         t[10] = reinterpret_cast<const void*>(&device_create_dsv);
@@ -3202,6 +3295,7 @@ const std::array<const void*, vtable_slots>& legacy_device_vtable() {
         t[1] = reinterpret_cast<const void*>(&device_add_ref);
         t[2] = reinterpret_cast<const void*>(&device_release);
         t[3] = reinterpret_cast<const void*>(&device_create_buffer);
+        t[4] = reinterpret_cast<const void*>(&device_create_texture1d);
         t[5] = reinterpret_cast<const void*>(&device_create_texture2d);
         t[6] = reinterpret_cast<const void*>(&device_create_texture3d);
         t[7] = reinterpret_cast<const void*>(&device_create_srv);
@@ -3734,7 +3828,7 @@ HRESULT generate_mips(Context* self,BufferView* view) try {
         view->resource->vtable!=texture_vtable().data() || view->view_type!=2)return E_INVALIDARG;
     auto* texture=static_cast<Texture*>(view->resource);
     const auto& desc=texture->desc.standard;
-    if(texture->volume || desc.SampleDesc.Count!=1 || !(desc.BindFlags&D3D11_BIND_RENDER_TARGET))return DXGI_ERROR_UNSUPPORTED;
+    if(texture->volume || texture->texture1d || desc.SampleDesc.Count!=1 || !(desc.BindFlags&D3D11_BIND_RENDER_TARGET))return DXGI_ERROR_UNSUPPORTED;
     const auto dimension=view->srv_desc.ViewDimension;
     if(dimension!=D3D11_SRV_DIMENSION_TEXTURE2D && dimension!=D3D11_SRV_DIMENSION_TEXTURECUBE)return DXGI_ERROR_UNSUPPORTED;
     const UINT base=view->srv_desc.Texture2D.MostDetailedMip,levels=view->srv_desc.Texture2D.MipLevels;
@@ -3832,6 +3926,9 @@ HRESULT clear_uav(Context* self,BufferView* view,const std::array<UINT,4>* input
         command->view=view;view_add_ref(view);command->clear_values=values;command->uav_float=float_clear;
         self->recording.push_back(std::move(command));return S_OK;
     }
+    std::lock_guard submission(self->device->list_execution);
+    retire_graphics_submissions(self->device,self->device->submissions.size()>=64);
+    reuse_graphics_commands(self);
     auto& gpu=buffer ? static_cast<Buffer*>(view->resource)->gpu : static_cast<Texture*>(view->resource)->gpu;
     // Volumes have a separate public description; validate the common native sample descriptor.
     if(!buffer && gpu.resource->GetDesc().SampleDesc.Count!=1) return DXGI_ERROR_UNSUPPORTED;
@@ -3864,8 +3961,10 @@ HRESULT clear_uav(Context* self,BufferView* view,const std::array<UINT,4>* input
         else {hr=self->command_allocator->Reset();if(SUCCEEDED(hr)) hr=self->command_list->Reset(self->command_allocator.Get(),nullptr);}
     }
     if(FAILED(hr)) return hr;
+    // Like clear_view, tracked composite textures retire through the queued path; buffers write back synchronously.
+    const bool queued=!buffer; // claim_gpu_window still drains untracked textures.
     hr=buffer ? begin_title_gpu_buffer(gpu,self->command_list.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS) :
-        begin_title_gpu_texture(gpu,self->command_list.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        begin_title_gpu_texture(gpu,self->command_list.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,false,nullptr,false,queued ? self->device->queue:nullptr);
     if(FAILED(hr)) return hr;
     // Reference 14055d7b0/14055d870 keeps Uint/Float distinct; all views preserve the native command and conversion.
     {
@@ -3880,9 +3979,17 @@ HRESULT clear_uav(Context* self,BufferView* view,const std::array<UINT,4>* input
     hr=buffer ? end_title_gpu_buffer(gpu,self->command_list.Get()) : end_title_gpu_texture(gpu,self->command_list.Get());
     if(SUCCEEDED(hr)) hr=self->command_list->Close();
     if(FAILED(hr)) return hr;
+    TitleGpuResource* resources[]{&gpu};GraphicsSubmission retained;
+    hr=prepare_graphics_submission(self,resources,self->submission_fence.Get(),retained);if(FAILED(hr))return hr;
+    const bool asynchronous=hr==S_OK;
+    if(asynchronous)retained.resources=heap;
     ID3D12CommandList* lists[]{self->command_list.Get()};self->device->queue->ExecuteCommandLists(1,lists);
     const UINT64 value=++self->submission_value;
     hr=self->device->queue->Signal(self->submission_fence.Get(),value);
+    if(asynchronous) {
+        if(FAILED(hr)) default_trap("UAV clear retirement",51);
+        publish_graphics_submission(self,std::move(retained),value);return S_OK;
+    }
     Microsoft::WRL::Wrappers::Event completed(CreateEventW(nullptr,FALSE,FALSE,nullptr));
     if(SUCCEEDED(hr) && !completed.IsValid()) hr=HRESULT_FROM_WIN32(GetLastError());
     if(SUCCEEDED(hr)) hr=self->submission_fence->SetEventOnCompletion(value,completed.Get());
@@ -4336,7 +4443,12 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     for(auto& entry : uses) {
         const bool read_only=!(entry.state&(D3D12_RESOURCE_STATE_RENDER_TARGET|D3D12_RESOURCE_STATE_DEPTH_WRITE|D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         const auto entry_started=measure ? timing_tick() : 0;
-        hr=entry.texture ? begin_title_gpu_texture(*entry.gpu,self->command_list.Get(),entry.state,false,nullptr,read_only,queued ? self->device->queue:nullptr) : begin_title_gpu_buffer(*entry.gpu,self->command_list.Get(),entry.state,read_only,queued ? self->device->queue:nullptr);
+        hr=entry.texture ? begin_title_gpu_texture(*entry.gpu,self->command_list.Get(),entry.state,false,nullptr,read_only,queued || read_only ? self->device->queue:nullptr) : begin_title_gpu_buffer(*entry.gpu,self->command_list.Get(),entry.state,read_only,queued || read_only ? self->device->queue:nullptr);
+        if(measure) {
+            const auto spent=timing_tick()-entry_started;const double ms=timing_ms(spent);
+            const UINT bucket=ms<.1 ? 0 : ms<1 ? 1 : ms<5 ? 2 : 3;auto& t=self->device->timing;
+            ++t.ingress_count[entry.texture ? 1:0][bucket];t.ingress_time[entry.texture ? 1:0][bucket]+=spent;
+        }
         if(measure && SUCCEEDED(hr) && timing_ms(timing_tick()-entry_started)>=20) {
             static std::atomic<UINT> slow{0};
             if(slow.fetch_add(1)<48) {
@@ -4579,7 +4691,7 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
     });
     for(auto& entry:uses) {
         const bool read_only=!(entry.state&(D3D12_RESOURCE_STATE_RENDER_TARGET|D3D12_RESOURCE_STATE_DEPTH_WRITE|D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-        hr=entry.texture ? begin_title_gpu_texture(*entry.gpu,self->command_list.Get(),entry.state,false,nullptr,read_only,queued ? self->device->queue:nullptr) : begin_title_gpu_buffer(*entry.gpu,self->command_list.Get(),entry.state,read_only,queued ? self->device->queue:nullptr);
+        hr=entry.texture ? begin_title_gpu_texture(*entry.gpu,self->command_list.Get(),entry.state,false,nullptr,read_only,queued || read_only ? self->device->queue:nullptr) : begin_title_gpu_buffer(*entry.gpu,self->command_list.Get(),entry.state,read_only,queued || read_only ? self->device->queue:nullptr);
         if(FAILED(hr)) return hr;
     }
     self->command_list->SetPipelineState(pipeline.Get());
@@ -4827,7 +4939,7 @@ HRESULT STDMETHODCALLTYPE context_finish_list(Context* self,BOOL,void** out) {
 }
 HRESULT execute_gpu_event(Context* self,UINT event);
 HRESULT execute_cache_flush(Context* self,UINT flags);
-HRESULT submit_global_gpu_barrier(Context* self);
+HRESULT submit_global_gpu_barrier(Context* self,bool idle=false);
 HRESULT execute_gpu_wait(Context* self,UINT flags=0);
 HRESULT execute_update(const RecordedCommand& command) {
     auto* resource=reinterpret_cast<GraphicsObject*>(command.update_resource.Get());
@@ -5355,30 +5467,14 @@ void STDMETHODCALLTYPE context_flush(Context* self) {
     if(SUCCEEDED(hr)) hr=self->device->queue->Signal(self->submission_fence.Get(),++self->submission_value);
     if(FAILED(hr)) default_trap("graphics flush submission",111);
 }
-HRESULT submit_global_gpu_barrier(Context* self) {
-    if(!graphics_worker(self->device))return graphics_call(self->device,[=] {return submit_global_gpu_barrier(self);});
+HRESULT submit_global_gpu_barrier(Context* self,bool idle) {
+    if(!graphics_worker(self->device))return graphics_call(self->device,[=] {return submit_global_gpu_barrier(self,idle);});
     std::lock_guard submission(self->device->list_execution);
     if(self->device->suspended) return DXGI_ERROR_INVALID_CALL;
-    HRESULT hr=S_OK;
-    if(!self->submission_fence) hr=self->device->d3d12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&self->submission_fence));
-    Microsoft::WRL::Wrappers::Event completed(CreateEventW(nullptr,FALSE,FALSE,nullptr));
-    if(!completed.IsValid()) return HRESULT_FROM_WIN32(GetLastError());
-    if(SUCCEEDED(hr) && !self->command_allocator) hr=self->device->d3d12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&self->command_allocator));
-    if(SUCCEEDED(hr)) {
-        if(!self->command_list) hr=self->device->d3d12->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,self->command_allocator.Get(),nullptr,IID_PPV_ARGS(&self->command_list));
-        else {hr=self->command_allocator->Reset();if(SUCCEEDED(hr)) hr=self->command_list->Reset(self->command_allocator.Get(),nullptr);}
-    }
-    if(FAILED(hr)) return hr;
-    D3D12_RESOURCE_BARRIER barrier{};barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    self->command_list->ResourceBarrier(1,&barrier);
-    hr=self->command_list->Close();if(FAILED(hr)) return hr;
-    ID3D12CommandList* lists[]{self->command_list.Get()};self->device->queue->ExecuteCommandLists(1,lists);
-    const UINT64 value=++self->submission_value;
-    hr=self->device->queue->Signal(self->submission_fence.Get(),value);
-    if(SUCCEEDED(hr)) hr=self->submission_fence->SetEventOnCompletion(value,completed.Get());
-    if(SUCCEEDED(hr) && WaitForSingleObject(completed.Get(),5000)!=WAIT_OBJECT_0) hr=HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-    if(FAILED(hr)) default_trap("GPU event retirement",197);
-    retire_graphics_submissions(self->device,false);
+    // Reference 1401da900 queues worker command 0x29. Every recorded GPU operation is already closed into its
+    // own ExecuteCommandLists on device->queue, whose boundaries order and flush them, so GPU events and cache
+    // flushes need no CPU sleep; WaitUntilIdle also retires queued submissions so released storage can be freed.
+    retire_graphics_submissions(self->device,idle);
     return S_OK;
 }
 HRESULT STDMETHODCALLTYPE context_suspend(Context* self,UINT flags) {
@@ -5430,7 +5526,7 @@ HRESULT execute_gpu_wait(Context* self,UINT flags) {
         auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::gpu_wait;
         self->recording.push_back(std::move(command));return S_OK;
     }
-    return submit_global_gpu_barrier(self);
+    return submit_global_gpu_barrier(self,true);
 }
 void STDMETHODCALLTYPE context_gpu_wait(Context* self,UINT flags) {
     HRESULT hr=E_OUTOFMEMORY;
@@ -6310,21 +6406,23 @@ HRESULT copy_xg_texture(void* opaque, bool into_tiled, void* linear, void* tiled
         for (UINT y = 0; y < height; ++y) {
             auto* row = static_cast<unsigned char*>(linear) + SIZE_T(y) * row_pitch;
             const UINT32* o = table->data() + SIZE_T(y) * width;
+            // Constant-size copies inline; contiguous texels of one micro-tile row (8+ bytes) move together.
+            const auto texels=[&]<UINT E>() {
+                constexpr UINT K=2;
+                for (UINT x=0;x<width;) {
+                    bool run=x+K<=width;
+                    for (UINT i=1;run && i<K;++i) run=o[x+i]==o[x]+i*E;
+                    if (run) into_tiled ? std::memcpy(t+o[x],row+SIZE_T(x)*E,K*E) : std::memcpy(row+SIZE_T(x)*E,t+o[x],K*E);
+                    else into_tiled ? std::memcpy(t+o[x],row+SIZE_T(x)*E,E) : std::memcpy(row+SIZE_T(x)*E,t+o[x],E);
+                    x+=run ? K : 1;
+                }
+            };
             switch (element) {
-            case 4:
-                for (UINT x=0;x<width;) {
-                    if(x+1<width && o[x+1]==o[x]+4) {
-                        into_tiled ? std::memcpy(t+o[x],row+SIZE_T(x)*4,8) : std::memcpy(row+SIZE_T(x)*4,t+o[x],8);x+=2;
-                    } else {into_tiled ? std::memcpy(t+o[x],row+SIZE_T(x)*4,4) : std::memcpy(row+SIZE_T(x)*4,t+o[x],4);++x;}
-                }
-                break;
-            case 2:
-                for (UINT x=0;x<width;) {
-                    if(x+1<width && o[x+1]==o[x]+2) {
-                        into_tiled ? std::memcpy(t+o[x],row+SIZE_T(x)*2,4) : std::memcpy(row+SIZE_T(x)*2,t+o[x],4);x+=2;
-                    } else {into_tiled ? std::memcpy(t+o[x],row+SIZE_T(x)*2,2) : std::memcpy(row+SIZE_T(x)*2,t+o[x],2);++x;}
-                }
-                break;
+            case 1: texels.template operator()<1>(); break;
+            case 2: texels.template operator()<2>(); break;
+            case 4: texels.template operator()<4>(); break;
+            case 8: texels.template operator()<8>(); break;
+            case 16: texels.template operator()<16>(); break;
             default:
                 for (UINT x = 0; x < width; ++x) into_tiled ? std::memcpy(t + o[x], row + SIZE_T(x) * element, element)
                                                             : std::memcpy(row + SIZE_T(x) * element, t + o[x], element);
@@ -6410,12 +6508,15 @@ static HRESULT create_xg_texture_layout_impl(UINT width, UINT height, UINT depth
     if (!mips) mips = levels;
     if (mips > levels || mips > 15) return E_INVALIDARG;
     if (!samples || samples > 8 || (samples & (samples - 1)) || (samples > 1 && (mips != 1 || depth))) return E_INVALIDARG;
-    const bool bc7 = format == DXGI_FORMAT_BC7_TYPELESS || format == DXGI_FORMAT_BC7_UNORM || format == DXGI_FORMAT_BC7_UNORM_SRGB;
+    // 16-byte 4x4 block formats; XG lays out BC6H like BC7 (reference 1401ca160 keeps the native format).
+    const bool bc7 = format == DXGI_FORMAT_BC7_TYPELESS || format == DXGI_FORMAT_BC7_UNORM || format == DXGI_FORMAT_BC7_UNORM_SRGB ||
+        format == DXGI_FORMAT_BC6H_TYPELESS || format == DXGI_FORMAT_BC6H_UF16 || format == DXGI_FORMAT_BC6H_SF16;
     const UINT snorm_bytes=format==DXGI_FORMAT_R8_SNORM ? 1:
         format==DXGI_FORMAT_R8G8_SNORM || format==DXGI_FORMAT_R16_SNORM ? 2:
         format==DXGI_FORMAT_R8G8B8A8_SNORM || format==DXGI_FORMAT_R16G16_SNORM ? 4:
         format==DXGI_FORMAT_R16G16B16A16_SNORM ? 8:0;
     if ((!bc7 && !snorm_bytes && format != DXGI_FORMAT_R8G8B8A8_UNORM && format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
+         format != DXGI_FORMAT_R8G8B8A8_TYPELESS && format != DXGI_FORMAT_R8G8B8A8_UINT &&
          format != DXGI_FORMAT_R10G10B10A2_UNORM && format != DXGI_FORMAT_R10G10B10A2_TYPELESS && format!=DXGI_FORMAT_R10G10B10A2_UINT &&
          format != DXGI_FORMAT_R11G11B10_FLOAT && format != DXGI_FORMAT_R8_UINT &&
          format != DXGI_FORMAT_R8_TYPELESS && format != DXGI_FORMAT_R8_UNORM && format != DXGI_FORMAT_A8_UNORM &&

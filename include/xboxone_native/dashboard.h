@@ -45,7 +45,7 @@ struct Item {
     std::string key;
     Kind kind = Kind::tile;
     Rect rect;
-    std::string label, detail, value, image, glyph;
+    std::string label, detail, value, image, glyph, heading; // heading: group title drawn above the item
     std::uint32_t color = 0;
     bool selected = false;
     std::function<void()> activate;
@@ -108,6 +108,7 @@ public:
     std::string selected_title;      // details page
     std::string session_title;       // running title (run mode)
     std::string checking_title;      // running compatibility check
+    static constexpr int settings_categories = 4; // Account, Display & sound, Devices, System
     int settings_category = 0;
     std::string keyboard_text;
     bool keyboard_shift = false;

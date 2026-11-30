@@ -242,6 +242,14 @@ bool Renderer::draw(const Dashboard& ui, Canvas& canvas, Resources& res, double 
         bool pins = false;
         for (const auto& it : items) pins |= it.rect.y >= 900;
         if (pins) text(ui.translate("Pins"), 96, 862 + shift, 600, 48, 30, Font::light, white);
+        // Tips tile, lower right of the first screen as in NXOE; a real control hint, not focusable.
+        const auto recents = std::count_if(items.begin(), items.end(), [](const Item& i) { return i.kind == Kind::tile && i.rect.y == 640; });
+        if (pins && recents < 4) {
+            fill(1184, 640 + shift, 640, 196, 0xFF1E1E1E);
+            text(glyph_utf8(0xE82F), 1208, 640 + shift, 64, 196, 36, Font::icons, accent & 0xFFFFFF);
+            text(ui.translate("Tip"), 1296, 680 + shift, 504, 40, 22, Font::semibold, white);
+            text(ui.translate("Press RT to jump to your Pins, then LT to come back."), 1296, 724 + shift, 504, 40, 19, Font::regular, secondary);
+        }
     } else if (ui.page == Page::library) {
         const auto count = std::count_if(items.begin(), items.end(), [](const Item& i) { return i.key.starts_with("title:"); });
         text(ui.translate(ui.library_category ? "Queue" : "Games") + "  " + std::to_string(count) + "   " +
@@ -360,6 +368,7 @@ bool Renderer::draw(const Dashboard& ui, Canvas& canvas, Resources& res, double 
             break;
         }
         case Kind::option: {
+            if (!it.heading.empty()) text(it.heading, x, y - 44, w, 40, 22, Font::semibold, secondary);
             if (!focused) fill(x, y, w, h, 0xFF1F1F1F);
             text(it.label, x + 24, y, w * 0.55f, h, 23, Font::regular, white);
             if (it.detail == "avatar") {

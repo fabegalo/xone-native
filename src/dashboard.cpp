@@ -85,7 +85,8 @@ const std::map<std::string, std::string>& portuguese() {
         {"Nothing here is simulated: no friends, parties, messages, feeds or store.", "Nada aqui é simulado: sem amigos, festas, mensagens, feeds ou loja."},
         {"Snapping apps isn't available in this local dashboard.", "Ancorar apps não está disponível nesta dashboard local."},
         {"Pin games from My games & apps with the Menu button", "Fixe jogos em Meus jogos e apps com o botão Menu"},
-        {"Recent", "Recentes"}, {"Size", "Tamanho"}, {"Pin", "Fixar"},
+        {"Recent", "Recentes"}, {"Account", "Conta"}, {"Display & sound", "Vídeo e som"}, {"Devices", "Dispositivos"},
+        {"Tip", "Dica"}, {"Press RT to jump to your Pins, then LT to come back.", "Pressione RT para ir aos Fixados e LT para voltar."}, {"Size", "Tamanho"}, {"Pin", "Fixar"},
     };
     return table;
 }
@@ -387,9 +388,8 @@ std::vector<Item> Dashboard::page_items(Page which) const {
     }
     case Page::settings: {
         static constexpr std::pair<const char*, char32_t> categories[] = {
-            {"Profile", 0xE77B}, {"Display", 0xE7F4}, {"Audio", 0xE767}, {"Controller", 0xE7FC},
-            {"Language", 0xE774}, {"Storage", 0xEDA2}, {"System", 0xE770}};
-        for (int i = 0; i < 7; ++i) {
+            {"Account", 0xE77B}, {"Display & sound", 0xE7F4}, {"Devices", 0xE7FC}, {"System", 0xE770}};
+        for (int i = 0; i < settings_categories; ++i) {
             out.push_back(action("cat:" + std::to_string(i), Kind::menu, {96, 200 + i * 72, 360, 64}, translate(categories[i].first),
                                  categories[i].second, [self, i] { self->settings_category = i; self->focus_key() = "opt:0"; ++self->serial; }));
             out.back().selected = i == settings_category;
@@ -427,12 +427,17 @@ std::vector<Item> Dashboard::page_items(Page which) const {
 std::vector<Item> Dashboard::settings_options() const {
     auto* self = const_cast<Dashboard*>(this);
     std::vector<Item> out;
-    int row = 0;
+    int row = 0, y = 200;
+    std::string heading; // NXOE groups a category's options under small headings
+    const auto group = [&](const char* name) { heading = translate(name); y += row ? 56 : 44; };
     const auto option = [&](std::string label, std::string value, std::function<void()> activate, std::function<void(int)> adjust = {}) {
         Item item;
         item.key = "opt:" + std::to_string(row);
         item.kind = Kind::option;
-        item.rect = {520, 200 + row * 80, 1000, 72};
+        item.rect = {520, y, 1000, 72};
+        item.heading = std::move(heading);
+        heading.clear();
+        y += 80;
         item.label = std::move(label);
         item.value = std::move(value);
         item.activate = std::move(activate);
@@ -472,6 +477,7 @@ std::vector<Item> Dashboard::settings_options() const {
         break;
     }
     case 1: {
+        group("Display");
         std::size_t current = 2;
         for (std::size_t i = 0; i < std::size(resolutions); ++i)
             if (resolutions[i][0] == s.width && resolutions[i][1] == s.height) current = i;
@@ -492,9 +498,7 @@ std::vector<Item> Dashboard::settings_options() const {
         option(translate("Resolution"), std::to_string(s.width) + " x " + std::to_string(s.height), [step] { step(1); }, step);
         option(translate("Full screen"), on_off(s.fullscreen), [apply, &s] { apply(s.width, s.height, !s.fullscreen); },
                [apply, &s](int) { apply(s.width, s.height, !s.fullscreen); });
-        break;
-    }
-    case 2: {
+        group("Audio");
         const auto toggle = [self] { self->state.settings.ui_sounds = !self->state.settings.ui_sounds; self->persist(); };
         option(translate("Interface sounds"), on_off(s.ui_sounds), toggle, [toggle](int) { toggle(); });
         const auto volume = [self](int delta) {
@@ -508,7 +512,8 @@ std::vector<Item> Dashboard::settings_options() const {
         }, volume);
         break;
     }
-    case 3: {
+    case 2: {
+        group("Controller");
         const auto toggle = [self] {
             self->state.settings.vibration = !self->state.settings.vibration;
             self->persist();
@@ -524,15 +529,14 @@ std::vector<Item> Dashboard::settings_options() const {
         option(translate("Connected controllers"), std::to_string(platform_.controllers()), [self] { self->platform_.rumble(); ++self->serial; });
         break;
     }
-    case 4: {
+    case 3: {
+        group("Language");
         for (const auto& language : {std::pair<std::string, std::string>{"en", "English"}, {"pt-BR", "Português (Brasil)"}}) {
             const auto code = language.first;
             option(language.second, s.language == code ? glyph(0xE73E) : std::string{}, [self, code] { self->state.settings.language = code; self->persist(); });
             out.back().selected = s.language == code;
         }
-        break;
-    }
-    case 5: {
+        group("Storage");
         option(translate("Console data"), from_path(root_), [self] { self->platform_.open_folder(self->root_); });
         if (const auto* p = profile()) {
             const auto folder = console::profile_storage(root_, *p);
@@ -558,9 +562,7 @@ std::vector<Item> Dashboard::settings_options() const {
                 self->persist();
             };
         }
-        break;
-    }
-    case 6: {
+        group("System");
         const auto limit = [self](int delta) {
             constexpr std::uint32_t choices[] = {0, 5, 10};
             std::size_t index = 0;
@@ -1077,7 +1079,7 @@ void Dashboard::input(Button b) {
             const int step = b == Button::rb ? 1 : -1;
             if (page == Page::home) { home_tab = (home_tab + 4 + step) % 4; scroll = 0; }
             else if (page == Page::library) { library_category = (library_category + 2 + step) % 2; focus_key() = "lib:cat:" + std::to_string(library_category); }
-            else if (page == Page::settings) { settings_category = (settings_category + 7 + step) % 7; focus_key() = "cat:" + std::to_string(settings_category); }
+            else if (page == Page::settings) { settings_category = (settings_category + settings_categories + step) % settings_categories; focus_key() = "cat:" + std::to_string(settings_category); }
             else break;
             platform_.play(Sound::move);
             ++serial;

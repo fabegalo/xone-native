@@ -139,6 +139,8 @@ int screens(const fs::path& runtime, const fs::path& root, const fs::path& out, 
     ui.go(dashboard::Page::settings);
     ui.input(dashboard::Button::down);
     shot("07-settings.bmp");
+    ui.input(dashboard::Button::rb); ui.input(dashboard::Button::rb);
+    shot("07-settings-system.bmp");
     ui.back();
     ui.input(dashboard::Button::guide);
     shot("08-guide-home.bmp");

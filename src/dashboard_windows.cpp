@@ -166,10 +166,11 @@ private:
         struct Tone { double f0, f1, seconds; };
         std::vector<Tone> tones;
         switch (sound) {
-            case Sound::move: tones = {{1450, 1500, 0.028}}; break;
+            // Navigation repeats every 110 ms while held, so its tick stays short and low enough not to grate.
+            case Sound::move: tones = {{1050, 980, 0.02}}; break;
             case Sound::select: tones = {{880, 990, 0.05}, {1320, 1320, 0.07}}; break;
             case Sound::back: tones = {{990, 700, 0.07}}; break;
-            case Sound::open: tones = {{520, 1040, 0.11}}; break;
+            case Sound::open: tones = {{440, 880, 0.14}}; break;
             case Sound::error: tones = {{220, 200, 0.09}, {180, 160, 0.12}}; break;
         }
         constexpr int rate = 44100;

@@ -261,16 +261,20 @@ void test_dashboard_flow() {
         check(ui.home_tab == 0, "B returns from a Home pivot");
         for (const auto& item : ui.items()) if (item.key == "home:settings") item.activate();
         check(ui.page == dashboard::Page::settings, "Settings quick link");
-        ui.input(dashboard::Button::down); ui.input(dashboard::Button::down); // Profile -> Display -> Audio
-        check(ui.settings_category == 2, "focusing a category shows its options");
+        ui.input(dashboard::Button::down); // Account -> Display & sound
+        check(ui.settings_category == 1, "focusing a category shows its options");
+        bool grouped = false;
+        for (const auto& item : ui.items()) grouped |= item.key == "opt:2" && !item.heading.empty();
+        check(grouped, "Display & sound groups its audio options under a heading");
         ui.input(dashboard::Button::right);
+        ui.input(dashboard::Button::down); ui.input(dashboard::Button::down); // Resolution -> Full screen -> Interface sounds
         ui.input(dashboard::Button::a);
         check(!ui.state.settings.ui_sounds, "interface sounds toggled");
         ui.input(dashboard::Button::down);
         ui.input(dashboard::Button::left);
         check(ui.state.settings.ui_volume == 60, "volume adjusted with left");
         ui.input(dashboard::Button::b);
-        for (int i = 0; i < 2; ++i) ui.input(dashboard::Button::down);
+        for (int i = 0; i < 2; ++i) ui.input(dashboard::Button::down); // Display & sound -> Devices -> System
         ui.input(dashboard::Button::right);
         ui.input(dashboard::Button::down);
         ui.input(dashboard::Button::a);

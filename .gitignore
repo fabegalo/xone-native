@@ -2,28 +2,72 @@
 /build/
 /build-*/
 /out/
+/cmake-build-*/
+CMakeUserPresets.json
+CMakeCache.txt
+CMakeFiles/
+compile_commands.json
+/.cache/
+
+# Per-task local scratch, logs and evidence (AGENTS.md §5)
+/.local/
+*.log
+*.tmp
+*.etl
+*.trace
+*.dmp
+*.mdmp
+
+# Editors, IDEs and OS noise
 /.vs/
 /.idea/
 /.vscode/
-CMakeUserPresets.json
 *.user
 *.suo
-*.log
-*.tmp
+*.swp
+*~
 .DS_Store
-__pycache__/
-*.pyc
+Thumbs.db
+desktop.ini
 
-# Content must stay outside the source tree
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Compiler intermediates
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.a
+*.idb
+
+# Content must stay outside the source tree:
+# packages, firmware, keys, dumps and saves (AGENTS.md §7)
 *.xvd
 *.xvc
+*.msixvc
+*.xsp
 *.vbi
 *.iso
 *.img
 *.bin
 *.appx
+*.appxbundle
 *.msix
+*.msixbundle
 *.exe
 *.dll
 *.dylib
 *.so
+*.cik
+*.pfx
+*.key
+*.save
+*.zip
+*.7z
+*.rar

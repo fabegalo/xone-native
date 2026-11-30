@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "../src/era_audio.h"
+#include "../src/era_xma.h"
 #include "xboxone_native/era_loader.h"
 #include <audioclient.h>
 #include <xaudio2.h>
@@ -12,6 +13,7 @@
 #include <mutex>
 #include <filesystem>
 #include <thread>
+#include <cmath>
 using Microsoft::WRL::ComPtr;
 using namespace xboxone::era;
 namespace {
@@ -202,12 +204,75 @@ int test_acp(const std::wstring& original) {
     const auto client_create = reinterpret_cast<HRESULT(WINAPI*)(void**)>(resolve_acp({"AcpHal.dll", "AcpHalCreate"}));
     const auto affinity = reinterpret_cast<DWORD_PTR(WINAPI*)(DWORD_PTR)>(resolve_title_import({"MMDevAPI.dll", "SetWasapiThreadAffinityMask"}));
     if (affinity) {
-        DWORD_PTR process = 0, system = 0;
-        check(GetProcessAffinityMask(GetCurrentProcess(), &process, &system), "host process affinity is observable");
-        check(affinity(process) == 0 && GetLastError() == ERROR_NOT_SUPPORTED,
-              "unavailable WASAPI worker affinity returns a real failure, not a successful configuration");
-        if (~process) check(affinity(~process) == 0 && GetLastError() == ERROR_INVALID_PARAMETER, "foreign CPU mask retains the original parameter error");
+        check(affinity(0x20) == 0x3f && affinity(0x30) == 0x20, "WASAPI worker affinity records title-core masks and returns the previous one");
+        check(affinity(0x40) == 0 && GetLastError() == ERROR_INVALID_PARAMETER && affinity(0x3f) == 0x30,
+              "a mask outside the six title cores keeps the parameter error and the recorded mask");
     } else check(false, "WASAPI affinity ABI resolves");
+    {
+        const auto startup = reinterpret_cast<HRESULT(WINAPI*)(ULONG, DWORD)>(resolve_title_import({"MFPlat.DLL", "MFStartup"}));
+        const auto shutdown = reinterpret_cast<HRESULT(WINAPI*)()>(resolve_title_import({"MFPlat.DLL", "MFShutdown"}));
+        const auto media_type = reinterpret_cast<HRESULT(WINAPI*)(IUnknown**)>(resolve_title_import({"MFPlat.DLL", "MFCreateMediaType"}));
+        IUnknown* type = nullptr;
+        check(startup && shutdown && media_type && resolve_title_import({"MFPlat.DLL", "MFInitMediaTypeFromWaveFormatEx"}) &&
+              !resolve_title_import({"MFPlat.DLL", "MFCreateSourceResolver"}), "only the four audited MFPlat exports reach the host");
+        check(startup && startup(0x20070, 0) == S_OK && media_type(&type) == S_OK && type, "host Media Foundation starts with the title MF_VERSION");
+        if (type) type->Release();
+        if (startup) check(shutdown() == S_OK, "host Media Foundation shuts down");
+        const auto reader = reinterpret_cast<HRESULT(WINAPI*)(LPCWSTR, IUnknown*, void**)>(resolve_title_import({"MFReadWrite.dll", "MFCreateSourceReaderFromURL"}));
+        void* out = reinterpret_cast<void*>(1);
+        check(reader && reader(L"", nullptr, &out) == E_INVALIDARG && !out && reader(L"x", nullptr, nullptr) == E_POINTER,
+              "source reader validates arguments before title path translation");
+        check(!resolve_title_import({"MFReadWrite.dll", "MFCreateSinkWriterFromURL"}), "unobserved MFReadWrite export not invented");
+    }
+    {
+        using Activate = HRESULT(WINAPI*)(LPCWSTR, REFIID, PROPVARIANT*, IActivateAudioInterfaceCompletionHandler*, IActivateAudioInterfaceAsyncOperation**);
+        const auto activate = reinterpret_cast<Activate>(resolve_title_import({"MMDevAPI.dll", "ActivateAudioInterfaceAsync"}));
+        struct Completion final : IActivateAudioInterfaceCompletionHandler, IAgileObject {
+            HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            ~Completion() { CloseHandle(done); }
+            HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+                if (iid == __uuidof(IUnknown) || iid == __uuidof(IActivateAudioInterfaceCompletionHandler)) *out = static_cast<IActivateAudioInterfaceCompletionHandler*>(this);
+                else if (iid == __uuidof(IAgileObject)) *out = static_cast<IAgileObject*>(this);
+                else { *out = nullptr; return E_NOINTERFACE; }
+                return S_OK;
+            }
+            ULONG STDMETHODCALLTYPE AddRef() override { return 2; }
+            ULONG STDMETHODCALLTYPE Release() override { return 1; }
+            HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation*) override { SetEvent(done); return S_OK; }
+        } completion;
+        IActivateAudioInterfaceAsyncOperation* operation = reinterpret_cast<IActivateAudioInterfaceAsyncOperation*>(1);
+        check(activate && activate(L"", __uuidof(IAudioClient2), nullptr, &completion, &operation) == E_INVALIDARG && !operation &&
+              activate(L"x", __uuidof(IAudioClient2), nullptr, &completion, nullptr) == E_POINTER, "audio activation validates arguments");
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        {
+        ComPtr<IMMDeviceEnumerator> enumerator; ComPtr<IMMDevice> endpoint; LPWSTR id = nullptr;
+        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&enumerator))) &&
+            SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &endpoint)) && SUCCEEDED(endpoint->GetId(&id)) && activate) {
+            // FMOD's console contract: 48 kHz mix, 256-frame period, a latency-sized ring and oversized writes accepted.
+            ComPtr<IActivateAudioInterfaceAsyncOperation> pending;
+            HRESULT activated = E_FAIL; ComPtr<IUnknown> result; ComPtr<IAudioClient2> client;
+            const std::wstring path = L"\\\\?\\SWD#MMDEVAPI#" + std::wstring(id) + L"#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+            check(activate(path.c_str(), __uuidof(IAudioClient2), nullptr, &completion, pending.GetAddressOf()) == S_OK &&
+                  WaitForSingleObject(completion.done, 5000) == WAIT_OBJECT_0 && pending->GetActivateResult(&activated, &result) == S_OK &&
+                  activated == S_OK && result && SUCCEEDED(result.As(&client)), "audio activation completes with a client");
+            WAVEFORMATEX* mix = nullptr; REFERENCE_TIME period = 0, minimum = 0; UINT32 frames = 0, padding = 0; BYTE* data = nullptr;
+            ComPtr<IAudioRenderClient> render;
+            if (client && SUCCEEDED(client->GetMixFormat(&mix)) && mix) {
+                check(mix->nSamplesPerSec == 48000 && (mix->nChannels == 2 || mix->nChannels == 6 || mix->nChannels == 8), "client reports the console mix format");
+                check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 400000, 0, mix, nullptr) == S_OK, "console mix format initializes on the host endpoint");
+                check(client->GetDevicePeriod(&period, &minimum) == S_OK && period == 53333 && minimum == period, "device period is 256 frames");
+                check(client->GetBufferSize(&frames) == S_OK && frames == 2048, "buffer size follows the requested 40 ms latency in 256-frame units");
+                check(client->GetService(IID_PPV_ARGS(&render)) == S_OK && client->GetCurrentPadding(&padding) == S_OK && padding <= frames,
+                      "render client and padding view are available");
+                check(render && render->GetBuffer(frames, &data) == S_OK && data && render->ReleaseBuffer(frames, 0) == S_OK,
+                      "a full virtual buffer write is accepted and trimmed to the host space");
+                CoTaskMemFree(mix);
+            }
+        }
+        CoTaskMemFree(id);
+        }
+        if (SUCCEEDED(com)) CoUninitialize();
+    }
     if (!client_create) { check(false, "ACP client ABI resolves"); return 1; }
     void* client = nullptr;
     check(client_create && client_create(nullptr) == E_INVALIDARG && client_create(reinterpret_cast<void**>(1)) == E_INVALIDARG &&
@@ -226,7 +291,8 @@ int test_acp(const std::wstring& original) {
               connect(client, 1, UINT_MAX) == E_INVALIDARG, "queue counts validate zero and byte-size overflow");
         check(connect(client, 1024, 1024) == E_OUTOFMEMORY && state(&snapshot, 1) == S_OK && snapshot[4] == 0,
               "queue exhaustion publishes no partial connection or allocation");
-        check(shape(&empty) == S_OK && connect(client, 4, 4) == S_OK && connect(client, 4, 4) == HRESULT(0x8ac80009u) &&
+        Contexts xma{}; xma.counts = {2, 0, 0, 0, 2, 0};
+        check(shape(&xma) == S_OK && connect(client, 4, 4) == S_OK && connect(client, 4, 4) == HRESULT(0x8ac80009u) &&
               shape_release() == HRESULT(0x8ac80010u), "connected client owns its queues and prevents live context release");
         check(state(&snapshot, 1) == S_OK && snapshot[4] == 3 && snapshot[1] == 2304, "client queues reuse the charged data heap");
         check(submit(client, 2, 0, UINT_MAX, &mask, 0) == S_OK && submit(client, 3, 0, UINT_MAX, &mask, 0) == S_OK,
@@ -234,17 +300,171 @@ int test_acp(const std::wstring& original) {
         std::array<UINT, 6> received{}; received.fill(0x12345678);
         check(!message(client, &received) && received[0] == 0x12345678 && messages(client) == 0,
               "subscriptions do not fabricate audio frames, completed commands or overwrite an empty read");
-        check(submit(client, 1, 0, UINT_MAX, &mask, 0) == E_NOTIMPL && submit(client, 4, 0, UINT_MAX, nullptr, 0) == E_NOTIMPL &&
+        const std::array<UINT,4> persistent_graph{1,0,1,0};
+        check(submit(client, 1, 0, UINT_MAX, persistent_graph.data(), 0) == E_NOTIMPL && submit(client, 4, 0, UINT_MAX, nullptr, 0) == E_NOTIMPL &&
               submit(client, 2, 0, 123, &mask, 0) == E_NOTIMPL && submit(client, 2, 0, UINT_MAX, &mask, 1) == E_NOTIMPL,
               "untranslated DSP, future-frame work and notifications cannot complete successfully");
         check(submit(client, 2, 0, UINT_MAX, reinterpret_cast<void*>(1), 0) == E_INVALIDARG &&
               submit(client, 2, 0, UINT_MAX, nullptr, 0) == E_INVALIDARG && submit(client, 28, 0, UINT_MAX, &mask, 0) == E_INVALIDARG,
               "command bounds and parameter pointers preserve errors");
+        {
+            // DISABLE_XMA_CONTEXT(S): indices validated against the registered XMA array, completion reported.
+            UINT index = 1, outside = 2; std::array<UINT, 16> selection{}; selection[0] = 3;
+            void* word = nullptr; UINT word_apu = 0;
+            check(allocate(&word, &word_apu, 4, 4, 1) == S_OK && word, "notification word fixture");
+            check(submit(client, 7, 9, UINT_MAX, &outside, 0) == E_INVALIDARG && messages(client) == 0,
+                  "disable refuses a context outside the XMA array without completing");
+            check(submit(client, 7, 9, UINT_MAX, &index, 0) == S_OK && messages(client) == 0,
+                  "unsubscribed completion is not queued");
+            check(submit(client, 2, 0, UINT_MAX, &mask, 0) == S_OK, "subscribe to command completion");
+            if (word) *static_cast<UINT*>(word) = 0;
+            check(submit(client, 7, 0x100000001ull, UINT_MAX, &index, word_apu) == S_OK && word && *static_cast<UINT*>(word) == 1 &&
+                  messages(client) == 1, "disable sets its notification word and queues one completion");
+            received.fill(0);
+            check(message(client, &received) && received == std::array<UINT, 6>{0x10, 0, 7, 1, 1, 0} && messages(client) == 0,
+                  "completion message carries type 0x10, command and 64-bit id");
+            check(submit(client, 7, 2, UINT_MAX, &index, word_apu + 2) == E_INVALIDARG && messages(client) == 0,
+                  "unaligned notification words are refused before completion");
+            check(submit(client, 8, 3, UINT_MAX, selection.data(), 0) == S_OK && messages(client) == 1, "mask disable completes");
+            selection[0] = 4;
+            check(submit(client, 8, 4, UINT_MAX, selection.data(), 0) == E_INVALIDARG && messages(client) == 1,
+                  "mask disable refuses bits outside the XMA array");
+            for (UINT64 next = 5; next < 8; ++next) (void)submit(client, 7, next, UINT_MAX, &index, 0);
+            check(messages(client) == 4 && submit(client, 7, 8, UINT_MAX, &index, 0) == HRESULT(0x8ac80003u),
+                  "a full message queue refuses further completions");
+            while (message(client, &received)) {}
+            check(submit(client, 3, 0, UINT_MAX, &mask, 0) == S_OK, "unsubscribe command completion");
+            if (word) release(word);
+        }
         check(disconnect(client) == S_OK && connect(client, 4, 4) == S_OK && state(&snapshot, 1) == S_OK && snapshot[4] == 3 &&
               disconnect(client) == S_OK && shape_release() == S_OK, "reconnect reuses the same queues and disconnect relinquishes context ownership");
         reinterpret_cast<void(WINAPI*)(void*)>(table[5])(client);
         check(state(&snapshot, 1) == S_OK && snapshot[4] == 0, "client release retires all three queues");
     }
+    // Shared SHAPE contracts, with known stereo PCM already decoded into the XMA output ring.
+    // This verifies DSP/DMA publication independently of the optional external XMA2 decoder.
+    Contexts graph_contexts{}; graph_contexts.counts={1,0,0,2,1,0};
+    check(shape(&graph_contexts)==S_OK && client_create(&client)==S_OK, "graph fixture shares registered contexts and client");
+    if(client) {
+        auto** table=*static_cast<void***>(client);
+        const auto connect=reinterpret_cast<HRESULT(WINAPI*)(void*,UINT,UINT)>(table[0]);
+        const auto disconnect=reinterpret_cast<HRESULT(WINAPI*)(void*)>(table[1]);
+        const auto submit=reinterpret_cast<HRESULT(WINAPI*)(void*,UINT,UINT64,UINT,const void*,UINT)>(table[2]);
+        const auto message=reinterpret_cast<bool(WINAPI*)(void*,void*)>(table[3]);
+        const auto messages=reinterpret_cast<UINT(WINAPI*)(void*)>(table[4]);
+        check(connect(client,4,4)==S_OK, "graph fixture connects");
+        void* backing=nullptr;UINT address=0;
+        check(allocate(&backing,&address,4096,256,1)==S_OK, "graph fixture owns bounded APU memory");
+        if(backing && graph_contexts.cpu[0] && graph_contexts.cpu[3] && graph_contexts.cpu[4]) {
+            std::memset(backing,0,4096);
+            auto* entries=static_cast<UINT64*>(backing);
+            const std::array<UINT64,5> graph{0x200802001ull,0x400802001ull,0x8002000002ull,0x4010ull,0x8008010ull};
+            std::memcpy(entries,graph.data(),sizeof graph);
+            auto* src=static_cast<UINT*>(graph_contexts.cpu[0]);std::memset(src,0,32);src[1]=0x440000;src[4]=0x40000;
+            auto* xma=static_cast<UINT*>(graph_contexts.cpu[4]);std::memset(xma,0,64);
+            xma[0]=(4u<<22)|(2u<<27);xma[1]=0x38000000;xma[7]=address+256;
+            auto* pcm=reinterpret_cast<std::int16_t*>(static_cast<BYTE*>(backing)+256);
+            for(UINT i=0;i<128;++i){pcm[i*2]=std::int16_t(int(i)*257-16000);pcm[i*2+1]=std::int16_t(16000-int(i)*193);}
+            auto* dma=static_cast<UINT*>(graph_contexts.cpu[3]);std::memset(dma,0,32);
+            dma[1]=0x10000;dma[2]=address+1536;dma[3]=0x100; // Initially full: no graph side effects allowed.
+            dma[6]=address+2048;dma[7]=0x100;
+            auto* word=reinterpret_cast<volatile LONG*>(static_cast<BYTE*>(backing)+3072);
+            UINT mask=2;std::array<UINT,4> load{5,address,0,0};std::array<UINT,6> result{};
+            check(submit(client,2,0,UINT_MAX,&mask,0)==S_OK && submit(client,1,0,UINT_MAX,load.data(),address+3072)==S_OK,
+                  "valid graph accepted into the bounded pending queue");
+            entries[0]=0; // Submission must have copied entries rather than keeping a guest pointer.
+            Sleep(10);
+            check(InterlockedCompareExchange(word,0,0)==0 && src[2]==0 && messages(client)==0,
+                  "full DMA ring blocks publication and source consumption");
+            std::array<UINT,2> consume{0,2};
+            check(submit(client,16,0,UINT_MAX,consume.data(),0)==E_INVALIDARG && dma[1]==0x10000,
+                  "DMA over-consumption preserves cursors");
+            consume[1]=1;
+            check(submit(client,16,0,UINT_MAX,consume.data(),0)==S_OK, "real DMA consumption wakes the pending graph");
+            for(unsigned wait=0;wait<2000 && !messages(client);++wait)Sleep(1);
+            check(message(client,&result) && result==std::array<UINT,6>{2,0,address,0,0,0} &&
+                  InterlockedCompareExchange(word,0,0)==1, "graph completion publishes after real DSP output");
+            const auto* left=reinterpret_cast<const float*>(static_cast<BYTE*>(backing)+1536);
+            const auto* right=reinterpret_cast<const float*>(static_cast<BYTE*>(backing)+2048);
+            bool exact=true;for(UINT i=0;i<128;++i)exact=exact && left[i]==pcm[i*2]*(1.f/32768.f) && right[i]==pcm[i*2+1]*(1.f/32768.f);
+            check(exact && src[2]==128 && (xma[9]&31)==2 && (xma[1]&0x80000000u) &&
+                  dma[1]==0x10000 && dma[5]==0x10000, "stereo PCM, SRC progress and both DMA cursors match exact samples");
+            consume={1,1};check(submit(client,16,0,UINT_MAX,consume.data(),0)==S_OK && dma[5]==0 &&
+                  submit(client,16,0,UINT_MAX,consume.data(),0)==E_INVALIDARG, "DMA wrap clears full and refuses empty consumption");
+            consume={0,1};check(submit(client,16,0,UINT_MAX,consume.data(),0)==S_OK, "left DMA is consumed");
+            std::array<UINT,6> publish{0,1,1,1,1,address+4095};
+            check(submit(client,19,0,UINT_MAX,publish.data(),0)==E_INVALIDARG && !(xma[0]&(1u<<21)) && !xma[6],
+                  "XMA publication validates the entire packet span before changing context");
+            publish[5]=address;mask=0x10;
+            check(submit(client,2,0,UINT_MAX,&mask,0)==S_OK && submit(client,19,0x200000003ull,UINT_MAX,publish.data(),0)==S_OK &&
+                  (xma[0]&(1u<<21)) && (xma[1]&4095)==1 && xma[6]==address,
+                  "XMA publication updates packet count and address while preserving format fields");
+            result.fill(0);
+            check(message(client,&result) && result==std::array<UINT,6>{0x10,0,19,3,2,1} &&
+                  submit(client,19,0,UINT_MAX,publish.data(),0)==E_INVALIDARG,
+                  "publication completion carries the actual frame counter and refuses replacing live input");
+            check(submit(client,3,0,UINT_MAX,&mask,0)==S_OK, "publication completion unsubscribes");
+            mask=2;
+            // A predecoded constant signal tests the actual SRC path, history and fractional carry.
+            std::memcpy(entries,graph.data(),sizeof graph);
+            for(UINT i=0;i<256;++i){pcm[i*2]=8192;pcm[i*2+1]=-16384;}
+            xma[0]=(xma[0]&0x7ffffffu)|(2u<<27);xma[1]&=0x7fffffffu; // Four full blocks, starting at read=2.
+            src[1]=0x420000;src[4]=0x20000;
+            for(UINT pass=0;pass<6;++pass) {
+                if(pass==2){src[1]=0x41184e;src[4]=0x1184e;}
+                if(pass>=4){src[1]=0x44480e;src[4]=0x4480e;xma[0]=(xma[0]&0x7ffffffu)|((xma[9]&31)<<27);xma[1]&=0x7fffffffu;}
+                const UINT rate=src[4],previous=src[2],fraction=src[3]&0x3ffff;
+                *word=0;
+                check(submit(client,1,0,UINT_MAX,load.data(),address+3072)==S_OK, "constant-rate SRC graph accepted");
+                for(unsigned wait=0;wait<2000 && !messages(client);++wait)Sleep(1);
+                result.fill(0);
+                check(message(client,&result) && result[0]==2 && InterlockedCompareExchange(word,0,0)==1,
+                      "SRC graph produces a real completion");
+                bool constant=true;
+                for(UINT i=pass ? 0:20;i<128;++i)constant=constant && std::abs(left[i]-.25f)<1e-6f && std::abs(right[i]+.5f)<1e-6f;
+                check(constant && src[2]==previous+((fraction+rate*128)>>18) && (src[3]&0x3ffff)==((fraction+rate*128)&0x3ffff),
+                      "Kaiser SRC preserves DC, stereo history, consumed frames and fractional phase across graphs");
+                consume={0,1};check(submit(client,16,0,UINT_MAX,consume.data(),0)==S_OK, "consume resampled left output");
+                consume={1,1};check(submit(client,16,0,UINT_MAX,consume.data(),0)==S_OK, "consume resampled right output");
+            }
+            const UINT before_unsupported=src[2];
+            src[1]=0x5fffff;src[4]=0x1fffff;*word=0;
+            std::memcpy(entries,graph.data(),sizeof graph);
+            check(submit(client,1,0,UINT_MAX,load.data(),address+3072)==S_OK, "unsupported pitch accepted for explicit worker validation");
+            HRESULT failure=S_OK;
+            for(unsigned wait=0;wait<2000 && failure==S_OK;++wait){Sleep(1);failure=submit(client,2,0,UINT_MAX,&mask,0);}
+            check(failure==E_NOTIMPL && !messages(client) && InterlockedCompareExchange(word,0,0)==0 && src[2]==before_unsupported && !dma[1] && !dma[5],
+                  "unsupported SRC reports failure without output or fabricated completion");
+            check(disconnect(client)==S_OK && connect(client,4,4)==S_OK, "new connection retires the failed graph and its SRC history");
+            std::memset(src,0,32);src[1]=0x420000;src[4]=0x20000;
+            std::memset(pcm,0,1024);pcm[40]=16384;pcm[41]=-16384;
+            xma[0]=4u<<22;xma[1]=0x38000000;xma[9]=0;
+            dma[1]=dma[5]=0;*word=0;mask=2;
+            check(submit(client,2,0,UINT_MAX,&mask,0)==S_OK && submit(client,1,0,UINT_MAX,load.data(),address+3072)==S_OK,
+                  "stereo impulse enters the same SRC graph path");
+            for(unsigned wait=0;wait<2000 && !messages(client);++wait)Sleep(1);
+            check(message(client,&result), "impulse graph completes");
+            float energy=0;bool opposite=true;
+            for(UINT i=0;i<128;++i){energy+=left[i];opposite=opposite && right[i]==-left[i];}
+            check(left[40]>.4245f && left[40]<.4255f && std::abs(energy-1.f)<.003f && opposite && src[2]==64,
+                  "half-rate impulse retains Kaiser cutoff, area, stereo polarity and source timing");
+            check(disconnect(client)==S_OK && connect(client,4,4)==S_OK, "aliased stereo graph starts with fresh voice state");
+            src[2]=src[3]=0;xma[0]=4u<<22;xma[1]=0x38000000;xma[9]=0;dma[1]=dma[5]=0;
+            entries[2]=(UINT64{1}<<38)|(UINT64{1}<<25)|2; // Both channels publish to mix 1.
+            entries[4]=(UINT64{1}<<27)|(UINT64{1}<<14)|16; // Both DMA outputs read that shared mix.
+            check(submit(client,2,0,UINT_MAX,&mask,0)==S_OK && submit(client,1,0,UINT_MAX,load.data(),0)==S_OK,
+                  "stereo destination alias remains a valid graph");
+            for(unsigned wait=0;wait<2000 && !messages(client);++wait)Sleep(1);
+            check(message(client,&result), "aliased stereo graph completes");
+            bool aliased=true;for(UINT i=0;i<128;++i)aliased=aliased && left[i]==right[i];
+            check(aliased && left[40]<-.4245f && left[40]>-.4255f,
+                  "planar publication preserves the reference's last-channel result for aliased mixes");
+        }
+        check(disconnect(client)==S_OK, "graph worker relinquishes client state on disconnect");
+        reinterpret_cast<void(WINAPI*)(void*)>(table[5])(client);
+        if(backing)release(backing);
+    }
+    check(shape_release()==S_OK, "graph context arrays release after worker disconnect");
     std::array<void*, 5> clients{};
     for (auto& item : clients) check(client_create(&item) == S_OK && item, "independent ACP client instance");
     for (unsigned i = 0; i < clients.size(); ++i) if (clients[i]) {
@@ -355,6 +575,25 @@ public:
 };
 }
 int main(int argc,char** argv) {
+    {
+        std::array<BYTE,2048> packet{};packet[0]=3<<2;
+        const auto length=[&](UINT position,UINT value) {
+            for(UINT i=0;i<15;++i)packet[(position+i)/8]|=BYTE(((value>>(14-i))&1)<<(7-((position+i)&7)));
+        };
+        length(32,200);length(232,300);length(532,400);
+        UINT frames=99;
+        check(xma_seek_frames(packet,32,frames)==S_OK && frames==0 && xma_seek_frames(packet,532,frames)==S_OK && frames==2,
+              "XMA initial seek counts complete MSB-first frames");
+        frames=99;
+        check(xma_seek_frames(packet,533,frames)==E_INVALIDARG && frames==99 &&
+              xma_seek_frames(packet,31,frames)==E_INVALIDARG && xma_seek_frames(std::span(packet).first(2047),32,frames)==E_INVALIDARG,
+              "partial frames, header offsets and truncated packets preserve seek output on failure");
+        packet.fill(0);packet[0]=1<<2;packet[2]=64; // First complete frame starts eight bits after the header.
+        check(xma_seek_frames(packet,40,frames)==S_OK && frames==0 && xma_seek_frames(packet,32,frames)==E_INVALIDARG,
+              "seek honors the packet continuation offset");
+        packet.fill(0);packet[0]=1<<2;length(32,16383);
+        check(xma_seek_frames(packet,200,frames)==E_INVALIDARG, "frame length cannot cross the packet boundary");
+    }
     if (argc == 3 && std::strcmp(argv[1], "--acp") == 0) return test_acp(std::filesystem::path(argv[2]).wstring());
     if (argc==2 && std::strcmp(argv[1],"--xaudio")==0) {
         CoInitializeEx(nullptr,COINIT_MULTITHREADED);

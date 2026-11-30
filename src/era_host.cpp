@@ -140,10 +140,14 @@ void* resolve_host_module(const ImportRequest& request) {
         return module ? reinterpret_cast<void*>(GetProcAddress(module, request.name.c_str())) : nullptr;
     }
     if (same_library(request.library, "ws2_32.dll")) return socket_import(request);
-    // FH2 141a62890 requests desktop IAudioClient2 and the standard five-argument async ABI.
-    if (same_library(request.library, "mmdevapi.dll") && request.name == "ActivateAudioInterfaceAsync") {
-        const HMODULE module = LoadLibraryExW(L"mmdevapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        return module ? reinterpret_cast<void*>(GetProcAddress(module, "ActivateAudioInterfaceAsync")) : nullptr;
+    // FH2's FMOD calls MFStartup with the desktop MF_VERSION 0x20070; reference 14003af60 forwards these four names.
+    if (same_library(request.library, "mfplat.dll")) {
+        for (const auto* name : {"MFStartup", "MFShutdown", "MFCreateMediaType", "MFInitMediaTypeFromWaveFormatEx"}) {
+            if (request.name != name) continue;
+            const HMODULE module = LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            return module ? reinterpret_cast<void*>(GetProcAddress(module, name)) : nullptr;
+        }
+        return nullptr;
     }
     if (same_library(request.library, "bcrypt.dll") && request.name == "BCryptGenRandom") {
         const HMODULE module = LoadLibraryExW(L"bcrypt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);

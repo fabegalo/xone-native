@@ -33,6 +33,10 @@ HRESULT title_local_user_identity(GUID* identity, std::uint32_t* local_id);
 HRESULT title_local_user(void** user); // Retained snapshot of the selected session profile.
 // Windows.Xbox.UI.SystemUI (statics; observed slots only).
 HRESULT xbox_system_ui_factory(REFIID iid, void** factory);
+// Windows.Xbox.Multiplayer.Party (offline statics: events only; other slots trap).
+HRESULT xbox_party_factory(REFIID iid, void** factory);
+// Async operation already completed with HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE) (offline service).
+HRESULT offline_service_operation(const wchar_t* runtime_class, void** operation);
 HRESULT connected_storage_factory(REFIID iid, void** factory);
 // Host lifecycle: start before title initialization, flush accepted snapshots,
 // then close/join before changing profiles or unmapping the title image.

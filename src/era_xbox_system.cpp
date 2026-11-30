@@ -443,6 +443,12 @@ HRESULT offline_token_operation(void** out) {
     constexpr GUID iid{0xe6c6e9b1,0x363d,0x54fe,{0x80,0x8b,0x89,0xda,0x6b,0xcf,0x78,0xbf}};
     return make_user_operation(iid,L"xone.OfflineTokenRequest",nullptr,HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE),out);
 }
+} // namespace
+// Offline service request: completes at once with the network error an offline console reports.
+HRESULT offline_service_operation(const wchar_t* runtime_class,void** out) {
+    return make_user_operation(GUID_NULL,runtime_class,nullptr,HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE),out);
+}
+namespace {
 HRESULT STDMETHODCALLTYPE show_account_picker(WinrtObject*,IUnknown*,INT32 options,void** out) try {
     if(!out)return E_POINTER;*out=nullptr;
     if(options<0 || options>2)return E_INVALIDARG;

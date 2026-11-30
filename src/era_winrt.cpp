@@ -32,6 +32,7 @@ constexpr TitleClass title_classes[]{
     {L"Windows.Xbox.Services.XboxLiveConfiguration", &xbox_live_configuration_factory},
     {L"Windows.Xbox.System.User", &xbox_user_factory},
     {L"Windows.Xbox.UI.SystemUI", &xbox_system_ui_factory},
+    {L"Windows.Xbox.Multiplayer.Party", &xbox_party_factory},
     {L"Windows.Xbox.Storage.ConnectedStorageSpace", &connected_storage_factory},
     {L"Windows.Xbox.Input.Controller", &xbox_controller_factory},
     {L"Windows.Xbox.Input.Gamepad", &xbox_gamepad_factory},

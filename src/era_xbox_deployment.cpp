@@ -12,8 +12,14 @@
 
 #include <activation.h>
 #include <atomic>
+#include <cstdio>
 #include <memory>
+#include <new>
+#include <system_error>
+#include <thread>
+#include <vector>
 #include <weakreference.h>
+#include <winstring.h>
 #include <wrl/client.h>
 #include <algorithm>
 
@@ -151,9 +157,19 @@ HRESULT STDMETHODCALLTYPE are_chunks_installed(WinrtObject*,IInspectable* chunks
     if(SUCCEEDED(hr))*out=all;return hr;
 }
 
+// UpdateInstallOrder(IIterable<UINT32>, UpdateInstallOrderBehavior), reference 1404d10a0:
+// only the default behavior is valid and every chunk must already be local.
+HRESULT STDMETHODCALLTYPE update_install_order(WinrtObject* self,IInspectable* chunks,INT32 behavior) {
+    if(behavior!=0)return E_INVALIDARG;
+    boolean all=false;
+    const HRESULT hr=are_chunks_installed(self,chunks,&all);
+    return FAILED(hr) ? hr : all ? S_OK : HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+}
+
 WinrtObject& current() {
     static const auto vt = [] {
         auto t = winrt_vtable();
+        t[6] = reinterpret_cast<const void*>(&update_install_order);
         t[7] = reinterpret_cast<const void*>(&is_chunk_installed);
         t[8] = reinterpret_cast<const void*>(&are_chunks_installed);
         return t;
@@ -339,12 +355,60 @@ HRESULT STDMETHODCALLTYPE query(Watcher* self,REFIID iid,void** out) {
 }
 template<WinrtEvent Watcher::* Event>
 HRESULT STDMETHODCALLTYPE add(Watcher* self,IUnknown* handler,std::int64_t* token) {return (self->*Event).add(handler,token);}
+// ChunkCompletedEventArgs: IInspectable plus get_ChunkId at slot 6 (FH2 1411ceaa0).
+struct ChunkArgs { const void* const* vtable; std::atomic<ULONG> refs{1}; UINT32 chunk=0; };
+constexpr wchar_t chunk_args_name[]=L"Windows.Xbox.Management.Deployment.ChunkCompletedEventArgs";
+HRESULT STDMETHODCALLTYPE args_query(ChunkArgs* self,REFIID iid,void** out) {
+    if(!out)return E_POINTER;*out=nullptr;
+    if(iid!=__uuidof(IUnknown) && iid!=__uuidof(IInspectable) && iid!=__uuidof(IAgileObject))return E_NOINTERFACE;
+    ++self->refs;*out=self;return S_OK;
+}
+ULONG STDMETHODCALLTYPE args_retain(ChunkArgs* self) {return ++self->refs;}
+ULONG STDMETHODCALLTYPE args_release(ChunkArgs* self) {const auto n=--self->refs;if(!n)delete self;return n;}
+HRESULT STDMETHODCALLTYPE args_iids(ChunkArgs*,ULONG* count,IID** iids) {
+    if(!count || !iids)return E_POINTER;*count=0;*iids=nullptr;return S_OK;
+}
+HRESULT STDMETHODCALLTYPE args_name(ChunkArgs*,HSTRING* out) {
+    if(!out)return E_POINTER;return WindowsCreateString(chunk_args_name,UINT32(std::size(chunk_args_name)-1),out);
+}
+HRESULT STDMETHODCALLTYPE args_trust(ChunkArgs*,TrustLevel* out) {if(!out)return E_POINTER;*out=BaseTrust;return S_OK;}
+HRESULT STDMETHODCALLTYPE args_chunk(ChunkArgs* self,UINT32* out) {if(!out)return E_POINTER;*out=self->chunk;return S_OK;}
+// FH2 141012110 loads audio banks only for chunks its cache learned from IsChunkInstalled or from
+// ChunkCompleted. A chunk already local in the package catalog has completed, so each new subscriber
+// is told so once, from a separate thread as the system's notification would be. Nothing absent from
+// the catalog is ever reported and progress/transfer completion stay silent.
+HRESULT STDMETHODCALLTYPE add_chunk(Watcher* self,IUnknown* handler,std::int64_t* token) {
+    const HRESULT hr=self->chunk.add(handler,token);if(FAILED(hr))return hr;
+    std::vector<std::uint32_t> catalog;
+    if(const HRESULT listed=title_installed_chunks(catalog);FAILED(listed)) {
+        std::fprintf(stderr,"xone-era: ChunkCompleted has no package catalog (0x%08lX)\n",listed);
+        return hr;
+    }
+    retain(self);handler->AddRef();
+    try {
+        std::thread([self,handler,catalog=std::move(catalog)] {
+            static const void* const args_table[]{reinterpret_cast<const void*>(&args_query),reinterpret_cast<const void*>(&args_retain),
+                reinterpret_cast<const void*>(&args_release),reinterpret_cast<const void*>(&args_iids),reinterpret_cast<const void*>(&args_name),
+                reinterpret_cast<const void*>(&args_trust),reinterpret_cast<const void*>(&args_chunk)};
+            using Invoke=HRESULT(STDMETHODCALLTYPE*)(IUnknown*,IInspectable*,IInspectable*);
+            const auto invoke=reinterpret_cast<Invoke>((*reinterpret_cast<void***>(handler))[3]);
+            for(const auto chunk:catalog) {
+                auto* args=new(std::nothrow) ChunkArgs{args_table};if(!args)break;
+                args->chunk=chunk;
+                invoke(handler,reinterpret_cast<IInspectable*>(self),reinterpret_cast<IInspectable*>(args));
+                args_release(args);
+            }
+            handler->Release();release(self);
+        }).detach();
+    } catch(const std::system_error&) {handler->Release();release(self);}
+    return hr;
+}
 template<WinrtEvent Watcher::* Event>
 HRESULT STDMETHODCALLTYPE remove(Watcher* self,std::int64_t token) {return (self->*Event).remove(token);}
 const auto& table() {
     static const auto methods=[] {auto t=winrt_vtable();
         t[0]=reinterpret_cast<const void*>(&query);t[1]=reinterpret_cast<const void*>(&retain);t[2]=reinterpret_cast<const void*>(&release);
-        t[7]=reinterpret_cast<const void*>(&add<&Watcher::chunk>);t[8]=reinterpret_cast<const void*>(&remove<&Watcher::chunk>);
+        t[7]=reinterpret_cast<const void*>(&add_chunk);t[8]=reinterpret_cast<const void*>(&remove<&Watcher::chunk>);
         t[9]=reinterpret_cast<const void*>(&add<&Watcher::progress>);t[10]=reinterpret_cast<const void*>(&remove<&Watcher::progress>);
         t[11]=reinterpret_cast<const void*>(&add<&Watcher::completed>);t[12]=reinterpret_cast<const void*>(&remove<&Watcher::completed>);
         return t;}();return methods;
@@ -359,8 +423,8 @@ HRESULT STDMETHODCALLTYPE create(WinrtObject*,IInspectable* selected,void** out)
         value->vtable=table().data();value->runtime_class=name;value->iid=iid_watcher;value->query=nullptr;
         value->weak=new Weak();value->weak->owner=value.get();value->source.owner=value.get();
         selected->AddRef();value->package=selected;
-        // A read-only session has no transfer producer. Registration never
-        // synthesizes chunk/progress/completion events or installation success.
+        // A read-only session has no transfer producer: only ChunkCompleted for chunks
+        // already local is raised (add_chunk); progress and completion stay silent.
         *out=value.release();return S_OK;
     } catch(const std::bad_alloc&){return E_OUTOFMEMORY;}
 }

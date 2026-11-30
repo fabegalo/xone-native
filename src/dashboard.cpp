@@ -75,6 +75,17 @@ const std::map<std::string, std::string>& portuguese() {
         {"Locally recreated dashboard. Not Xbox One SystemOS.", "Dashboard recriada localmente. Não é o SystemOS do Xbox One."},
         {"Console state", "Estado do console"}, {"Settings saved", "Configurações salvas"},
         {"The console state could not be saved", "Não foi possível salvar o estado do console"},
+        {"Community", "Comunidade"}, {"OneGuide", "OneGuide"}, {"Store", "Loja"}, {"Friends", "Amigos"},
+        {"Party", "Festa"}, {"Messages", "Mensagens"}, {"Notifications", "Notificações"}, {"Snap", "Ancorar"},
+        {"Manage game", "Gerenciar jogo"}, {"Queue", "Fila"}, {"Sort: recent", "Ordenar: recentes"},
+        {"Sort: A-Z", "Ordenar: A-Z"}, {"All settings", "Todas as configurações"}, {"Add someone", "Adicionar alguém"},
+        {"Profile settings", "Configurações do perfil"}, {"Nothing queued", "Nada na fila"},
+        {"No notifications", "Nenhuma notificação"}, {"Offline", "Offline"},
+        {"Xbox Live isn't available in this local dashboard.", "A Xbox Live não está disponível nesta dashboard local."},
+        {"Nothing here is simulated: no friends, parties, messages, feeds or store.", "Nada aqui é simulado: sem amigos, festas, mensagens, feeds ou loja."},
+        {"Snapping apps isn't available in this local dashboard.", "Ancorar apps não está disponível nesta dashboard local."},
+        {"Pin games from My games & apps with the Menu button", "Fixe jogos em Meus jogos e apps com o botão Menu"},
+        {"Recent", "Recentes"}, {"Size", "Tamanho"}, {"Pin", "Fixar"},
     };
     return table;
 }
@@ -167,6 +178,24 @@ std::vector<const console::Title*> Dashboard::sorted_titles() const {
     return out;
 }
 
+const std::vector<Dashboard::GuideTab>& Dashboard::guide_tabs() {
+    // Profile, Friends, Party, Messages, Notifications, Settings, Snap as in the November 2015 guide;
+    // Home holds Home / My games & apps / return / quit, which 2015 reached with the Xbox button.
+    static const std::vector<GuideTab> tabs{{"Profile", 0, false}, {"Home", 0xE80F, false}, {"Friends", 0xE716, true},
+        {"Party", 0xE7F6, true}, {"Messages", 0xE8BD, true}, {"Notifications", 0xEA8F, false},
+        {"Settings", 0xE713, false}, {"Snap", 0xE7C4, false}};
+    return tabs;
+}
+
+void Dashboard::open_guide() {
+    guide_open = true;
+    guide_tab = 1;
+    guide_focus = "guide:home";
+    platform_.focus_dashboard();
+    platform_.play(Sound::open);
+    ++serial;
+}
+
 std::string Dashboard::header() const {
     switch (page) {
         case Page::library: return translate("My games & apps");
@@ -238,41 +267,82 @@ std::vector<Item> Dashboard::page_items(Page which) const {
         break;
     }
     case Page::home: {
-        if (!titles.empty()) {
-            auto hero = title_tile(titles.front(), Kind::hero, {96, 150, 852, 480});
-            hero.detail = titles.front()->last_played ? translate("Last played") : titles.front()->publisher;
-            out.push_back(std::move(hero));
-        } else {
-            out.push_back(action("home:add", Kind::hero, {96, 150, 852, 480}, translate("Add games"), 0xE710, [self] {
-                std::filesystem::path folder;
-                if (self->platform_.pick_folder(folder)) self->import_folder(folder);
-            }));
-            out.back().detail = translate("Choose a folder that contains extracted title packages");
-        }
-        const Rect grid[] = {{964, 150, 426, 232}, {1406, 150, 426, 232}, {964, 398, 426, 232}, {1406, 398, 426, 232}};
-        std::size_t slot = 0;
-        for (std::size_t i = 1; i < titles.size() && i <= 3; ++i) out.push_back(title_tile(titles[i], Kind::tile, grid[slot++]));
-        out.push_back(action("home:library", Kind::action_tile, grid[slot], translate("My games & apps"), 0xE7FC,
-                             [self] { self->go(Page::library); }));
-        int index = 0;
-        const auto next = [&] { Rect r{96 + (index % 8) * 220, 710 + (index / 8) * 220, 204, 204}; ++index; return r; };
-        for (const auto* t : titles) if (t->pinned) out.push_back(title_tile(t, Kind::tile, next()));
-        out.push_back(action("home:settings", Kind::action_tile, next(), translate("Settings"), 0xE713, [self] { self->go(Page::settings); }));
-        out.push_back(action("home:import", Kind::action_tile, next(), translate("Add games"), 0xE8B7, [self] {
+        const auto pick = [self] {
             std::filesystem::path folder;
             if (self->platform_.pick_folder(folder)) self->import_folder(folder);
-        }));
+        };
+        if (home_tab != 0) { // Community, OneGuide and Store need Xbox Live: an explicit offline state, nothing simulated
+            out.push_back(action("home:offline", Kind::button, {760, 640, 400, 64}, translate("My games & apps"), 0xE7FC,
+                                 [self] { self->go(Page::library); }));
+            break;
+        }
+        // NXOE 2015 Home: the most recent title (first, so it takes the initial focus) with its contextual items,
+        // quick links on the left, recents below, then Pins.
+        if (titles.empty()) {
+            out.push_back(action("home:add", Kind::hero, {352, 150, 816, 466}, translate("Add games"), 0xE710, pick));
+            out.back().detail = translate("Choose a folder that contains extracted title packages");
+        } else {
+            const auto* t = titles.front();
+            auto hero = title_tile(t, Kind::hero, {352, 150, 816, 466});
+            hero.detail = t->last_played ? translate("Last played") : t->publisher;
+            out.push_back(std::move(hero));
+            const auto id = t->id;
+            out.push_back(action("home:ctx:manage", Kind::action_tile, {1184, 150, 640, 144}, translate("Manage game"), 0xE90F,
+                                 [self, id] { self->selected_title = id; self->go(Page::details); }));
+            out.back().detail = t->name;
+            out.push_back(action("home:ctx:check", Kind::action_tile, {1184, 311, 640, 144}, translate("Check compatibility"), 0xE73E,
+                                 [self, id] { self->check(id); }));
+            out.back().detail = translate("Compatibility") + ": " + translate(id == checking_title ? "Checking" :
+                t->readiness == console::Readiness::ready ? "Ready" : t->readiness == console::Readiness::blocked ? "Blocked" : "Not checked");
+            out.push_back(action("home:ctx:pin", Kind::action_tile, {1184, 472, 640, 144}, translate(t->pinned ? "Unpin from Home" : "Pin to Home"),
+                                 t->pinned ? 0xE77A : 0xE718, [self, id] {
+                if (auto* entry = console::find_title(self->state, id)) { entry->pinned = !entry->pinned; self->persist(); }
+            }));
+            out.back().detail = translate("Pins");
+        }
+        out.push_back(action("home:library", Kind::action_tile, {96, 150, 240, 225}, translate("My games & apps"), 0xE7FC,
+                             [self] { self->go(Page::library); }));
+        out.push_back(action("home:settings", Kind::action_tile, {96, 391, 240, 104}, translate("Settings"), 0xE713,
+                             [self] { self->go(Page::settings); }));
+        out.push_back(action("home:import", Kind::action_tile, {96, 511, 240, 105}, translate("Add games"), 0xE8B7, pick));
+        for (std::size_t i = 1; i < titles.size() && i <= 7; ++i)
+            out.push_back(title_tile(titles[i], Kind::tile, {352 + static_cast<int>(i - 1) * 212, 640, 196, 196}));
+        int index = 0;
+        for (const auto* t : titles)
+            if (t->pinned) {
+                out.push_back(title_tile(t, Kind::tile, {96 + (index % 8) * 216, 920 + (index / 8) * 216, 200, 200}));
+                out.back().key = "pin:" + t->id; // the same title may also be in recents
+                ++index;
+            }
+        if (!index) {
+            out.push_back(action("home:pins", Kind::action_tile, {96, 920, 640, 200}, translate("My games & apps"), 0xE718,
+                                 [self] { self->go(Page::library); }));
+            out.back().detail = translate("Pin games from My games & apps with the Menu button");
+        }
         break;
     }
     case Page::library: {
-        out.push_back(action("lib:games", Kind::menu, {96, 200, 360, 64}, translate("Games") + "  " + std::to_string(titles.size()), 0xE7FC,
-                             [self] { self->notify(self->translate("My games & apps")); }));
-        out.back().selected = true;
-        out.push_back(action("lib:import", Kind::menu, {96, 272, 360, 64}, translate("Import folder"), 0xE8B7, [self] {
+        std::vector<const console::Title*> shown;
+        if (library_category == 0) shown = titles;
+        else for (const auto* t : titles)
+            if (t->id == checking_title || std::find(check_queue_.begin(), check_queue_.end(), t->id) != check_queue_.end()) shown.push_back(t);
+        if (library_by_name)
+            std::stable_sort(shown.begin(), shown.end(), [](const auto* a, const auto* b) { return a->name < b->name; });
+        std::size_t queued = check_queue_.size() + (checking_title.empty() ? 0 : 1);
+        const std::pair<std::string, std::size_t> categories[] = {{translate("Games"), titles.size()}, {translate("Queue"), queued}};
+        for (int i = 0; i < 2; ++i) {
+            out.push_back(action("lib:cat:" + std::to_string(i), Kind::menu, {96, 200 + i * 72, 360, 64},
+                                 categories[i].first + "  " + std::to_string(categories[i].second), i ? 0xE896 : 0xE7FC,
+                                 [self, i] { self->library_category = i; ++self->serial; }));
+            out.back().selected = i == library_category;
+        }
+        out.push_back(action("lib:sort", Kind::menu, {96, 376, 360, 64}, translate(library_by_name ? "Sort: A-Z" : "Sort: recent"), 0xE8CB,
+                             [self] { self->library_by_name = !self->library_by_name; ++self->serial; }));
+        out.push_back(action("lib:import", Kind::menu, {96, 448, 360, 64}, translate("Import folder"), 0xE8B7, [self] {
             std::filesystem::path folder;
             if (self->platform_.pick_folder(folder)) self->import_folder(folder);
         }));
-        out.push_back(action("lib:rescan", Kind::menu, {96, 344, 360, 64}, translate("Rescan library"), 0xE72C, [self] { self->rescan(); }));
+        out.push_back(action("lib:rescan", Kind::menu, {96, 520, 360, 64}, translate("Rescan library"), 0xE72C, [self] { self->rescan(); }));
         if (titles.empty()) {
             out.push_back(action("lib:empty", Kind::hero, {520, 200, 1304, 400}, translate("No games yet"), 0xE8B7, [self] {
                 std::filesystem::path folder;
@@ -280,9 +350,9 @@ std::vector<Item> Dashboard::page_items(Page which) const {
             }));
             out.back().detail = translate("Choose a folder that contains extracted title packages");
         }
-        for (std::size_t i = 0; i < titles.size(); ++i) {
-            auto tile = title_tile(titles[i], Kind::tile, {520 + static_cast<int>(i % 5) * 260, 200 + static_cast<int>(i / 5) * 260, 244, 244});
-            const auto* t = titles[i];
+        for (std::size_t i = 0; i < shown.size(); ++i) {
+            auto tile = title_tile(shown[i], Kind::tile, {520 + static_cast<int>(i % 6) * 220, 200 + static_cast<int>(i / 6) * 220, 204, 204});
+            const auto* t = shown[i];
             tile.value = t->id == checking_title ? translate("Checking") :
                          t->readiness == console::Readiness::ready ? translate("Ready") :
                          t->readiness == console::Readiness::blocked ? translate("Blocked") : translate("Not checked");
@@ -527,46 +597,76 @@ std::vector<Item> Dashboard::settings_options() const {
 std::vector<Item> Dashboard::guide_items() const {
     auto* self = const_cast<Dashboard*>(this);
     std::vector<Item> out;
-    int y = 120;
-    const auto entry = [&](std::string key, std::string label, char32_t icon, std::function<void()> run, int height = 64) {
+    const auto& tabs = guide_tabs();
+    const auto* p = profile();
+    for (int i = 0; i < static_cast<int>(tabs.size()); ++i) { // vertical section rail
+        Item item;
+        item.key = "guide:tab:" + std::to_string(i);
+        item.kind = i == 0 ? Kind::profile : Kind::menu;
+        item.rect = {0, 120 + i * 88, 104, 88};
+        item.label = translate(tabs[static_cast<std::size_t>(i)].name);
+        item.glyph = tabs[static_cast<std::size_t>(i)].glyph ? glyph(tabs[static_cast<std::size_t>(i)].glyph) : std::string{};
+        item.value = p ? std::to_string(p->avatar) : "0";
+        item.selected = i == guide_tab;
+        item.activate = [self, i] { self->guide_tab = i; self->guide_focus = "guide:tab:" + std::to_string(i); ++self->serial; };
+        out.push_back(std::move(item));
+    }
+    int y = guide_tab == 0 ? 280 : 128;
+    const auto entry = [&](std::string key, std::string label, char32_t icon, std::function<void()> run) {
         Item item;
         item.key = std::move(key);
         item.kind = Kind::menu;
-        item.rect = {32, y, 496, height};
+        item.rect = {128, y, 488, 64};
         item.label = std::move(label);
         item.glyph = icon ? glyph(icon) : std::string{};
         item.activate = [self, run = std::move(run)] { self->guide_open = false; run(); ++self->serial; };
-        y += height + 8;
+        y += 72;
         out.push_back(std::move(item));
     };
-    if (const auto* p = profile()) {
-        entry("guide:profile", p->name, 0, [self] { self->history_.clear(); self->go(Page::sign_in); self->history_.clear(); }, 96);
-        out.back().kind = Kind::profile;
-        out.back().value = std::to_string(p->avatar);
-        out.back().detail = translate("Switch profile");
-    }
-    entry("guide:home", translate("Home"), 0xE80F, [self] { self->history_.clear(); self->go(Page::home); self->history_.clear(); });
-    entry("guide:library", translate("My games & apps"), 0xE7FC, [self] { self->go(Page::library); });
-    if (const auto* t = title(session_title)) {
-        y += 16;
-        entry("guide:return", translate("Return to game") + ": " + t->name, 0xE768, [self] {
-            self->go(Page::session);
-            self->session_.focus_title();
+    const auto home = [self] { self->history_.clear(); self->go(Page::home); self->history_.clear(); };
+    switch (guide_tab) {
+    case 0:
+        entry("guide:profile", translate("Switch profile"), 0xE748, [self] { self->history_.clear(); self->go(Page::sign_in); self->history_.clear(); });
+        entry("guide:add", translate("Add new"), 0xE8FA, [self] { self->open_keyboard("create", {}); });
+        entry("guide:profile-settings", translate("Profile settings"), 0xE77B, [self] {
+            self->settings_category = 0;
+            self->go(Page::settings);
         });
-        entry("guide:quit", translate("Quit game") + ": " + t->name, 0xE711, [self] { self->quit_title(); });
-        y += 16;
+        entry("guide:signout", translate("Sign out"), 0xE8AB, [self] {
+            self->profile_id.clear();
+            self->history_.clear();
+            self->page = Page::sign_in;
+        });
+        break;
+    case 1:
+        entry("guide:home", translate("Home"), 0xE80F, home);
+        entry("guide:library", translate("My games & apps"), 0xE7FC, [self] { self->go(Page::library); });
+        if (const auto* t = title(session_title)) {
+            entry("guide:return", translate("Return to game") + ": " + t->name, 0xE768, [self] {
+                self->go(Page::session);
+                self->session_.focus_title();
+            });
+            entry("guide:quit", translate("Quit game") + ": " + t->name, 0xE711, [self] { self->quit_title(); });
+        }
+        y += 40; // "Recent" heading drawn by the renderer
+        for (const auto* t : sorted_titles()) {
+            if (y > 960 || t->id == session_title) continue;
+            const auto id = t->id;
+            entry("guide:recent:" + id, t->name, 0xE7FC, [self, id] { self->launch(id); });
+            out.back().image = t->logo;
+            out.back().color = title_color(*t);
+        }
+        break;
+    case 6:
+        entry("guide:settings", translate("All settings"), 0xE713, [self] { self->go(Page::settings); });
+        entry("guide:exit", translate("Exit xone-native"), 0xE7E8, [self] {
+            if (self->session_title.empty()) { self->platform_.request_exit(); return; }
+            self->confirm(self->translate("Exit xone-native"), self->translate("Quitting closes the running title."),
+                          self->translate("Exit"), [self] { self->platform_.request_exit(); });
+        });
+        break;
+    default: break; // Friends, Party, Messages: Xbox Live, offline. Notifications and Snap: drawn, not focusable.
     }
-    entry("guide:settings", translate("Settings"), 0xE713, [self] { self->go(Page::settings); });
-    entry("guide:signout", translate("Sign out"), 0xE8AB, [self] {
-        self->profile_id.clear();
-        self->history_.clear();
-        self->page = Page::sign_in;
-    });
-    entry("guide:exit", translate("Exit xone-native"), 0xE7E8, [self] {
-        if (self->session_title.empty()) { self->platform_.request_exit(); return; }
-        self->confirm(self->translate("Exit xone-native"), self->translate("Quitting closes the running title."),
-                      self->translate("Exit"), [self] { self->platform_.request_exit(); });
-    });
     return out;
 }
 
@@ -578,6 +678,8 @@ void Dashboard::persist() {
 
 void Dashboard::notify(const std::string& text, char32_t icon) {
     toasts.push_back({text, glyph(icon), 5.0});
+    notification_log.push_front(text);
+    if (notification_log.size() > 10) notification_log.pop_back();
     while (toasts.size() > 3) toasts.pop_front();
     ++serial;
 }
@@ -828,17 +930,28 @@ void Dashboard::text(char32_t c) {
 void Dashboard::move(Button b) {
     const auto list = guide_open ? guide_items() : items();
     const auto* current = focused(list);
-    if (!current) return;
+    if (!current) {
+        if (b == Button::left && !guide_open && page == Page::home && !profile_id.empty()) open_guide();
+        return;
+    }
     if ((b == Button::left || b == Button::right) && current->adjust && !guide_open) {
         current->adjust(b == Button::right ? 1 : -1);
         ++serial;
+        return;
+    }
+    const auto rail = [](const Item& i) { return i.key.starts_with("guide:tab:"); };
+    if (guide_open && (b == Button::left || b == Button::right)) {
+        // Guide: right enters the section's content, left returns to its rail icon.
+        if (rail(*current) == (b == Button::left)) return;
+        for (const auto& item : list)
+            if (b == Button::left ? item.key == "guide:tab:" + std::to_string(guide_tab) : !rail(item)) { focus(item, current); break; }
         return;
     }
     const int cx = current->rect.x + current->rect.w / 2, cy = current->rect.y + current->rect.h / 2;
     const Item* best = nullptr;
     long best_score = 0;
     for (const auto& item : list) {
-        if (&item == current) continue;
+        if (&item == current || (guide_open && rail(item) != rail(*current))) continue;
         const auto& r = item.rect;
         long primary = 0, secondary = 0;
         const int ix = r.x + r.w / 2, iy = r.y + r.h / 2;
@@ -860,21 +973,27 @@ void Dashboard::move(Button b) {
         if (!best || score < best_score) { best = &item; best_score = score; }
     }
     if (!best) {
-        if (b == Button::left && !guide_open && (page == Page::home || page == Page::library || page == Page::settings) && !profile_id.empty()) {
-            guide_open = true;
-            platform_.play(Sound::open);
-            ++serial;
-        }
+        if (b == Button::left && !guide_open && (page == Page::home || page == Page::library || page == Page::settings) && !profile_id.empty())
+            open_guide();
         return;
     }
-    focus_key() = best->key;
-    if (page == Page::settings && !guide_open) {
-        if (best->key.starts_with("cat:")) settings_category = std::stoi(best->key.substr(4));
-        else if (current->key.starts_with("cat:")) focus_key() = "opt:0"; // entering a category starts at its first option
+    focus(*best, current);
+}
+
+// Moves focus and keeps it visible; categories follow focus like the 2015 pivots.
+void Dashboard::focus(const Item& best, const Item* from) {
+    focus_key() = best.key;
+    if (guide_open) {
+        if (best.key.starts_with("guide:tab:")) guide_tab = std::stoi(best.key.substr(10));
+    } else if (page == Page::settings) {
+        if (best.key.starts_with("cat:")) settings_category = std::stoi(best.key.substr(4));
+        else if (from && from->key.starts_with("cat:")) focus_key() = "opt:0"; // entering a category starts at its first option
+    } else if (page == Page::library && best.key.starts_with("lib:cat:")) {
+        library_category = std::stoi(best.key.substr(8));
     }
     if (!guide_open) {
-        const int top = best->rect.y - scroll, bottom = best->rect.y + best->rect.h - scroll;
-        if (bottom > 1000) scroll += bottom - 1000;
+        const int top = best.rect.y - scroll, bottom = best.rect.y + best.rect.h - scroll;
+        if (bottom > 980) scroll += bottom - 980; // stay clear of the hint bar
         if (top < 150) scroll = std::max(0, scroll - (150 - top));
     }
     platform_.play(Sound::move);
@@ -899,16 +1018,9 @@ void Dashboard::input(Button b) {
         return;
     }
     const bool signed_in = !profile_id.empty();
-    if (b == Button::guide) {
+    if (b == Button::guide || (guide_open && b == Button::b)) {
         if (!signed_in) return;
-        guide_open = !guide_open;
-        if (guide_open) { guide_focus.clear(); platform_.focus_dashboard(); }
-        else if (page == Page::session && !session_title.empty()) session_.focus_title();
-        platform_.play(guide_open ? Sound::open : Sound::back);
-        ++serial;
-        return;
-    }
-    if (guide_open && b == Button::b) {
+        if (!guide_open) { open_guide(); return; }
         guide_open = false;
         if (page == Page::session && !session_title.empty()) session_.focus_title();
         platform_.play(Sound::back);
@@ -929,7 +1041,16 @@ void Dashboard::input(Button b) {
         }
         return;
     }
-    if (guide_open) return;
+    if (guide_open) {
+        if (b == Button::lb || b == Button::rb) { // bumpers step through the Guide's sections
+            const int count = static_cast<int>(guide_tabs().size());
+            guide_tab = (guide_tab + (b == Button::rb ? 1 : count - 1)) % count;
+            guide_focus = "guide:tab:" + std::to_string(guide_tab);
+            platform_.play(Sound::move);
+            ++serial;
+        }
+        return;
+    }
     if (page == Page::keyboard) {
         if (b == Button::x) text(U'\b');
         else if (b == Button::y) text(U' ');
@@ -944,22 +1065,30 @@ void Dashboard::input(Button b) {
                 focus_key() = "cat:" + std::to_string(settings_category);
                 platform_.play(Sound::back);
                 ++serial;
+            } else if (page == Page::home && home_tab != 0) {
+                home_tab = 0;
+                platform_.play(Sound::back);
+                ++serial;
             } else back();
             break;
         case Button::menu: if (current && current->manage) current->manage(); break;
         case Button::x: if (current && current->secondary) { current->secondary(); platform_.play(Sound::select); } break;
         case Button::lb: case Button::rb: {
-            if (!signed_in || page == Page::session) break;
-            constexpr Page tabs[] = {Page::home, Page::library, Page::settings};
-            int index = 0;
-            for (int i = 0; i < 3; ++i) if (tabs[i] == page) index = i;
-            index = (index + (b == Button::rb ? 1 : 2)) % 3;
-            history_.clear();
-            if (tabs[index] != Page::home) history_.push_back(Page::home);
-            page = tabs[index];
-            scroll = 0;
+            const int step = b == Button::rb ? 1 : -1;
+            if (page == Page::home) { home_tab = (home_tab + 4 + step) % 4; scroll = 0; }
+            else if (page == Page::library) { library_category = (library_category + 2 + step) % 2; focus_key() = "lib:cat:" + std::to_string(library_category); }
+            else if (page == Page::settings) { settings_category = (settings_category + 7 + step) % 7; focus_key() = "cat:" + std::to_string(settings_category); }
+            else break;
             platform_.play(Sound::move);
             ++serial;
+            break;
+        }
+        case Button::lt: case Button::rt: {
+            // NXOE: RT jumps to Pins, LT back to the most recent title at the top of Home.
+            if (page != Page::home || home_tab != 0) break;
+            const auto target = std::find_if(list.begin(), list.end(), [&](const Item& i) {
+                return b == Button::rt ? i.rect.y >= 900 : i.kind == Kind::hero; });
+            if (target != list.end()) focus(*target, current);
             break;
         }
         default: break;

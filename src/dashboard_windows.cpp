@@ -139,13 +139,14 @@ using XInputGetStateFn = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
 using XInputSetStateFn = DWORD(WINAPI*)(DWORD, XINPUT_VIBRATION*);
 constexpr WORD guide_button = 0x0400; // reported only by XInputGetStateEx (xinput1_4 ordinal 100)
 constexpr int hotkey_guide = 0x584F;
+constexpr DWORD left_trigger = 0x10000, right_trigger = 0x20000; // analog triggers folded into the button mask
 
 struct Pads {
     HMODULE module = LoadLibraryExW(L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     XInputGetStateFn get = module ? reinterpret_cast<XInputGetStateFn>(GetProcAddress(module, reinterpret_cast<LPCSTR>(100))) : nullptr;
     XInputGetStateFn plain = module ? reinterpret_cast<XInputGetStateFn>(GetProcAddress(module, "XInputGetState")) : nullptr;
     XInputSetStateFn set = module ? reinterpret_cast<XInputSetStateFn>(GetProcAddress(module, "XInputSetState")) : nullptr;
-    std::array<WORD, XUSER_MAX_COUNT> held{};
+    std::array<DWORD, XUSER_MAX_COUNT> held{};
     std::array<bool, XUSER_MAX_COUNT> connected{};
     std::array<double, 4> repeat{}; // up, down, left, right
     double rumble_until = 0;
@@ -311,21 +312,24 @@ public:
             XINPUT_STATE state{};
             pads.connected[i] = read(i, &state) == ERROR_SUCCESS;
             if (!pads.connected[i]) { pads.held[i] = 0; continue; }
-            WORD buttons = state.Gamepad.wButtons;
+            DWORD buttons = state.Gamepad.wButtons;
             const auto& g = state.Gamepad;
+            if (g.bLeftTrigger > 128) buttons |= left_trigger;
+            if (g.bRightTrigger > 128) buttons |= right_trigger;
             if (g.sThumbLY > zone) buttons |= XINPUT_GAMEPAD_DPAD_UP;
             if (g.sThumbLY < -zone) buttons |= XINPUT_GAMEPAD_DPAD_DOWN;
             if (g.sThumbLX < -zone) buttons |= XINPUT_GAMEPAD_DPAD_LEFT;
             if (g.sThumbLX > zone) buttons |= XINPUT_GAMEPAD_DPAD_RIGHT;
-            const WORD pressed = buttons & ~pads.held[i];
+            const DWORD pressed = buttons & ~pads.held[i];
             pads.held[i] = buttons;
             if (!ui) continue;
             if ((pressed & guide_button) && foreground) { ui->controller_hints = true; ui->input(Button::guide); }
             if (!foreground || ui->active_surface() == session::SurfaceMode::title) continue;
-            static constexpr std::pair<int, Button> map[] = {
+            static constexpr std::pair<DWORD, Button> map[] = {
                 {XINPUT_GAMEPAD_A, Button::a}, {XINPUT_GAMEPAD_B, Button::b}, {XINPUT_GAMEPAD_X, Button::x},
                 {XINPUT_GAMEPAD_Y, Button::y}, {XINPUT_GAMEPAD_START, Button::menu}, {XINPUT_GAMEPAD_BACK, Button::view},
-                {XINPUT_GAMEPAD_LEFT_SHOULDER, Button::lb}, {XINPUT_GAMEPAD_RIGHT_SHOULDER, Button::rb}};
+                {XINPUT_GAMEPAD_LEFT_SHOULDER, Button::lb}, {XINPUT_GAMEPAD_RIGHT_SHOULDER, Button::rb},
+                {left_trigger, Button::lt}, {right_trigger, Button::rt}};
             for (const auto& [mask, button] : map) if (pressed & mask) { ui->controller_hints = true; ui->input(button); }
             static constexpr std::pair<int, Button> directions[] = {
                 {XINPUT_GAMEPAD_DPAD_UP, Button::up}, {XINPUT_GAMEPAD_DPAD_DOWN, Button::down},
@@ -365,6 +369,8 @@ public:
             case VK_HOME: case VK_F1: ui->input(Button::guide); break;
             case VK_PRIOR: ui->input(Button::lb); break;
             case VK_NEXT: ui->input(Button::rb); break;
+            case VK_OEM_4: if (!typing) ui->input(Button::lt); break; // [
+            case VK_OEM_6: if (!typing) ui->input(Button::rt); break; // ]
             default: break;
         }
     }

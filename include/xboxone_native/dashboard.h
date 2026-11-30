@@ -16,7 +16,7 @@
 
 namespace xboxone::dashboard {
 
-enum class Button { up, down, left, right, a, b, x, y, menu, view, guide, lb, rb };
+enum class Button { up, down, left, right, a, b, x, y, menu, view, guide, lb, rb, lt, rt };
 enum class Sound { move, select, back, error, open };
 
 // Host adapter (Windows today). Every call performs a real host action.
@@ -83,6 +83,8 @@ public:
     [[nodiscard]] const Item* focused(const std::vector<Item>&) const;
     [[nodiscard]] std::string translate(const char* english) const;
     [[nodiscard]] std::string header() const;
+    struct GuideTab { const char* name; char32_t glyph; bool online; };
+    static const std::vector<GuideTab>& guide_tabs(); // NXOE 2015 order plus Home
 
     Page page = Page::sign_in;
     bool guide_open = false;
@@ -91,6 +93,11 @@ public:
         return guide_open || !dialogs.empty() ? session::SurfaceMode::guide : session::SurfaceMode::title;
     }
     std::string guide_focus;
+    int guide_tab = 1;    // index into guide_tabs()
+    int home_tab = 0;     // Home, Community, OneGuide, Store (the last three need Xbox Live)
+    int library_category = 0; // Games, Queue
+    bool library_by_name = false;
+    std::deque<std::string> notification_log; // real notifications shown this run, newest first
     std::vector<Dialog> dialogs; // stacked; back() is shown
     std::deque<Toast> toasts;
     std::uint64_t serial = 0; // increments on every visible change
@@ -130,11 +137,13 @@ private:
     void open_keyboard(const std::string& purpose, const std::string& initial);
     void finish_keyboard();
     void move(Button);
+    void focus(const Item&, const Item* from);
     void finished(const session::Result&);
     void next_check();
     std::vector<Item> page_items(Page) const;
     std::vector<Item> settings_options() const;
     std::string& focus_key();
+    void open_guide();
 
     std::filesystem::path root_, runtime_;
     Platform& platform_;

@@ -82,6 +82,83 @@ void write_bmp(const fs::path& path, const dashboard::GdiSurface& surface) {
     out.write(reinterpret_cast<const char*>(surface.bits()), size);
 }
 
+// Opt-in visual evidence: imports the given packages (read-only) into an owned console root and
+// writes BMPs of every dashboard screen. Layout only; nothing here launches or certifies a title.
+int screens(const fs::path& runtime, const fs::path& root, const fs::path& out, const std::vector<fs::path>& packages) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    struct Idle : session::Host {
+        bool start(const session::Request&, std::string& error) override { error = "screens mode does not run titles"; return false; }
+        bool poll(session::Result&) override { return false; }
+        void terminate() override {}
+        bool active() const override { return false; }
+        bool focus_title() override { return false; }
+    } host;
+    Platform platform;
+    std::string error;
+    dashboard::Dashboard ui(root, runtime, platform, host);
+    if (!ui.start(error)) { std::cerr << error << '\n'; return 1; }
+    for (const char* name : {"Local Player", "Second"}) {
+        if (ui.state.profiles.size() >= 2) break;
+        ui.go(dashboard::Page::sign_in);
+        for (const auto& item : ui.items()) if (item.key == "profile:new") item.activate();
+        for (const char* c = name; *c; ++c) ui.text(static_cast<char32_t>(*c));
+        ui.input(dashboard::Button::menu);
+    }
+    for (const auto& package : packages) ui.import_folder(package);
+    ui.dialogs.clear();
+    ui.toasts.clear();
+    for (auto& t : ui.state.titles) { t.pinned = true; if (!t.last_played) t.last_played = 1700000000 - static_cast<std::int64_t>(&t - ui.state.titles.data()); }
+    fs::create_directories(out);
+    const auto shot = [&](const char* name, int w = 1920, int h = 1080) {
+        dashboard::GdiSurface surface;
+        dashboard::Renderer renderer;
+        surface.resize(w, h);
+        auto canvas = surface.canvas();
+        for (int i = 0; i < 40; ++i) renderer.draw(ui, canvas, surface, 0.05);
+        write_bmp(out / name, surface);
+    };
+    ui.go(dashboard::Page::sign_in);
+    shot("01-profiles.bmp");
+    ui.sign_in(ui.state.profiles.front().id);
+    shot("02-home.bmp");
+    shot("02-home-1280x720.bmp", 1280, 720);
+    shot("02-home-2560x1440.bmp", 2560, 1440);
+    shot("02-home-3840x2160.bmp", 3840, 2160);
+    ui.input(dashboard::Button::rt);
+    shot("03-home-pins.bmp");
+    ui.input(dashboard::Button::lt);
+    ui.input(dashboard::Button::rb);
+    shot("04-community-offline.bmp");
+    ui.input(dashboard::Button::b);
+    ui.go(dashboard::Page::library);
+    ui.input(dashboard::Button::right);
+    shot("05-library.bmp");
+    ui.input(dashboard::Button::menu);
+    shot("06-details.bmp");
+    ui.back(); ui.back();
+    ui.go(dashboard::Page::settings);
+    ui.input(dashboard::Button::down);
+    shot("07-settings.bmp");
+    ui.back();
+    ui.input(dashboard::Button::guide);
+    shot("08-guide-home.bmp");
+    ui.input(dashboard::Button::lb);
+    shot("09-guide-profile.bmp");
+    ui.input(dashboard::Button::rb); ui.input(dashboard::Button::rb);
+    shot("10-guide-friends-offline.bmp");
+    for (int i = 0; i < 3; ++i) ui.input(dashboard::Button::rb);
+    shot("11-guide-notifications.bmp");
+    ui.input(dashboard::Button::rb);
+    shot("12-guide-settings.bmp");
+    ui.input(dashboard::Button::b);
+    ui.go(dashboard::Page::details);
+    for (int i = 0; i < 3; ++i) ui.input(dashboard::Button::down);
+    ui.input(dashboard::Button::a);
+    shot("13-dialog.bmp");
+    CoUninitialize();
+    return 0;
+}
+
 // Opt-in original input: exercise the same catalog/profile/launch/Guide path,
 // without treating a live process or a successful return as proof of gameplay.
 int original_lifecycle(const fs::path& runtime, const fs::path& package, const fs::path& root, unsigned duration_ms) {
@@ -210,6 +287,7 @@ int original_lifecycle(const fs::path& runtime, const fs::path& package, const f
 
 int wmain(int argc, wchar_t** argv) {
     if (argc >= 3 && std::wstring(argv[1]) == L"run") return fake_runtime(argv[2]);
+    if (argc >= 5 && std::wstring(argv[2]) == L"--screens") return screens(argv[1], argv[3], argv[4], {argv + 5, argv + argc});
     if ((argc == 5 || argc == 6) && std::wstring(argv[2]) == L"--original") {
         wchar_t* end=nullptr;
         const auto seconds=argc==6 ? std::wcstoul(argv[5],&end,10) : 15ul;
@@ -338,9 +416,9 @@ int wmain(int argc, wchar_t** argv) {
         check(surface.resize(1920, 1080), "surface allocated");
         auto canvas = surface.canvas();
         for (int i = 0; i < 30; ++i) renderer.draw(ui, canvas, surface, 0.05);
-        check((surface.bits()[10] & 0xFFFFFF) == 0x107C10, "accent bar rendered");
+        check((surface.bits()[170 * 1920 + 110] & 0xFFFFFF) == 0x262626, "My games & apps quick link rendered");
         std::size_t lit = 0;
-        for (int y = 150; y < 630; ++y) for (int x = 96; x < 948; ++x) lit += (surface.bits()[y * 1920 + x] & 0xFFFFFF) != 0;
+        for (int y = 150; y < 616; ++y) for (int x = 352; x < 1168; ++x) lit += (surface.bits()[y * 1920 + x] & 0xFFFFFF) > 0x202020;
         check(lit > 100000, "hero tile rendered");
         if (!capture.empty()) {
             fs::create_directories(capture);

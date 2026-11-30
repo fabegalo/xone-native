@@ -52,6 +52,7 @@ private:
     bool focus_valid_ = false;
     float scroll_ = 0, guide_ = 0, page_ = 1, dialog_ = 0;
     Page last_page_ = Page::sign_in;
+    int last_tab_ = 0;
     std::string last_focus_;
     double clock_ = 0;
 };

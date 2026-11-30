@@ -32,6 +32,22 @@ struct HostInput {
     HMODULE module = LoadLibraryExW(L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     decltype(&XInputGetState) get = module ? reinterpret_cast<decltype(get)>(GetProcAddress(module, "XInputGetState")) : nullptr;
     decltype(&XInputSetState) set = module ? reinterpret_cast<decltype(set)>(GetProcAddress(module, "XInputSetState")) : nullptr;
+    // Unattended test runs only: XONE_ERA_AUTO_A=<period ms> holds A for 150 ms each period on pad 0,
+    // which then reads as connected; real input on that pad is merged. Off unless the host sets it.
+    const DWORD auto_a = [] {
+        wchar_t value[16]{};
+        const DWORD n = GetEnvironmentVariableW(L"XONE_ERA_AUTO_A", value, 16);
+        return n && n < 16 ? DWORD(wcstoul(value, nullptr, 10)) : 0ul;
+    }();
+    DWORD state(DWORD index, XINPUT_STATE* out) const {
+        const DWORD error = get(index, out);
+        if (!auto_a || index) return error;
+        if (error == ERROR_DEVICE_NOT_CONNECTED) *out = {};
+        else if (error) return error;
+        if (GetTickCount64() % (auto_a < 300 ? 300 : auto_a) < 150) out->Gamepad.wButtons |= XINPUT_GAMEPAD_A;
+        ++out->dwPacketNumber;
+        return ERROR_SUCCESS;
+    }
     ~HostInput() { if (module) FreeLibrary(module); }
 };
 HostInput& host() { static HostInput input; return input; }
@@ -102,6 +118,8 @@ HRESULT STDMETHODCALLTYPE gamepad_vibration(Gamepad* self, const std::array<floa
     std::lock_guard lock(input_mutex);
     if (!session_title_input()) { self->owner->stop_vibration(); return S_OK; }
     const DWORD error = host().set(self->owner->index, &vibration);
+    // The unattended test pad (XONE_ERA_AUTO_A) has no motors when no physical pad backs it.
+    if (error == ERROR_DEVICE_NOT_CONNECTED && host().auto_a && !self->owner->index) return S_OK;
     if (error) return HRESULT_FROM_WIN32(error);
     self->owner->vibrating = vibration.wLeftMotorSpeed || vibration.wRightMotorSpeed;
     return S_OK;
@@ -111,7 +129,7 @@ HRESULT STDMETHODCALLTYPE raw_gamepad_reading(Gamepad* self,RawGamepadReading* o
     *out = {};
     if (!host().get) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
     XINPUT_STATE state{};
-    const DWORD error=host().get(self->owner->index,&state);
+    const DWORD error=host().state(self->owner->index,&state);
     if (error) return HRESULT_FROM_WIN32(error);
     if (!session_title_input()) {
         state.Gamepad = {};
@@ -279,7 +297,7 @@ HRESULT STDMETHODCALLTYPE controllers(WinrtObject* self, void** out) try {
     std::lock_guard lock(input_mutex);
     for (DWORD index = 0; index < XUSER_MAX_COUNT; ++index) {
         XINPUT_STATE state{};
-        const DWORD error = host().get(index, &state);
+        const DWORD error = host().state(index, &state);
         if (error == ERROR_DEVICE_NOT_CONNECTED) continue;
         if (error) return HRESULT_FROM_WIN32(error);
         auto*& controller = controller_objects[index];
@@ -382,7 +400,7 @@ HRESULT poll_title_input() try {
     {
         std::lock_guard lock(input_mutex);
         for (DWORD index = 0; index < XUSER_MAX_COUNT; ++index) {
-            XINPUT_STATE state{}; const DWORD error = host().get(index, &state);
+            XINPUT_STATE state{}; const DWORD error = host().state(index, &state);
             if (error && error != ERROR_DEVICE_NOT_CONNECTED) return HRESULT_FROM_WIN32(error);
             current[index] = error == ERROR_SUCCESS;
             if (initialized && current[index] != connected[index]) {

@@ -315,7 +315,7 @@ std::vector<Item> Dashboard::page_items(Page which) const {
                 ++index;
             }
         if (!index) {
-            out.push_back(action("home:pins", Kind::action_tile, {96, 920, 640, 200}, translate("My games & apps"), 0xE718,
+            out.push_back(action("home:pins", Kind::action_tile, {96, 920, 640, 120}, translate("My games & apps"), 0xE718,
                                  [self] { self->go(Page::library); }));
             out.back().detail = translate("Pin games from My games & apps with the Menu button");
         }

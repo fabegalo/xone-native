@@ -297,7 +297,8 @@ int wmain(int argc, wchar_t** argv) {
         return original_lifecycle(argv[1], argv[3], argv[4],static_cast<unsigned>(seconds*1000));
     }
     if (argc != 5 && argc != 7) { std::cerr << "usage: dashboard_era_tests <xone-era> <era_component> <AppxManifest.xml> <era_suspend_component> [--capture DIR]\n"
-        "       dashboard_era_tests <xone-era> --original <package> <owned-console-root> [seconds: 1..90, default 15]\n"; return 2; }
+        "       dashboard_era_tests <xone-era> --original <package> <owned-console-root> [seconds: 1..90, default 15]\n"
+        "       dashboard_era_tests <xone-era> --screens <owned-console-root> <out-dir> [package...]\n"; return 2; }
     const fs::path runtime = argv[1], component = argv[2], manifest = argv[3];
     const fs::path capture = argc == 7 && std::wstring(argv[5]) == L"--capture" ? fs::path(argv[6]) : fs::path{};
     std::random_device device;

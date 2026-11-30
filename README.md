@@ -77,7 +77,7 @@ With a Windows multi-config generator, the executable is typically `build\Releas
 
 ### Open the local dashboard (Windows x64)
 
-Run `xone-native` with no arguments (or `xone-native dashboard`). Create a local profile, then use **My games & apps → Import folder** to pick a folder with extracted title packages (each with its `AppxManifest.xml`). Titles start through `xone-era`, which must be built next to `xone-native` (MSVC x64). Keyboard: arrows, Enter = A, Esc = B, F2 = Menu, Del = X, Home = Guide (Ctrl+Home while a title has focus), PageUp/PageDown = bumpers. A title that cannot start shows the runtime's real error. Profiles, settings, the library and title saves live in `%LOCALAPPDATA%\xone-native` (override with `XONE_NATIVE_HOME`).
+Run `xone-native` with no arguments (or `xone-native dashboard`). Create a local profile, then use **My games & apps → Import folder** to pick a folder with extracted title packages (each with its `AppxManifest.xml`). Titles start through `xone-era`, which must be built next to `xone-native` (MSVC x64). Keyboard: arrows, Enter = A, Esc = B, F2 = Menu, Del = X, Home = Guide (Ctrl+Home while a title has focus), PageUp/PageDown = bumpers, `[`/`]` = LT/RT (RT jumps to Pins). A title that cannot start shows the runtime's real error. Profiles, settings, the library and title saves live in `%LOCALAPPDATA%\xone-native` (override with `XONE_NATIVE_HOME`).
 
 There are **no downloadable user releases** at this stage. Do not present the repository source archive as a playable application.
 

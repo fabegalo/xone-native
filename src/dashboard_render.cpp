@@ -405,7 +405,7 @@ bool Renderer::draw(const Dashboard& ui, Canvas& canvas, Resources& res, double 
         if (ui.page == Page::keyboard) hints = {{"A", 0xFF16C60C, "A-Z", "Select"}, {"X", 0xFF0078D7, "Bksp", "Delete"},
                                                 {"Y", 0xFFFFB900, "Space", "Space"}, {"\xE2\x98\xB0", 0xFF555555, "Enter", "Done"}};
         if (p) hints.push_back({"\xE2\x93\x8D", 0xFF107C10, "Home", "Guide"});
-        fill(0, 1000, 1920, 80, 0xC0101010);
+        fill(0, 1000, 1920, 80, 0xFF101010);
         float x = 1824;
         for (auto hint = hints.rbegin(); hint != hints.rend(); ++hint) {
             const auto label = ui.translate(hint->label);

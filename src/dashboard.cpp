@@ -80,7 +80,7 @@ const std::map<std::string, std::string>& portuguese() {
         {"Manage game", "Gerenciar jogo"}, {"Queue", "Fila"}, {"Sort: recent", "Ordenar: recentes"},
         {"Sort: A-Z", "Ordenar: A-Z"}, {"All settings", "Todas as configurações"}, {"Add someone", "Adicionar alguém"},
         {"Profile settings", "Configurações do perfil"}, {"Nothing queued", "Nada na fila"},
-        {"No notifications", "Nenhuma notificação"}, {"Offline", "Offline"},
+        {"No notifications", "Nenhuma notificação"}, {"Offline", "Offline"}, {"Local profile", "Perfil local"},
         {"Xbox Live isn't available in this local dashboard.", "A Xbox Live não está disponível nesta dashboard local."},
         {"Nothing here is simulated: no friends, parties, messages, feeds or store.", "Nada aqui é simulado: sem amigos, festas, mensagens, feeds ou loja."},
         {"Snapping apps isn't available in this local dashboard.", "Ancorar apps não está disponível nesta dashboard local."},
@@ -277,46 +277,48 @@ std::vector<Item> Dashboard::page_items(Page which) const {
                                  [self] { self->go(Page::library); }));
             break;
         }
-        // NXOE 2015 Home: the most recent title (first, so it takes the initial focus) with its contextual items,
-        // quick links on the left, recents below, then Pins.
+        // NXOE 2015 Home: the most recent title as the large hero (first, so it takes the initial focus), a column of
+        // three tiles on its right, the title's contextual row beneath it, then recents and Pins further down.
         if (titles.empty()) {
-            out.push_back(action("home:add", Kind::hero, {352, 150, 816, 466}, translate("Add games"), 0xE710, pick));
+            out.push_back(action("home:add", Kind::hero, {168, 150, 1260, 610}, translate("Add games"), 0xE710, pick));
             out.back().detail = translate("Choose a folder that contains extracted title packages");
         } else {
             const auto* t = titles.front();
-            auto hero = title_tile(t, Kind::hero, {352, 150, 816, 466});
+            auto hero = title_tile(t, Kind::hero, {168, 150, 1260, 610});
             hero.detail = t->last_played ? translate("Last played") : t->publisher;
             out.push_back(std::move(hero));
             const auto id = t->id;
-            out.push_back(action("home:ctx:manage", Kind::action_tile, {1184, 150, 640, 144}, translate("Manage game"), 0xE90F,
+            out.push_back(action("home:ctx:manage", Kind::action_tile, {168, 784, 820, 200}, t->name, 0xE90F,
                                  [self, id] { self->selected_title = id; self->go(Page::details); }));
-            out.back().detail = t->name;
-            out.push_back(action("home:ctx:check", Kind::action_tile, {1184, 311, 640, 144}, translate("Check compatibility"), 0xE73E,
+            out.back().detail = translate("Manage game");
+            out.back().color = title_color(*t);
+            out.push_back(action("home:ctx:check", Kind::action_tile, {1004, 784, 204, 200}, translate("Check compatibility"), 0xE73E,
                                  [self, id] { self->check(id); }));
-            out.back().detail = translate("Compatibility") + ": " + translate(id == checking_title ? "Checking" :
+            out.back().detail = translate(id == checking_title ? "Checking" :
                 t->readiness == console::Readiness::ready ? "Ready" : t->readiness == console::Readiness::blocked ? "Blocked" : "Not checked");
-            out.push_back(action("home:ctx:pin", Kind::action_tile, {1184, 472, 640, 144}, translate(t->pinned ? "Unpin from Home" : "Pin to Home"),
+            out.push_back(action("home:ctx:pin", Kind::action_tile, {1224, 784, 204, 200}, translate(t->pinned ? "Unpin from Home" : "Pin to Home"),
                                  t->pinned ? 0xE77A : 0xE718, [self, id] {
                 if (auto* entry = console::find_title(self->state, id)) { entry->pinned = !entry->pinned; self->persist(); }
             }));
             out.back().detail = translate("Pins");
         }
-        out.push_back(action("home:library", Kind::action_tile, {96, 150, 240, 225}, translate("My games & apps"), 0xE7FC,
+        out.push_back(action("home:library", Kind::action_tile, {1444, 150, 380, 198}, translate("My games & apps"), 0xE7FC,
                              [self] { self->go(Page::library); }));
-        out.push_back(action("home:settings", Kind::action_tile, {96, 391, 240, 104}, translate("Settings"), 0xE713,
+        out.push_back(action("home:settings", Kind::action_tile, {1444, 356, 380, 198}, translate("Settings"), 0xE713,
                              [self] { self->go(Page::settings); }));
-        out.push_back(action("home:import", Kind::action_tile, {96, 511, 240, 105}, translate("Add games"), 0xE8B7, pick));
+        out.push_back(action("home:import", Kind::action_tile, {1444, 562, 380, 198}, translate("Add games"), 0xE8B7, pick));
         for (std::size_t i = 1; i < titles.size() && i <= 7; ++i)
-            out.push_back(title_tile(titles[i], Kind::tile, {352 + static_cast<int>(i - 1) * 212, 640, 196, 196}));
+            out.push_back(title_tile(titles[i], Kind::tile, {168 + static_cast<int>(i - 1) * 212, 1064, 196, 196}));
+        const int pins_y = titles.size() > 1 ? 1340 : 1064;
         int index = 0;
         for (const auto* t : titles)
             if (t->pinned) {
-                out.push_back(title_tile(t, Kind::tile, {96 + (index % 8) * 216, 920 + (index / 8) * 216, 200, 200}));
+                out.push_back(title_tile(t, Kind::tile, {168 + (index % 7) * 236, pins_y + (index / 7) * 236, 220, 220}));
                 out.back().key = "pin:" + t->id; // the same title may also be in recents
                 ++index;
             }
         if (!index) {
-            out.push_back(action("home:pins", Kind::action_tile, {96, 920, 640, 120}, translate("My games & apps"), 0xE718,
+            out.push_back(action("home:pins", Kind::action_tile, {168, pins_y, 640, 120}, translate("My games & apps"), 0xE718,
                                  [self] { self->go(Page::library); }));
             out.back().detail = translate("Pin games from My games & apps with the Menu button");
         }
@@ -601,11 +603,12 @@ std::vector<Item> Dashboard::guide_items() const {
     std::vector<Item> out;
     const auto& tabs = guide_tabs();
     const auto* p = profile();
-    for (int i = 0; i < static_cast<int>(tabs.size()); ++i) { // vertical section rail
+    const int last = static_cast<int>(tabs.size()) - 1;
+    for (int i = 0; i <= last; ++i) { // icon rail on the right edge; Snap sits apart at the bottom
         Item item;
         item.key = "guide:tab:" + std::to_string(i);
         item.kind = i == 0 ? Kind::profile : Kind::menu;
-        item.rect = {0, 120 + i * 88, 104, 88};
+        item.rect = {496, i == last ? 864 : 24 + i * 108, 104, 108};
         item.label = translate(tabs[static_cast<std::size_t>(i)].name);
         item.glyph = tabs[static_cast<std::size_t>(i)].glyph ? glyph(tabs[static_cast<std::size_t>(i)].glyph) : std::string{};
         item.value = p ? std::to_string(p->avatar) : "0";
@@ -613,12 +616,12 @@ std::vector<Item> Dashboard::guide_items() const {
         item.activate = [self, i] { self->guide_tab = i; self->guide_focus = "guide:tab:" + std::to_string(i); ++self->serial; };
         out.push_back(std::move(item));
     }
-    int y = guide_tab == 0 ? 280 : 128;
+    int y = guide_tab == 0 ? 300 : 180;
     const auto entry = [&](std::string key, std::string label, char32_t icon, std::function<void()> run) {
         Item item;
         item.key = std::move(key);
         item.kind = Kind::menu;
-        item.rect = {128, y, 488, 64};
+        item.rect = {24, y, 448, 64};
         item.label = std::move(label);
         item.glyph = icon ? glyph(icon) : std::string{};
         item.activate = [self, run = std::move(run)] { self->guide_open = false; run(); ++self->serial; };
@@ -943,10 +946,10 @@ void Dashboard::move(Button b) {
     }
     const auto rail = [](const Item& i) { return i.key.starts_with("guide:tab:"); };
     if (guide_open && (b == Button::left || b == Button::right)) {
-        // Guide: right enters the section's content, left returns to its rail icon.
-        if (rail(*current) == (b == Button::left)) return;
+        // Guide: left enters the section's content, right returns to its rail icon.
+        if (rail(*current) == (b == Button::right)) return; // the rail sits on the right edge of the Guide
         for (const auto& item : list)
-            if (b == Button::left ? item.key == "guide:tab:" + std::to_string(guide_tab) : !rail(item)) { focus(item, current); break; }
+            if (b == Button::right ? item.key == "guide:tab:" + std::to_string(guide_tab) : !rail(item)) { focus(item, current); break; }
         return;
     }
     const int cx = current->rect.x + current->rect.w / 2, cy = current->rect.y + current->rect.h / 2;
@@ -1089,7 +1092,7 @@ void Dashboard::input(Button b) {
             // NXOE: RT jumps to Pins, LT back to the most recent title at the top of Home.
             if (page != Page::home || home_tab != 0) break;
             const auto target = std::find_if(list.begin(), list.end(), [&](const Item& i) {
-                return b == Button::rt ? i.rect.y >= 900 : i.kind == Kind::hero; });
+                return b == Button::rt ? i.key.starts_with("pin:") || i.key == "home:pins" : i.kind == Kind::hero; });
             if (target != list.end()) focus(*target, current);
             break;
         }

@@ -419,7 +419,7 @@ int wmain(int argc, wchar_t** argv) {
         check(surface.resize(1920, 1080), "surface allocated");
         auto canvas = surface.canvas();
         for (int i = 0; i < 30; ++i) renderer.draw(ui, canvas, surface, 0.05);
-        check((surface.bits()[170 * 1920 + 110] & 0xFFFFFF) == 0x262626, "My games & apps quick link rendered");
+        check((surface.bits()[170 * 1920 + 1460] & 0xFFFFFF) == 0x262626, "My games & apps quick link rendered");
         std::size_t lit = 0;
         for (int y = 150; y < 616; ++y) for (int x = 352; x < 1168; ++x) lit += (surface.bits()[y * 1920 + x] & 0xFFFFFF) > 0x202020;
         check(lit > 100000, "hero tile rendered");

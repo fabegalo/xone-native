@@ -93,7 +93,7 @@ void test_overlay_pixels() {
     dashboard::Canvas canvas(pixels.data(), 1920, 1080, 1920);
     ui.guide_open = true;
     renderer.draw(ui, canvas, resources, 1.0, true);
-    check(pixels[500 * 1920 + 20] == 0xFF141414 && pixels[500 * 1920 + 300] == 0xFF202020 && pixels[500 * 1920 + 1900] == 0x99000000,
+    check(pixels[500 * 1920 + 20] == 0xFF2B2B2B && pixels[500 * 1920 + 560] == 0xFF1C1C1C && pixels[500 * 1920 + 1900] == 0x99000000,
           "Guide-only rendering keeps its blade opaque and the game area translucent");
     ui.guide_open = false;
     renderer.draw(ui, canvas, resources, 1.0, true);
@@ -234,21 +234,19 @@ void test_dashboard_flow() {
         ui.input(dashboard::Button::b);
         check(!ui.guide_open, "Guide closes");
         ui.input(dashboard::Button::left);
-        check(!ui.guide_open && ui.focused(ui.items())->key == "home:library", "left from the recent title reaches the quick links");
-        ui.input(dashboard::Button::left);
         check(ui.guide_open && ui.guide_focus == "guide:home", "left edge of Home opens Guide on its Home section");
-        ui.input(dashboard::Button::left);
-        check(ui.guide_focus == "guide:tab:1", "left in a Guide section returns to its rail icon");
+        ui.input(dashboard::Button::right);
+        check(ui.guide_focus == "guide:tab:1", "right in a Guide section returns to its rail icon");
         ui.input(dashboard::Button::up);
         check(ui.guide_tab == 0 && ui.guide_items().size() > 8, "rail focus shows the Profile section");
         ui.input(dashboard::Button::down); ui.input(dashboard::Button::down);
         bool offline = true;
         for (const auto& item : ui.guide_items()) offline &= item.key.starts_with("guide:tab:");
         check(ui.guide_tab == 2 && offline, "Friends is an explicit offline section without invented entries");
-        ui.input(dashboard::Button::right);
+        ui.input(dashboard::Button::left);
         check(ui.guide_focus == "guide:tab:2", "an offline section has nothing to focus");
         ui.input(dashboard::Button::lb);
-        ui.input(dashboard::Button::right);
+        ui.input(dashboard::Button::left);
         ui.input(dashboard::Button::down); // Home -> My games & apps
         ui.input(dashboard::Button::a);
         check(!ui.guide_open && ui.page == dashboard::Page::library, "Guide navigates to My games & apps");
@@ -305,11 +303,13 @@ void test_dashboard_flow() {
     check(ui.title(recent.id)->readiness == console::Readiness::ready && ui.title(older.id)->resolved == 5, "checks recorded");
     const auto hero = ui.items().front();
     check(hero.kind == dashboard::Kind::hero && hero.label == "Recent", "hero shows last played title");
-    ui.input(dashboard::Button::down);
-    check(ui.focused(ui.items())->label == "Older", "down moves from hero to the recents row");
-    ui.input(dashboard::Button::up);
     ui.input(dashboard::Button::right);
-    check(ui.focused(ui.items())->key == "home:ctx:manage", "right reaches the hero's contextual items");
+    check(ui.focused(ui.items())->key == "home:library", "right from the hero reaches the tile column");
+    ui.input(dashboard::Button::left);
+    ui.input(dashboard::Button::down);
+    check(ui.focused(ui.items())->key == "home:ctx:manage", "down from the hero reaches its contextual row");
+    ui.input(dashboard::Button::down);
+    check(ui.focused(ui.items())->label == "Older", "down again reaches the recents row");
     ui.input(dashboard::Button::rt);
     check(ui.focused(ui.items())->key == "home:pins" && ui.scroll > 0, "RT jumps to Pins and scrolls Home");
     ui.input(dashboard::Button::lt);
@@ -391,6 +391,7 @@ void test_dashboard_flow() {
 
     // Manage -> remove from library.
     ui.input(dashboard::Button::down);
+    ui.input(dashboard::Button::down); // past the contextual row to the recents
     ui.input(dashboard::Button::menu);
     check(ui.page == dashboard::Page::details && ui.selected_title == older.id, "Menu opens Manage game");
     for (int i = 0; i < 3; ++i) ui.input(dashboard::Button::down);

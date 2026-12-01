@@ -42,6 +42,9 @@ std::string glyph_utf8(char32_t cp) {
     return {static_cast<char>(0xE0 | (cp >> 12)), static_cast<char>(0x80 | ((cp >> 6) & 0x3F)), static_cast<char>(0x80 | (cp & 0x3F))};
 }
 
+// Darker shade of a colour, for the hero backdrop and the contextual square.
+std::uint32_t shade(std::uint32_t c) { return 0xFF000000u | ((c & 0xFEFEFE) >> 1); }
+
 std::uint32_t title_color_of(const std::string& hex, std::uint32_t fallback) {
     if (hex.size() != 7 || hex[0] != '#') return fallback;
     char* end = nullptr;
@@ -201,24 +204,29 @@ bool Renderer::draw(const Dashboard& ui, Canvas& canvas, Resources& res, double 
     if (!overlay && !title_surface) {
     canvas.gradient(0, 0, canvas.width(), canvas.height(), 0xFF1A1A1A, 0xFF0B0B0B);
 
-    // Top bar: signed-in gamer and clock on the right; Home pivots or the page title on the left.
-    const float bar = ui.page == Page::home ? -scroll_ : 0.0f; // Home scrolls as one page, header included
-    text(clock_text(), 1700, 36 + bar, 124, 56, 26, Font::regular, white, Align::right);
-    if (p && ui.page != Page::sign_in && ui.page != Page::keyboard) {
-        gamerpic(1630, 40 + bar, 48, p->avatar);
-        text(p->name, 1200, 36 + bar, 414, 56, 24, Font::regular, white, Align::right);
-    }
+    // Top bar. Home: gamer top left, small pivots near the centre, clock top right (all scroll with the page).
+    // Other pages: page title on the left, gamer and clock on the right.
+    const float bar = ui.page == Page::home ? -scroll_ : 0.0f;
+    text(clock_text(), 1700, 40 + bar, 124, 56, 24, Font::regular, white, Align::right);
     if (ui.page == Page::home) {
+        if (p) {
+            gamerpic(66, 36 + bar, 62, p->avatar);
+            text(p->name, 148, 30 + bar, 460, 40, 24, Font::regular, white);
+            text(ui.translate("Offline"), 148, 66 + bar, 460, 28, 16, Font::regular, secondary);
+        }
         static constexpr const char* pivots[] = {"Home", "Community", "OneGuide", "Store"};
-        float px = 96;
+        float px = 640;
         for (int i = 0; i < 4; ++i) {
             const auto name = ui.translate(pivots[i]);
-            const float w = (i == ui.home_tab ? 34.0f * 0.6f : 28.0f * 0.55f) * static_cast<float>(utf8_count(name));
-            text(name, px, 30 + bar, w + 40, 64, i == ui.home_tab ? 34.0f : 28.0f, i == ui.home_tab ? Font::semibold : Font::light,
-                 i == ui.home_tab ? white : dim);
-            px += w + 40;
+            const float w = 24.0f * 0.56f * static_cast<float>(utf8_count(name));
+            text(name, px, 44 + bar, w + 20, 48, 24, i == ui.home_tab ? Font::semibold : Font::regular, i == ui.home_tab ? white : dim);
+            px += w + 52;
         }
     } else {
+        if (p && ui.page != Page::sign_in && ui.page != Page::keyboard) {
+            gamerpic(1630, 40, 48, p->avatar);
+            text(p->name, 1200, 36, 414, 56, 24, Font::regular, white, Align::right);
+        }
         const auto heading = ui.header();
         const bool centred = ui.page == Page::sign_in || ui.page == Page::keyboard;
         if (!heading.empty())
@@ -239,16 +247,23 @@ bool Renderer::draw(const Dashboard& ui, Canvas& canvas, Resources& res, double 
         text(ui.translate("Nothing here is simulated: no friends, parties, messages, feeds or store."), 0, 556 + slide, 1920, 36, 20,
              Font::regular, dim, Align::center);
     } else if (ui.page == Page::home) {
-        bool pins = false;
-        for (const auto& it : items) pins |= it.rect.y >= 900;
-        if (pins) text(ui.translate("Pins"), 96, 862 + shift, 600, 48, 30, Font::light, white);
-        // Tips tile, lower right of the first screen as in NXOE; a real control hint, not focusable.
-        const auto recents = std::count_if(items.begin(), items.end(), [](const Item& i) { return i.kind == Kind::tile && i.rect.y == 640; });
-        if (pins && recents < 4) {
-            fill(1184, 640 + shift, 640, 196, 0xFF1E1E1E);
-            text(glyph_utf8(0xE82F), 1208, 640 + shift, 64, 196, 36, Font::icons, accent & 0xFFFFFF);
-            text(ui.translate("Tip"), 1296, 680 + shift, 504, 40, 22, Font::semibold, white);
-            text(ui.translate("Press RT to jump to your Pins, then LT to come back."), 1296, 724 + shift, 504, 40, 19, Font::regular, secondary);
+        // Guide icons along the left edge, as the collapsed Guide shows them on Home (press left or the Xbox button).
+        const auto& tabs = Dashboard::guide_tabs();
+        for (std::size_t i = 1; i + 1 < tabs.size(); ++i)
+            text(glyph_utf8(tabs[i].glyph), 72, 180 + static_cast<float>(i - 1) * 72 + shift, 64, 48, 24, Font::icons, dim, Align::center);
+        int recent_y = 0, pin_y = 0;
+        for (const auto& it : items) {
+            if (it.kind == Kind::tile && !it.key.starts_with("pin:") && !recent_y) recent_y = it.rect.y;
+            if ((it.key.starts_with("pin:") || it.key == "home:pins") && !pin_y) pin_y = it.rect.y;
+        }
+        if (recent_y) text(ui.translate("Recent"), 168, recent_y - 58 + shift, 600, 48, 30, Font::light, white);
+        if (pin_y) text(ui.translate("Pins"), 168, pin_y - 58 + shift, 600, 48, 30, Font::light, white);
+        // Tips tile beside the contextual row, in the accent colour; a real control hint, not focusable.
+        if (!items.empty() && items.front().kind == Kind::hero) {
+            fill(1444, 784 + shift, 380, 200, accent);
+            text(glyph_utf8(0xE82F), 1464, 800 + shift, 48, 48, 28, Font::icons, white);
+            text(ui.translate("Tip"), 1520, 800 + shift, 284, 48, 22, Font::semibold, white);
+            paragraph(ui.translate("Press RT to jump to your Pins, then LT to come back."), 1464, 860 + shift, 340, 19, white);
         }
     } else if (ui.page == Page::library) {
         const auto count = std::count_if(items.begin(), items.end(), [](const Item& i) { return i.key.starts_with("title:"); });
@@ -308,13 +323,20 @@ bool Renderer::draw(const Dashboard& ui, Canvas& canvas, Resources& res, double 
         switch (it.kind) {
         case Kind::action_tile: { // NXOE system tiles: dark translucent, white line icon
             fill(x, y, w, h, focused ? 0xFF3A3A3A : 0xFF262626);
-            if (w >= 400) { // contextual item beside the hero: icon, action, context line
+            if (it.key == "home:ctx:manage") { // contextual row: title-coloured square, title name, action
+                fill(x, y, h, h, shade(it.color));
+                text(it.glyph, x, y, h, h, 56, Font::icons, white, Align::center);
+                text(it.label, x + h + 28, y + 44, w - h - 56, 48, 30, Font::light, white);
+                text(it.detail, x + h + 28, y + 100, w - h - 56, 36, 20, Font::regular, secondary);
+            } else if (w >= 400) { // icon, action, context line
                 text(it.glyph, x + 24, y, 64, h, 36, Font::icons, white, Align::center);
                 text(it.label, x + 112, y + h / 2 - 44, w - 136, 44, 26, Font::regular, white);
                 text(it.detail, x + 112, y + h / 2, w - 136, 40, 20, Font::regular, secondary);
-            } else if (h >= 200) {
-                text(it.glyph, x, y, w, h - 60, 64, Font::icons, white, Align::center);
-                text(it.label, x + 16, y + h - 56, w - 32, 44, 21, Font::regular, white);
+            } else if (h >= 190) { // icon above, label strip along the bottom
+                text(it.glyph, x, y, w, h - 64, 56, Font::icons, white, Align::center);
+                fill(x, y + h - 64, w, 64, 0x66000000);
+                text(it.label, x + 16, y + h - 64, w - 32, it.detail.empty() ? 64.0f : 38.0f, 19, Font::regular, white);
+                if (!it.detail.empty()) text(it.detail, x + 16, y + h - 30, w - 32, 26, 16, Font::regular, secondary);
             } else {
                 text(it.glyph, x + 16, y, 48, h, 26, Font::icons, white, Align::center);
                 text(it.label, x + 76, y, w - 88, h, 21, Font::regular, white);
@@ -322,22 +344,23 @@ bool Renderer::draw(const Dashboard& ui, Canvas& canvas, Resources& res, double 
             break;
         }
         case Kind::hero: case Kind::tile: {
-            fill(x, y, w, h, it.color == 0xFF2B2B2B ? 0xFF262626 : it.color);
-            const auto* img = it.image.empty() ? nullptr : res.image(it.image);
             const bool hero = it.kind == Kind::hero;
-            const bool label = hero || !img || focused;
-            const float label_h = hero ? 110.0f : 44.0f;
+            const std::uint32_t base = it.color == 0xFF2B2B2B ? 0xFF262626 : it.color;
+            fill(x, y, w, h, hero ? shade(base) : base);
+            const auto* img = it.image.empty() ? nullptr : res.image(it.image);
+            const bool label = !hero && (!img || focused);
+            const float label_h = 44.0f;
             if (img) {
-                const float box = std::min(w, h) * (hero ? 0.62f : 0.66f);
-                canvas.image(*img, X(x + (w - box) / 2), Y(y + (h - box) / 2 - (hero ? 30 : 0)), S(box), S(box));
+                const float box = hero ? h * 0.6f : std::min(w, h) * 0.66f;
+                canvas.image(*img, X(x + (w - box) / 2), Y(y + (h - box) / 2 - (hero ? 40 : 0)), S(box), S(box));
             } else {
                 const auto icon = it.glyph.empty() ? std::string("\xEE\x9F\xBC") : it.glyph;
-                text(icon, x, y, w, h - label_h / 2, hero ? 120.0f : 56.0f, Font::icons, 0xE6E6E6, Align::center);
+                text(icon, x, y, w, hero ? h - 120 : h - label_h / 2, hero ? 120.0f : 56.0f, Font::icons, 0xE6E6E6, Align::center);
             }
-            if (hero) {
-                canvas.gradient(X(x), Y(y + h - 150), S(w), S(150), 0x00000000, 0xB0000000);
-                text(it.detail, x + 28, y + h - 104, w - 56, 34, 22, Font::regular, secondary);
-                text(it.label, x + 28, y + h - 70, w - 56, 56, 36, Font::light, white);
+            if (hero) { // NXOE hero: the title's name on a banner in its own colour, bottom left
+                fill(x, y + h - 112, 572, 112, base);
+                text(it.detail, x + 28, y + h - 104, 516, 30, 18, Font::regular, secondary);
+                text(it.label, x + 28, y + h - 76, 516, 60, 38, Font::light, white);
             } else if (label) {
                 fill(x, y + h - label_h, w, label_h, 0x99000000);
                 text(it.label, x + 12, y + h - label_h, w - 24, label_h, 18, Font::regular, white);
@@ -409,7 +432,7 @@ bool Renderer::draw(const Dashboard& ui, Canvas& canvas, Resources& res, double 
         if (ui.page != Page::home && ui.page != Page::sign_in) hints.push_back({"B", 0xFFE81123, "Esc", "Back"});
         if (focus && focus->manage) hints.push_back({"\xE2\x98\xB0", 0xFF555555, "F2", "Manage"});
         if (focus && focus->secondary) hints.push_back({"X", 0xFF0078D7, "Del", "Remove"});
-        if (ui.page == Page::home && ui.home_tab == 0 && items.size() > 1 && items.back().rect.y >= 900)
+        if (ui.page == Page::home && ui.home_tab == 0)
             hints.push_back({"RT", 0xFF555555, "]", "Pins"});
         if (ui.page == Page::keyboard) hints = {{"A", 0xFF16C60C, "A-Z", "Select"}, {"X", 0xFF0078D7, "Bksp", "Delete"},
                                                 {"Y", 0xFFFFB900, "Space", "Space"}, {"\xE2\x98\xB0", 0xFF555555, "Enter", "Done"}};
@@ -449,32 +472,38 @@ bool Renderer::draw(const Dashboard& ui, Canvas& canvas, Resources& res, double 
         ty -= 84;
     }
 
-    // Guide: left blade with a vertical section rail and the selected section's pane.
+    // Guide: 600 px blade from the left edge; the section's pane on the left, the icon rail on its right edge.
     if (guide_ > 0) {
         const float g = ease(guide_);
         canvas.fill(0, 0, canvas.width(), canvas.height(), static_cast<std::uint32_t>(0x99 * g) << 24);
-        const float left = -640 * (1 - g);
-        canvas.fill(0, 0, X(left + 104), canvas.height(), 0xFF141414);
-        canvas.fill(X(left + 104), 0, X(left + 640) - X(left + 104), canvas.height(), 0xFF202020);
+        const float left = -600 * (1 - g);
+        canvas.fill(0, 0, X(left + 496), canvas.height(), 0xFF2B2B2B);
+        canvas.fill(X(left + 496), 0, X(left + 600) - X(left + 496), canvas.height(), 0xFF1C1C1C);
         const auto& tabs = Dashboard::guide_tabs();
         const auto tab = static_cast<std::size_t>(std::clamp(ui.guide_tab, 0, static_cast<int>(tabs.size()) - 1));
-        text(ui.translate(tabs[tab].name), left + 128, 36, 330, 64, 34, Font::light, white);
-        text(clock_text(), left + 440, 36, 176, 64, 22, Font::regular, secondary, Align::right);
+        const float cx = left + 40, cw = 432;
+        text(tab == 0 && p ? p->name : ui.translate(tabs[tab].name), cx, 40, cw, 56, 36, Font::light, white);
+        if (p) text(tab == 0 ? ui.translate("Offline") : p->name, cx, 96, cw, 32, 20, Font::regular, secondary);
         const auto guide = ui.guide_items();
         const Item* gf = ui.dialogs.empty() ? ui.focused(guide) : nullptr;
         bool recent_heading = false;
         for (const auto& it : guide) {
             const float x = it.rect.x + left, y = static_cast<float>(it.rect.y), w = static_cast<float>(it.rect.w), h = static_cast<float>(it.rect.h);
             const bool rail = it.key.starts_with("guide:tab:");
-            if (&it == gf) fill(x, y, w, h, accent);
-            else if (rail && it.selected) { fill(x, y, w, h, 0xFF2A2A2A); fill(x, y, 4, h, accent); }
             if (rail) {
-                if (it.kind == Kind::profile) gamerpic(x + 24, y + 16, 56, static_cast<std::uint32_t>(std::stoul(it.value)));
-                else text(it.glyph, x, y, w, h, 28, Font::icons, &it == gf || it.selected ? white : secondary, Align::center);
+                if (it.selected) fill(x, y, w, h, accent);
+                if (it.kind == Kind::profile) gamerpic(x + 20, y + 20, 64, static_cast<std::uint32_t>(std::stoul(it.value)));
+                else text(it.glyph, x, y, w, h, 30, Font::icons, it.selected || &it == gf ? white : secondary, Align::center);
+                if (&it == gf) canvas.border(X(x), Y(y), S(w), S(h), S(3), 0xFFFFFFFF);
                 continue;
             }
+            if (&it == gf) fill(x, y, w, h, accent);
             if (it.key.starts_with("guide:recent:")) {
-                if (!recent_heading) { text(ui.translate("Recent"), x, y - 44, w, 40, 22, Font::regular, secondary); recent_heading = true; }
+                if (!recent_heading) {
+                    fill(x, y - 52, w, 40, 0xFF3A3A3A);
+                    text(ui.translate("Recent"), x + 16, y - 52, w - 32, 40, 20, Font::regular, white);
+                    recent_heading = true;
+                }
                 fill(x + 12, y + 10, 44, 44, it.color);
                 if (const auto* img = it.image.empty() ? nullptr : res.image(it.image)) canvas.image(*img, X(x + 16), Y(y + 14), S(36), S(36));
                 text(it.label, x + 72, y, w - 88, h, 22, Font::regular, white);
@@ -483,25 +512,24 @@ bool Renderer::draw(const Dashboard& ui, Canvas& canvas, Resources& res, double 
             text(it.glyph, x + 16, y, 40, h, 22, Font::icons, white, Align::center);
             text(it.label, x + 72, y, w - 88, h, 22, Font::regular, white);
         }
-        const float cx = left + 128, cw = 488;
         if (tab == 0 && p) {
-            gamerpic(cx, 120, 128, p->avatar);
-            text(p->name, cx + 152, 128, cw - 152, 48, 30, Font::regular, white);
-            text(ui.translate("Offline") + "  -  " + p->id.substr(0, 8), cx + 152, 180, cw - 152, 36, 19, Font::regular, secondary);
+            gamerpic(cx, 160, 112, p->avatar);
+            text(p->name, cx + 136, 172, cw - 136, 44, 28, Font::regular, white);
+            text(ui.translate("Local profile") + "  " + p->id.substr(0, 8), cx + 136, 220, cw - 136, 32, 18, Font::regular, secondary);
         } else if (tabs[tab].online) {
             text(glyph_utf8(tabs[tab].glyph), cx, 260, cw, 120, 72, Font::icons, dim, Align::center);
             text(ui.translate("Offline"), cx, 400, cw, 48, 30, Font::light, white, Align::center);
             const float after = paragraph(ui.translate("Xbox Live isn't available in this local dashboard."), cx, 460, cw, 19, secondary, Align::center);
             paragraph(ui.translate("Nothing here is simulated: no friends, parties, messages, feeds or store."), cx, after + 12, cw, 17, dim, Align::center);
         } else if (tab == 5) {
-            float y = 128;
+            float y = 180;
             if (ui.notification_log.empty()) text(ui.translate("No notifications"), cx, y, cw, 48, 22, Font::regular, dim);
             for (const auto& n : ui.notification_log) {
                 if (y > 960) break;
-                fill(cx, y, cw, 72, 0xFF2A2A2A);
-                text("\xEE\xAA\x8F", cx, y, 56, 72, 20, Font::icons, secondary, Align::center);
-                text(n, cx + 56, y, cw - 72, 72, 19, Font::regular, white);
-                y += 80;
+                fill(left + 24, y, 60, 60, accent);
+                text("\xEE\xAA\x8F", left + 24, y, 60, 60, 22, Font::icons, white, Align::center);
+                text(n, left + 100, y, 372, 60, 19, Font::regular, white);
+                y += 84;
             }
         } else if (tab == 7) {
             text(glyph_utf8(tabs[tab].glyph), cx, 260, cw, 120, 72, Font::icons, dim, Align::center);

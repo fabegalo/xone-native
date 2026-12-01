@@ -23,6 +23,7 @@
 #include <dxgi1_2.h>
 #include <dxgi1_4.h>
 #include <activation.h>
+#include <eventtoken.h>
 #include <asyncinfo.h>
 #include <roapi.h>
 #include <winstring.h>
@@ -182,6 +183,60 @@ std::vector<std::uint8_t> read(const char* path) {
 } // namespace
 
 int main(int argc, char** argv) {
+    if(argc==2 && std::string(argv[1])=="--game-transport") {
+        using namespace xboxone::era;
+        const auto initialized=RoInitialize(RO_INIT_MULTITHREADED);if(FAILED(initialized))return 1;
+        constexpr wchar_t transport_name[]=L"Windows.Xbox.Media.GameTransportControls";
+        HSTRING name=nullptr;WindowsCreateString(transport_name,_countof(transport_name)-1,&name);
+        Microsoft::WRL::ComPtr<IActivationFactory> factory;
+        check(get_title_activation_factory(name,__uuidof(IActivationFactory),reinterpret_cast<void**>(factory.GetAddressOf()))==S_OK && factory,
+            "GameTransportControls activates through the existing title WinRT registry");WindowsDeleteString(name);
+        if(!factory)return 1;
+        check(factory->ActivateInstance(nullptr)==E_POINTER,"transport activation rejects a null result");
+        Microsoft::WRL::ComPtr<IInspectable> object;
+        if(FAILED(factory->ActivateInstance(&object)) || !object)return 1;
+        constexpr GUID iid_transport{0xf5ba60d7,0x9303,0x44cd,{0xac,0x0c,0x4e,0x53,0x27,0x02,0xcd,0x00}};
+        IInspectable* same=nullptr;check(object->QueryInterface(iid_transport,reinterpret_cast<void**>(&same))==S_OK && same==object.Get(),
+            "transport preserves the original default interface and IInspectable identity");if(same)same->Release();
+        auto** table=*reinterpret_cast<void***>(object.Get());
+        using Get=HRESULT(STDMETHODCALLTYPE*)(void*,UINT32*);using Put=HRESULT(STDMETHODCALLTYPE*)(void*,UINT32);
+        UINT32 status=99;check(reinterpret_cast<Get>(table[10])(object.Get(),&status)==S_OK && status==0 &&
+            reinterpret_cast<Put>(table[11])(object.Get(),4)==S_OK && reinterpret_cast<Put>(table[11])(object.Get(),5)==E_INVALIDARG &&
+            reinterpret_cast<Get>(table[10])(object.Get(),&status)==S_OK && status==4,
+            "transport stores valid playback state and rejects unsupported enum values without changing state");
+        check(reinterpret_cast<Get>(table[12])(object.Get(),&status)==S_OK && status==2,"local transport reports the reference sound level");
+        using GetFlag=HRESULT(STDMETHODCALLTYPE*)(void*,boolean*);using PutFlag=HRESULT(STDMETHODCALLTYPE*)(void*,boolean);
+        for(UINT flag=0;flag<6;++flag) {
+            std::array<BYTE,8> value;value.fill(0xa5);
+            check(reinterpret_cast<GetFlag>(table[13+2*flag])(object.Get(),reinterpret_cast<boolean*>(value.data()))==S_OK && value[0]==0 &&
+                std::all_of(value.begin()+1,value.end(),[](BYTE v){return v==0xa5;}) &&
+                reinterpret_cast<PutFlag>(table[14+2*flag])(object.Get(),0xff)==S_OK &&
+                reinterpret_cast<GetFlag>(table[13+2*flag])(object.Get(),reinterpret_cast<boolean*>(value.data()))==S_OK && value[0]==1,
+                "each control flag starts disabled, normalizes true and writes only its ABI byte");
+        }
+        struct Handler : IUnknown {
+            ULONG refs=1;UINT calls=0;
+            HRESULT STDMETHODCALLTYPE QueryInterface(REFIID,void** out) override {if(!out)return E_POINTER;*out=nullptr;return E_NOINTERFACE;}
+            ULONG STDMETHODCALLTYPE AddRef() override {return ++refs;}
+            ULONG STDMETHODCALLTYPE Release() override {return --refs;}
+            virtual HRESULT STDMETHODCALLTYPE Invoke(IInspectable*,IInspectable*) {++calls;return S_OK;}
+        } handler;
+        using Add=HRESULT(STDMETHODCALLTYPE*)(void*,IUnknown*,EventRegistrationToken*);using Remove=HRESULT(STDMETHODCALLTYPE*)(void*,EventRegistrationToken);
+        EventRegistrationToken buttons{},properties{};
+        check(reinterpret_cast<Add>(table[25])(object.Get(),&handler,&buttons)==S_OK &&
+            reinterpret_cast<Add>(table[27])(object.Get(),&handler,&properties)==S_OK && handler.refs==3 && !handler.calls,
+            "both event pairs retain their handlers without inventing an event");
+        check(reinterpret_cast<Add>(table[25])(object.Get(),nullptr,&buttons)==E_POINTER &&
+            reinterpret_cast<Remove>(table[26])(object.Get(),buttons)==S_OK && handler.refs==2,
+            "event validation and removal preserve the remaining registration");
+        Microsoft::WRL::ComPtr<IWeakReferenceSource> weak_source;Microsoft::WRL::ComPtr<IWeakReference> weak;
+        check(SUCCEEDED(object.As(&weak_source)) && SUCCEEDED(weak_source->GetWeakReference(&weak)),"transport exposes a real weak reference");
+        weak_source.Reset();object.Reset();
+        IInspectable* expired=nullptr;
+        check(handler.refs==1 && weak && weak->Resolve(iid_transport,&expired)==S_OK && !expired,
+            "final transport release drops handlers and expires weak references");
+        RoUninitialize();return failures ? 1:0;
+    }
     if(argc==2 && std::string(argv[1])=="--graphics-stream") {
         using xboxone::era::GraphicsCallStream;
         std::vector<int> order;

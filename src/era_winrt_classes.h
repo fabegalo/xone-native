@@ -46,6 +46,7 @@ HRESULT close_connected_storage();
 bool title_writable_path(const std::wstring& path);
 HRESULT xbox_controller_factory(REFIID iid, void** factory);
 HRESULT xbox_gamepad_factory(REFIID iid, void** factory);
+HRESULT game_transport_factory(REFIID iid,void** factory);
 struct RawGamepadReading {
     std::uint64_t timestamp = 0; // Monotonic 100 ns units, not wall-clock time.
     std::uint32_t buttons = 0;

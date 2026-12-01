@@ -11,7 +11,7 @@ add_library(xboxone_era STATIC ${PROJECT_SOURCE_DIR}/src/era_loader.cpp ${PROJEC
             ${PROJECT_SOURCE_DIR}/src/era_d3d11x.cpp ${PROJECT_SOURCE_DIR}/src/era_shader_translation.cpp ${PROJECT_SOURCE_DIR}/src/era_display.cpp ${PROJECT_SOURCE_DIR}/src/era_winrt.cpp
             ${PROJECT_SOURCE_DIR}/src/era_xbox_services.cpp ${PROJECT_SOURCE_DIR}/src/era_winrt_object.cpp
             ${PROJECT_SOURCE_DIR}/src/era_xbox_system.cpp ${PROJECT_SOURCE_DIR}/src/era_xbox_party.cpp ${PROJECT_SOURCE_DIR}/src/era_xbox_input.cpp ${PROJECT_SOURCE_DIR}/src/era_xbox_deployment.cpp
-            ${PROJECT_SOURCE_DIR}/src/era_core_application.cpp ${PROJECT_SOURCE_DIR}/src/era_audio.cpp ${PROJECT_SOURCE_DIR}/src/era_xma.cpp
+            ${PROJECT_SOURCE_DIR}/src/era_core_application.cpp ${PROJECT_SOURCE_DIR}/src/era_audio.cpp ${PROJECT_SOURCE_DIR}/src/era_xbox_media.cpp ${PROJECT_SOURCE_DIR}/src/era_xma.cpp
             ${PROJECT_SOURCE_DIR}/src/era_session.cpp ${PROJECT_SOURCE_DIR}/src/era_xbox_storage.cpp)
 target_link_libraries(xboxone_era PRIVATE xboxone_inspection d3d12 dxgi dxguid runtimeobject oleaut32 xmllite shlwapi ole32 bcrypt version)
 target_link_libraries(xboxone_era PRIVATE xboxone_systemos)
@@ -91,6 +91,8 @@ if(XBOXONE_NATIVE_BUILD_TESTS)
     add_dependencies(xboxone_era_loader_tests era_module_component era_tls_module_component)
     target_link_libraries(xboxone_era_loader_tests PRIVATE xboxone_era)
     add_test(NAME era_graphics_stream_regressions COMMAND xboxone_era_loader_tests --graphics-stream)
+    add_test(NAME era_transport_regressions COMMAND xboxone_era_loader_tests --game-transport)
+    set_tests_properties(era_transport_regressions PROPERTIES TIMEOUT 15 LABELS "windows;synthetic;era;hle")
     set_tests_properties(era_graphics_stream_regressions PROPERTIES TIMEOUT 15 LABELS "windows;synthetic;era;graphics")
     add_test(NAME era_module_tls_regressions COMMAND xboxone_era_loader_tests --tls-modules
              $<TARGET_FILE:era_tls_module_component> $<TARGET_FILE:era_tls_component>)

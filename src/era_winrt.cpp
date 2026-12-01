@@ -36,6 +36,7 @@ constexpr TitleClass title_classes[]{
     {L"Windows.Xbox.Storage.ConnectedStorageSpace", &connected_storage_factory},
     {L"Windows.Xbox.Input.Controller", &xbox_controller_factory},
     {L"Windows.Xbox.Input.Gamepad", &xbox_gamepad_factory},
+    {L"Windows.Xbox.Media.GameTransportControls", &game_transport_factory},
     {L"Windows.Xbox.Management.Deployment.DownloadableContentPackageManager", &dlc_package_manager_factory},
     {L"Windows.Xbox.Management.Deployment.PackageTransferManager", &package_transfer_manager_factory},
     {L"Windows.Xbox.Management.Deployment.PackageTransferWatcher", &package_transfer_watcher_factory},

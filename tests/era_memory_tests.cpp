@@ -57,6 +57,16 @@ bool shader_arithmetic(ID3D12Device* device,ID3D12CommandQueue* queue,ID3D12Comm
         auto malformed=translated;malformed.resize(31);const auto preimage=malformed;
         check(translate_reference_shader(malformed,nullptr)==E_INVALIDARG && malformed==preimage,
               "malformed translation input is rejected without changing caller bytes");
+        std::vector<D3D11_SHADER_INPUT_BIND_DESC> declared;
+        const auto has=[&](D3D_SHADER_INPUT_TYPE type,UINT slot,D3D_SRV_DIMENSION dimension) {
+            for(const auto& b:declared)if(b.Type==type && b.BindPoint==slot && b.BindCount==1 && b.Dimension==dimension)return true;
+            return false;
+        };
+        check(add_declared_bindings(translated,declared)==S_OK && declared.size()==5 && has(D3D_SIT_CBUFFER,0,D3D_SRV_DIMENSION_UNKNOWN) &&
+              has(D3D_SIT_UAV_RWBYTEADDRESS,0,D3D_SRV_DIMENSION_BUFFER) && has(D3D_SIT_TEXTURE,0,D3D_SRV_DIMENSION_TEXTURE2D) &&
+              has(D3D_SIT_TEXTURE,1,D3D_SRV_DIMENSION_TEXTURE2D) && has(D3D_SIT_SAMPLER,0,D3D_SRV_DIMENSION_UNKNOWN),
+              "stripped-reflection shaders recover every declared cb/t/s/u register");
+        check(add_declared_bindings(translated,declared)==S_FALSE && declared.size()==5,"declared registers already reflected are not duplicated");
         hr=translate_reference_shader(translated,"Microsoft (R) HLSL Shader Compiler 9.30.9200.16384");
         check(hr==S_OK,"owned arithmetic fixture exercises the reference shader rewrite");
         const auto set_part=reinterpret_cast<decltype(&D3DSetBlobPart)>(GetProcAddress(compiler,"D3DSetBlobPart"));
@@ -523,6 +533,14 @@ int main(int argc, char** argv) {
         reinterpret_cast<std::uintptr_t>(dynamic_reservation) < 0x10000000000ull,
         "observed null-address graphics reservation chooses a real address in the Xbox range");
     if (!dynamic_reservation) return 1;
+    {
+        auto* combined = static_cast<unsigned char*>(virtual_allocate(nullptr, 0x924000, 0x30003000, PAGE_READWRITE));
+        check(combined && !(reinterpret_cast<std::uintptr_t>(combined) & 65535), "graphics reserve+commit returns an aligned span");
+        if (!combined) return 1;
+        combined[0] = 0x5a; combined[0x923fff] = 0xa5;
+        check(combined[0] == 0x5a && combined[0x923fff] == 0xa5, "graphics reserve+commit pages are writable");
+        check(virtual_free(combined, 0, MEM_RELEASE) != FALSE, "graphics reserve+commit releases as one region");
+    }
     VirtualQuery(dynamic_reservation, &info, sizeof info);
     check(info.State == MEM_RESERVE && info.RegionSize == 0x2800000,
           "graphics reservation rounds its size without manufacturing committed pages");
@@ -884,6 +902,108 @@ int main(int argc, char** argv) {
         VirtualQuery(storage, &info, sizeof info);
         check(info.State == MEM_FREE, "last aligned owner frees canonical and GPU representations together");
     }
+    {
+        // One real command list reads 43 changing canonical snapshots before its single fence.
+        auto* source=static_cast<UINT*>(allocate(256,attributes));if(!source)return 1;
+        TitleGpuResource input;ComPtr<ID3D12CommandAllocator> batch_allocator;ComPtr<ID3D12GraphicsCommandList> batch_list;
+        ComPtr<ID3D12Fence> batch_fence;ComPtr<ID3D12Resource> output;
+        D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=43*4;
+        desc.Height=desc.DepthOrArraySize=desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if(acquire_title_gpu_buffer(source,8,device.Get(),input,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK ||
+            FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&batch_allocator))) ||
+            FAILED(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,batch_allocator.Get(),nullptr,IID_PPV_ARGS(&batch_list))) ||
+            FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&batch_fence))) ||
+            FAILED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&output))))return 1;
+        UINT idle_drains=0,captured_idle=0;source[0]=0x87654321;
+        set_title_gpu_batch_drain([](void* p){++*static_cast<UINT*>(p);},&idle_drains);
+        check(copy_title_gpu_batch_input(input,0,4,&captured_idle)==S_OK && captured_idle==source[0] && !idle_drains,
+            "an idle constant-window source copies through CPU ownership without draining unrelated native work");
+        void* cpu_owned=nullptr;
+        check(map_title_gpu_resource(input,&cpu_owned)==S_OK,"constant-window fixture takes actual CPU ownership");
+        captured_idle=0xabcdef01;
+        check(copy_title_gpu_batch_input(input,0,4,&captured_idle)==S_FALSE && captured_idle==0xabcdef01,
+            "a recorder cannot read another CPU mapping or overwrite its destination on conflict");
+        check(unmap_title_gpu_resource(input)==S_OK,"constant-window copy preserves the existing CPU map until its owner unmaps");
+        set_title_gpu_batch_drain(nullptr,nullptr);
+        std::atomic<bool> requested{false};std::atomic<UINT> notifications{0};std::shared_ptr<void> previous;
+        for(UINT epoch=0;epoch<4;++epoch) {
+            if(epoch && (FAILED(batch_allocator->Reset()) || FAILED(batch_list->Reset(batch_allocator.Get(),nullptr))))return 1;
+            for(UINT i=0;i<43;++i) {
+                source[0]=100*(epoch/2)+(epoch&1 ? 21-i/2:i/2);source[1]=0x12345678;
+                const bool cache_input=!(epoch==1 && i<2);UINT64 uploaded=UINT64_MAX;
+                if(FAILED(begin_title_gpu_buffer(input,batch_list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true,queue.Get(),cache_input,&uploaded)) ||
+                    set_title_gpu_batch_request(input,&requested,[](void* p){++*static_cast<std::atomic<UINT>*>(p);},&notifications)!=S_OK)return 1;
+                const bool reused=cache_input && ((i&1) || (epoch==3 && !i));
+                check(uploaded==(reused ? 0:8),"unchanged inputs skip real GPU copies within and across published submissions; disabling the cache still uploads exact bytes");
+                if(epoch && !i)previous.reset(); // Retiring an older lease must preserve this active interval.
+                batch_list->CopyBufferRegion(output.Get(),i*4,input.resource,0,4);
+                if(end_title_gpu_buffer(input,batch_list.Get())!=S_OK)return 1;
+                requested=false;UINT captured=0;
+                check(copy_title_gpu_batch_input(input,4,4,&captured)==S_OK && captured==0x12345678 && !requested.load(),
+                    "recorder copies the exact read-only input window without granting CPU ownership or flushing its batch");
+                captured=0xabcdef01;
+                check(copy_title_gpu_batch_input(input,7,2,&captured)==E_INVALIDARG && captured==0xabcdef01,
+                    "recorder rejects an overflowing input window without modifying its destination");
+                if(i==0) {
+                    void* cpu=nullptr;requested=false;const auto before=notifications.load();
+                    check(map_title_gpu_resource(input,&cpu,false,false)==E_PENDING && !cpu && requested.load(),
+                        "CPU observation of a pending batch requests submission without publishing unexecuted bytes");
+                    check(notifications==before+1 && map_title_gpu_resource(input,&cpu,false,false)==E_PENDING && notifications==before+1,
+                        "pending CPU observations issue one nonblocking consumer wakeup per batch request");
+                    check(can_begin_title_gpu_resource(input,batch_list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,queue.Get())==S_OK &&
+                        can_begin_title_gpu_resource(input,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,queue.Get())==HRESULT_FROM_WIN32(ERROR_BUSY),
+                        "only the owning batch may resume an ended resource interval before its real fence");
+                }
+            }
+            std::shared_ptr<void> lease;TitleGpuResource* resources[]{&input};
+            if(FAILED(batch_list->Close()) || prepare_title_gpu_submission(resources,lease)!=S_OK)return 1;
+            ID3D12CommandList* commands[]{batch_list.Get()};queue->ExecuteCommandLists(1,commands);
+            if(FAILED(queue->Signal(batch_fence.Get(),epoch+1)) || publish_title_gpu_submission(lease,queue.Get(),batch_fence.Get(),epoch+1)!=S_OK)return 1;
+            HANDLE done=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!done)return 1;
+            const bool retired=SUCCEEDED(batch_fence->SetEventOnCompletion(epoch+1,done)) && WaitForSingleObject(done,5000)==WAIT_OBJECT_0;
+            CloseHandle(done);if(!retired)return 1;
+            void* pixels=nullptr;if(FAILED(output->Map(0,nullptr,&pixels)))return 1;
+            bool exact=true;for(UINT i=0;i<43;++i)exact=exact && static_cast<UINT*>(pixels)[i]==100*(epoch/2)+(epoch&1 ? 21-i/2:i/2);
+            output->Unmap(0,nullptr);
+            check(exact,"all 43 GPU reads preserve both unchanged and changed canonical snapshots through one batch fence and buffer reuse");
+            previous=std::move(lease);
+        }
+        previous.reset();
+        // A GPU writer must invalidate the cached input even if the CPU later
+        // restores exactly the bytes held by the older immutable snapshot.
+        void* upload_bytes=nullptr;if(FAILED(upload->Map(0,nullptr,&upload_bytes)))return 1;
+        std::memset(upload_bytes,0xa7,8);upload->Unmap(0,nullptr);
+        if(FAILED(batch_allocator->Reset()) || FAILED(batch_list->Reset(batch_allocator.Get(),nullptr)) ||
+            begin_title_gpu_buffer(input,batch_list.Get(),D3D12_RESOURCE_STATE_COPY_DEST)!=S_OK)return 1;
+        UINT refused_copy=0;
+        check(copy_title_gpu_batch_input(input,0,4,&refused_copy)==S_FALSE,"GPU writable input requires normal synchronization before recorder access");
+        batch_list->CopyBufferRegion(input.resource,0,upload.Get(),0,8);
+        if(end_title_gpu_buffer(input,batch_list.Get())!=S_OK || FAILED(batch_list->Close()))return 1;
+        ID3D12CommandList* written_commands[]{batch_list.Get()};queue->ExecuteCommandLists(1,written_commands);
+        if(FAILED(queue->Signal(batch_fence.Get(),5)))return 1;
+        HANDLE written=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!written)return 1;
+        const bool written_done=SUCCEEDED(batch_fence->SetEventOnCompletion(5,written)) && WaitForSingleObject(written,5000)==WAIT_OBJECT_0;
+        CloseHandle(written);if(!written_done || complete_title_gpu_resource(input,batch_fence.Get(),5)!=S_OK)return 1;
+        check(source[0]==0xa7a7a7a7,"intervening GPU writer publishes its actual bytes");
+        UINT copied_write=0;
+        check(copy_title_gpu_batch_input(input,0,4,&copied_write)==S_OK && copied_write==0xa7a7a7a7,
+            "an immutable constant-window copy observes preceding real GPU writes after retirement");
+        source[0]=100;source[1]=0x12345678;
+        if(FAILED(batch_allocator->Reset()) || FAILED(batch_list->Reset(batch_allocator.Get(),nullptr)) ||
+            begin_title_gpu_buffer(input,batch_list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true,queue.Get())!=S_OK)return 1;
+        batch_list->CopyBufferRegion(output.Get(),0,input.resource,0,4);
+        if(end_title_gpu_buffer(input,batch_list.Get())!=S_OK || FAILED(batch_list->Close()))return 1;
+        queue->ExecuteCommandLists(1,written_commands);if(FAILED(queue->Signal(batch_fence.Get(),6)))return 1;
+        HANDLE reread=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!reread)return 1;
+        const bool reread_done=SUCCEEDED(batch_fence->SetEventOnCompletion(6,reread)) && WaitForSingleObject(reread,5000)==WAIT_OBJECT_0;
+        CloseHandle(reread);if(!reread_done || complete_title_gpu_resource(input,batch_fence.Get(),6)!=S_OK)return 1;
+        void* reread_bytes=nullptr;if(FAILED(output->Map(0,nullptr,&reread_bytes)))return 1;
+        check(*static_cast<UINT*>(reread_bytes)==100,"restored CPU bytes replace a GPU-written image despite matching its older snapshot");
+        output->Unmap(0,nullptr);
+        check(release_title_gpu_resource(input,batch_fence.Get(),6)==S_OK,"batch lease and original buffer retire without leaking ownership");
+        release(source,attributes);
+    }
     // Independent reverse-order map, padded rows, raw float payloads, CPU edits
     // and a GPU-authored replacement check both directions without XG reuse.
     for(const auto format:{DXGI_FORMAT_R32_FLOAT,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_FORMAT_R8_UNORM,DXGI_FORMAT_R8_UINT,DXGI_FORMAT_A8_UNORM}) {
@@ -960,6 +1080,27 @@ int main(int argc, char** argv) {
             for (UINT i = 0; i < expected[mip].size(); ++i) expected[mip][i] = static_cast<unsigned char>(0x39 + mip * 11 + i % 17);
             if (FAILED(layout.copy(layout.context.get(), true, expected[mip].data(), canonical, mip,
                 columns * bytes_per_block, columns * rows * bytes_per_block,nullptr))) return false;
+        }
+        if(original_xg && d.Format==DXGI_FORMAT_R32_TYPELESS && layout.guest_descriptor[0]) {
+            const SIZE_T depth_base=SIZE_T(layout.guest_descriptor[0])<<8;
+            if(depth_base>layout.bytes)return false;
+            std::vector<BYTE> actual(expected[0].size(),0x7e);
+            const UINT pitch=UINT(d.Width)*4,slice=pitch*d.Height;
+            for(const bool varying:{false,true}) {
+                for(SIZE_T at=0;at<depth_base;at+=4) {
+                    const UINT32 word=varying ? ((0x2000u+UINT(at/4)%0x1000)<<18)|((UINT(at/4)%0x1000)<<4)|15u : UINT_MAX;
+                    std::memcpy(canonical+at,&word,4);
+                }
+                check(layout.copy(layout.context.get(),false,actual.data(),canonical,0,pitch,slice,nullptr)==S_OK && actual==expected[0],
+                    "expanded ZMask preserves original depth bits with all-ones and varying HiZ bounds");
+            }
+            UINT32 compressed=0xfffffffeu;std::memcpy(canonical,&compressed,4);
+            std::fill(actual.begin(),actual.end(),0x7e);
+            check(layout.copy(layout.context.get(),false,actual.data(),canonical,0,pitch,slice,nullptr)==DXGI_ERROR_UNSUPPORTED &&
+                std::all_of(actual.begin(),actual.end(),[](BYTE value){return value==0x7e;}),
+                "unimplemented compressed ZMask still rejects before changing destination pixels");
+            compressed=UINT_MAX;std::memcpy(canonical,&compressed,4);
+            // The integration fixture below uploads these non-default expanded bounds to the real GPU.
         }
         const std::vector<unsigned char> preimage(canonical, canonical + layout.bytes);
         TitleGpuResource texture, alias;
@@ -1156,6 +1297,113 @@ int main(int argc, char** argv) {
             "original RGB565 layout preserves all packed bits through native GPU copies and canonical CPU reuse");
     } else if (original_xg) {
         TitleTextureLayout layout;
+        {
+            TitleTextureLayout streamed;
+            check(create_xg_texture_layout(2048,2048,12,1,DXGI_FORMAT_BC7_UNORM_SRGB,14,streamed)==S_OK && streamed.subresource_range,
+                  "streamed BC7 bounds use the original XG provider");
+            if(streamed.subresource_range) {
+                std::vector<BYTE> source(streamed.bytes),bounded(streamed.bytes);
+                for(SIZE_T i=0;i<source.size();++i)source[i]=BYTE((i*2654435761ull)>>13);
+                for(UINT mip=0;mip<12;++mip) {
+                    TitleTextureRange range;const auto bounded_hr=streamed.subresource_range(streamed.context.get(),mip,&range);
+                    check(bounded_hr==S_OK && range.size && range.offset<=streamed.bytes && range.size<=streamed.bytes-range.offset,
+                          "each mip bound remains within its original tiled allocation");
+                    if(FAILED(bounded_hr))continue;
+                    std::fill(bounded.begin(),bounded.end(),0x96);
+                    std::memcpy(bounded.data()+range.offset,source.data()+range.offset,range.size);
+                    const UINT side=(std::max)(1u,2048u>>mip),pitch=((side+3)/4)*16,rows=(side+3)/4;
+                    std::vector<BYTE> expected(SIZE_T(pitch)*rows),actual(expected.size());
+                    check(streamed.copy(streamed.context.get(),false,expected.data(),source.data(),mip,pitch,pitch*rows,nullptr)==S_OK &&
+                          streamed.copy(streamed.context.get(),false,actual.data(),bounded.data(),mip,pitch,pitch*rows,nullptr)==S_OK && expected==actual,
+                          "original XG copy proves that changing every byte outside the mip bound cannot change its texels");
+                    if(mip==1)check(range.offset==0x400000,"BC7 mip one begins after the original four-MiB top mip");
+                }
+                const auto partial_residency=[&]() -> bool {
+                    const SIZE_T bytes=(streamed.bytes+65535)&~SIZE_T(65535),tail=0x400000;
+                    auto* canonical=static_cast<BYTE*>(virtual_allocate(nullptr,bytes,0x30002000,PAGE_READWRITE));
+                    if(!canonical || virtual_allocate(canonical+tail,bytes-tail,0x30001000,PAGE_READWRITE)!=canonical+tail)return false;
+                    std::memcpy(canonical+tail,source.data()+tail,streamed.bytes-tail);
+                    streamed.streaming=true;
+                    TitleGpuResource texture;
+                    const auto acquired=acquire_title_gpu_texture(canonical,streamed,device.Get(),texture);
+                    if(FAILED(acquired)){std::fprintf(stderr,"partial residency acquire 0x%08lX\n",acquired);return false;}
+                    ComPtr<ID3D12Fence> ready_fence;
+                    if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&ready_fence))))return false;
+                    D3D12_RESOURCE_DESC buffer=desc;buffer.Width=4u<<20;
+                    D3D12_HEAP_PROPERTIES properties{};properties.Type=D3D12_HEAP_TYPE_READBACK;
+                    ComPtr<ID3D12Resource> result;
+                    if(FAILED(device->CreateCommittedResource(&properties,D3D12_HEAP_FLAG_NONE,&buffer,
+                        D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&result))))return false;
+                    UINT64 value=0;
+                    const auto read_mip=[&](UINT first,UINT mip) -> bool {
+                        if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)))return false;
+                        const auto started=begin_title_gpu_texture(texture,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false,nullptr,true,nullptr,first);
+                        if(FAILED(started)){std::fprintf(stderr,"partial residency begin first=%u mip=%u hr=0x%08lX\n",first,mip,started);return false;}
+                        if(first==0 && mip==0)check(!virtual_free(canonical,tail,MEM_DECOMMIT) && GetLastError()==ERROR_BUSY,
+                            "an active texture interval still excludes decommit of required pages");
+                        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};UINT rows=0;UINT64 row_bytes=0,total=0;
+                        device->GetCopyableFootprints(&streamed.resource_desc,mip,1,0,&footprint,&rows,&row_bytes,&total);
+                        if(total>buffer.Width)return false;
+                        D3D12_TEXTURE_COPY_LOCATION from{},to{};
+                        from.pResource=texture.resource;from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;from.SubresourceIndex=mip;
+                        to.pResource=result.Get();to.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;to.PlacedFootprint=footprint;
+                        list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+                        if(FAILED(end_title_gpu_texture(texture,list.Get())) || FAILED(list->Close()))return false;
+                        ID3D12CommandList* commands[]{list.Get()};queue->ExecuteCommandLists(1,commands);
+                        HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!event)return false;
+                        ++value;const auto signaled=queue->Signal(ready_fence.Get(),value);
+                        const auto armed=SUCCEEDED(signaled) ? ready_fence->SetEventOnCompletion(value,event) : signaled;
+                        const bool done=SUCCEEDED(armed) && WaitForSingleObject(event,3000)==WAIT_OBJECT_0;CloseHandle(event);
+                        const auto completed=done ? complete_title_gpu_resource(texture,ready_fence.Get(),value):E_FAIL;
+                        if(FAILED(completed)){std::fprintf(stderr,"partial residency complete first=%u mip=%u hr=0x%08lX\n",first,mip,completed);return false;}
+                        std::vector<BYTE> expected(SIZE_T(row_bytes)*rows);
+                        if(FAILED(streamed.copy(streamed.context.get(),false,expected.data(),source.data(),mip,UINT(row_bytes),UINT(expected.size()),nullptr)))return false;
+                        void* actual=nullptr;if(FAILED(result->Map(0,nullptr,&actual)))return false;
+                        bool same=true;
+                        for(UINT y=0;y<rows;++y) same&=!std::memcmp(static_cast<BYTE*>(actual)+footprint.Offset+SIZE_T(y)*footprint.Footprint.RowPitch,
+                            expected.data()+SIZE_T(y)*SIZE_T(row_bytes),SIZE_T(row_bytes));
+                        result->Unmap(0,nullptr);
+                        if(!same)std::fprintf(stderr,"partial residency pixel mismatch first=%u mip=%u\n",first,mip);
+                        return same;
+                    };
+                    const auto rejects_missing=[&]() {
+                        if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)))return false;
+                        const auto missing=begin_title_gpu_texture(texture,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false,nullptr,true);
+                        return missing==E_INVALIDARG && SUCCEEDED(list->Close());
+                    };
+                    check(rejects_missing(),"full texture access rejects the uncommitted top mip");
+                    UINT resident=UINT_MAX;
+                    check(title_gpu_texture_first_resident_mip(texture,resident)==S_OK && resident==1,
+                        "placement residency independently raises the effective minimum mip to its committed tail");
+                    if(!read_mip(1,1))return false;
+                    check(true,"resident tail reaches the real GPU with bytes independently decoded by original XG");
+                    for(SIZE_T i=tail;i<streamed.bytes;++i)source[i]^=0x6d;
+                    std::memcpy(canonical+tail,source.data()+tail,streamed.bytes-tail);
+                    if(!read_mip(1,1))return false;
+                    check(true,"CPU writes invalidate and refresh only the resident texture image");
+                    check(rejects_missing(),"lowering the clamp revalidates and rejects a still-missing required mip");
+                    if(virtual_allocate(canonical,tail,0x30001000,PAGE_READWRITE)!=canonical)return false;
+                    std::memcpy(canonical,source.data(),tail);
+                    check(title_gpu_texture_first_resident_mip(texture,resident)==S_OK && resident==0,
+                        "committing the top mip lowers the effective minimum without retaining a stale requested clamp");
+                    if(!read_mip(0,0) || !read_mip(0,1))return false;
+                    check(true,"committing the required top mip expands tracking without losing the resident tail");
+                    if(!virtual_free(canonical,tail,MEM_DECOMMIT)) {
+                        std::fprintf(stderr,"partial residency decommit failed Win32 %lu\n",GetLastError());return false;
+                    }
+                    check(title_gpu_texture_first_resident_mip(texture,resident)==S_OK && resident==1,
+                        "decommit invalidates the effective minimum even while the logical texture survives");
+                    if(!read_mip(1,1)) {std::fputs("partial residency post-decommit read failed\n",stderr);return false;}
+                    if(!virtual_free(canonical+tail,bytes-tail,MEM_DECOMMIT))return false;
+                    check(title_gpu_texture_first_resident_mip(texture,resident)==E_INVALIDARG,
+                        "an entirely uncommitted texture cannot fabricate a resident image");
+                    return SUCCEEDED(release_title_gpu_resource(texture,ready_fence.Get(),value)) && virtual_free(canonical,0,MEM_RELEASE);
+                };
+                const bool partial=partial_residency();
+                check(partial,"partial texture residency preserves canonical coherence, missing-page errors and expanded access on the real GPU");
+                if(!partial)return 1;
+            }
+        }
         hr = create_xg_texture_layout(64, 64, 7, 1, DXGI_FORMAT_BC7_UNORM_SRGB, 14, layout);
         check(SUCCEEDED(hr) && texture_fixture(std::move(layout), 4, 16, 9, nullptr), "original XG BC7 texture completes the real GPU coherence path");
         hr = create_xg_texture3d_layout(16, 16, 16, 5, DXGI_FORMAT_R10G10B10A2_UNORM,
@@ -1641,11 +1889,11 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         FAILED(release_title_gpu_resource(mixed, fence.Get(), 201)) || FAILED(release_title_gpu_resource(mirror, fence.Get(), 201))) return 1;
     {
         auto* input= reinterpret_cast<UINT32*>(pool_alias+256);
-        auto* output=static_cast<UINT32*>(allocate(64,attributes));
-        if (!output) return 1;
-        TitleGpuResource raw_input,raw_output;
+        auto* ddr_output=static_cast<UINT32*>(allocate(64,attributes));
+        if (!ddr_output) return 1;
+        TitleGpuResource raw_input,raw_outputs;
         if (FAILED(acquire_title_gpu_buffer(input,64,device.Get(),raw_input,D3D12_RESOURCE_FLAG_NONE,true)) ||
-            FAILED(acquire_title_gpu_buffer(output,64,device.Get(),raw_output,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,true))) return 1;
+            FAILED(acquire_title_gpu_buffer(ddr_output,64,device.Get(),raw_outputs,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,true))) return 1;
         const HMODULE compiler=LoadLibraryExW(L"d3dcompiler_47.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
         const auto compile=compiler ? reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(compiler,"D3DCompile")) : nullptr;
         if (!compile) return 1;
@@ -1679,7 +1927,13 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         raw.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         raw.Buffer.FirstElement=raw_input.offset/4+4;raw.Buffer.NumElements=8;raw.Buffer.Flags=D3D12_BUFFER_SRV_FLAG_RAW;
         device->CreateShaderResourceView(raw_input.resource,&raw,heap->GetCPUDescriptorHandleForHeapStart());
-        for (UINT iteration=0;iteration<2;++iteration) {
+        // Third pass writes a UAV inside ESRAM.
+        auto* esram_words=reinterpret_cast<UINT32*>(pool_memory+65536+1024); // ESRAM page 2, apart from the input page.
+        TitleGpuResource esram_output;
+        if (FAILED(acquire_title_gpu_buffer(esram_words,64,device.Get(),esram_output,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,true))) return 1;
+        for (UINT iteration=0;iteration<3;++iteration) {
+            auto& raw_output=iteration<2 ? raw_outputs : esram_output;
+            auto* output=iteration<2 ? ddr_output : esram_words;
             for (UINT i=0;i<16;++i) input[i]=0xabc00000u+iteration*256+i;
             std::fill(output,output+16,0x5a5a5a5a);
             if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),pipeline.Get())) ||
@@ -1693,12 +1947,15 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             if (FAILED(complete_title_gpu_resource(raw_input,fence.Get(),202+iteration)) ||
                 FAILED(complete_title_gpu_resource(raw_output,fence.Get(),202+iteration))) return 1;
             bool exact=true;
-            for (UINT i=0;i<16;++i) exact=exact && output[i]==(i<8 ? ((0xabc00000u+iteration*256+i+4)^0xdeadbeefu) : 0x5a5a5a5a);
-            check(exact,"raw GPU loads honor element offset, bounds, ESRAM bytes and CPU refresh through real fences");
+            const auto* seen=output;
+            for (UINT i=0;i<16;++i) exact=exact && seen[i]==(i<8 ? ((0xabc00000u+iteration*256+i+4)^0xdeadbeefu) : 0x5a5a5a5a);
+            check(exact,iteration<2 ? "raw GPU loads honor element offset, bounds, ESRAM bytes and CPU refresh through real fences" :
+                "ESRAM UAV writes reach CPU through real fences");
         }
-        check(release_title_gpu_resource(raw_input,fence.Get(),203)==S_OK && release_title_gpu_resource(raw_output,fence.Get(),203)==S_OK,
+        check(release_title_gpu_resource(raw_input,fence.Get(),204)==S_OK && release_title_gpu_resource(raw_outputs,fence.Get(),204)==S_OK &&
+              release_title_gpu_resource(esram_output,fence.Get(),204)==S_OK,
               "raw SRV representations retire only after their real GPU work");
-        release(output,attributes);
+        release(ddr_output,attributes);
     }
     if (FAILED(map_title_esram(1, pool_alias, 1, &remapped_page))) return 1;
     TitleTextureLayout pool_texture;
@@ -1759,6 +2016,26 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             return SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(),nullptr)) &&
                 begin_title_gpu_texture(resource,list.Get(),read_only ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST,false,nullptr,read_only)==S_OK;
         };
+        if(!xmem_graphics) {
+            // Titles place textures over reserved graphics pages and commit them before use.
+            auto* reserved=static_cast<BYTE*>(virtual_allocate(nullptr,65536,0x30002000,PAGE_READWRITE));
+            ComPtr<ID3D12Fence> late_fence;TitleGpuResource late;
+            if(!reserved || FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&late_fence))))return 1;
+            auto late_layout=tracked;late_layout.context=std::make_shared<LinearTextureFixture>();
+            check(acquire_title_gpu_texture(reserved+4096,late_layout,device.Get(),late)==S_OK,"textures may be placed over reserved graphics pages");
+            check(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(),nullptr)) &&
+                FAILED(begin_title_gpu_texture(late,list.Get(),D3D12_RESOURCE_STATE_COPY_DEST)) && SUCCEEDED(list->Close()),
+                "uncommitted placed textures cannot be used");
+            const bool committed=virtual_allocate(reserved,65536,0x30001000,PAGE_READWRITE)==reserved;
+            const HRESULT late_begin=SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(),nullptr)) ?
+                begin_title_gpu_texture(late,list.Get(),D3D12_RESOURCE_STATE_COPY_DEST) : E_FAIL;
+            check(committed && late_begin==S_OK &&
+                SUCCEEDED(end_title_gpu_texture(late,list.Get())) && SUCCEEDED(list->Close()),"committed placed textures become usable");
+            queue->ExecuteCommandLists(1,lists);
+            check(SUCCEEDED(queue->Signal(late_fence.Get(),1)) && SUCCEEDED(late_fence->SetEventOnCompletion(1,nullptr)) &&
+                complete_title_gpu_resource(late,late_fence.Get(),1)==S_OK &&
+                release_title_gpu_resource(late,late_fence.Get(),1)==S_OK,"late-committed placed texture releases");
+        }
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};UINT rows=0;UINT64 row_bytes=0,total=0;
         device->GetCopyableFootprints(&tracked.resource_desc,0,1,0,&footprint,&rows,&row_bytes,&total);
         const auto mutate=[&](BYTE value,bool discard=false) {
@@ -1787,7 +2064,24 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             release_title_gpu_resource(same_page_texture,fence.Get(),fence->GetCompletedValue())!=S_OK)return 1;
         const bool began=texture.resource && alias.resource && mutate(0xa7);
         check(began,"tracked GPU texture accepts a disjoint live CPU mapping in its canonical parent");
-        if(!began || !submit(texture,(epoch+500)))return 1;
+        std::atomic<bool> batch_requested{false};
+        if(!began || end_title_gpu_texture(texture,list.Get())!=S_OK || set_title_gpu_batch_request(texture,&batch_requested)!=S_OK)return 1;
+        const auto saved_clear=texture.clear;texture.clear.depth=1;
+        check(can_begin_title_gpu_resource(texture,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,queue.Get())==E_PENDING &&
+            begin_title_gpu_texture(texture,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false,nullptr,true,queue.Get())==E_PENDING,
+            "a changed clear interpretation requires a batch boundary before resuming the native image");
+        texture.clear=saved_clear;
+        if(begin_title_gpu_texture(texture,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false,nullptr,true,queue.Get())!=S_OK)return 1;
+        D3D12_TEXTURE_COPY_LOCATION batch_from{},batch_to{};batch_from.pResource=texture.resource;batch_from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        batch_to.pResource=readback.Get();batch_to.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;batch_to.PlacedFootprint=footprint;
+        list->CopyTextureRegion(&batch_to,0,0,0,&batch_from,nullptr);
+        if(!submit(texture,(epoch+500)))return 1;
+        void* batch_pixels=nullptr;if(FAILED(readback->Map(0,nullptr,&batch_pixels)))return 1;
+        bool batch_exact=true;
+        for(UINT y=0;y<rows;++y)for(UINT64 x=0;x<row_bytes;++x)
+            batch_exact=batch_exact && static_cast<BYTE*>(batch_pixels)[footprint.Offset+SIZE_T(y)*footprint.Footprint.RowPitch+x]==0xa7;
+        readback->Unmap(0,nullptr);
+        check(batch_exact && context->uploads==1,"a tracked texture write followed by a read in one native batch preserves GPU contents without a second upload");
         MEMORY_BASIC_INFORMATION state{};
         check(VirtualQuery(canonical,&state,sizeof state) && state.Protect==PAGE_NOACCESS && context->publications==0,
             "completed GPU texture stays resident; canonical reads remain protected until publication");
@@ -1953,6 +2247,23 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             if(!begin(second,true) || !submit(second,base+4))return 1;
             check(wide_context->publications==1 && narrow_context->publications==0,
                 "a newer ESRAM image republishes without forcing a readback of the older pending image");
+            {
+                // Reads of aliased ESRAM pages may share one list; a writer still waits.
+                auto third_layout=tracked;third_layout.context=std::make_shared<LinearTextureFixture>();TitleGpuResource third;
+                if(acquire_title_gpu_texture(canonical,third_layout,device.Get(),third)!=S_OK)return 1;
+                if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)))return 1;
+                const HRESULT first_read=begin_title_gpu_texture(first,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false,nullptr,true);
+                const HRESULT second_read=begin_title_gpu_texture(second,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false,nullptr,true);
+                check(first_read==S_OK && second_read==S_OK,"aliased ESRAM descriptions are read together in one list");
+                check(begin_title_gpu_texture(third,list.Get(),D3D12_RESOURCE_STATE_COPY_DEST)==HRESULT_FROM_WIN32(ERROR_BUSY),
+                    "a writer of shared ESRAM pages waits for the readers");
+                if(FAILED(first_read) || FAILED(second_read))return 1;
+                if(FAILED(end_title_gpu_texture(first,list.Get())) || FAILED(end_title_gpu_texture(second,list.Get())) || FAILED(list->Close()))return 1;
+                queue->ExecuteCommandLists(1,lists);
+                if(FAILED(queue->Signal(fence.Get(),base+5)) || FAILED(fence->SetEventOnCompletion(base+5,nullptr)))return 1;
+                check(complete_title_gpu_resource(first,fence.Get(),base+5)==S_OK && complete_title_gpu_resource(second,fence.Get(),base+5)==S_OK &&
+                    release_title_gpu_resource(third,fence.Get(),base+5)==S_OK,"shared ESRAM readers retire independently");
+            }
             auto* unrelated_view=virtual_allocate(nullptr,65536,0x30002000,PAGE_READWRITE);const UINT unrelated_page=7;
             check(unrelated_view && map_title_esram(1,unrelated_view,1,&unrelated_page)==S_OK &&
                 narrow_context->publications==0 && wide_context->publications==1,
@@ -2039,6 +2350,20 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         if(!submit() || FAILED(readback->Map(0,nullptr,&mapped)))return 1;
         check(!std::memcmp(mapped,canonical,32) && context->uploads==1,"1D canonical texels reach the native resource");
         readback->Unmap(0,nullptr);
+        for(bool write : {false,true}) {
+            void* address=nullptr;
+            check(map_title_gpu_resource(texture,&address,true,write)==S_OK && address==canonical && static_cast<BYTE*>(address)[0]==1,
+                "canonical read/write maps publish bytes through the existing ownership gate");
+            if(!address)return 1;
+            if(write)static_cast<BYTE*>(address)[0]^=0x71;
+            if(unmap_title_gpu_resource(texture)!=S_OK || FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
+                begin_title_gpu_texture(texture,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false,nullptr,true)!=S_OK)return 1;
+            list->CopyTextureRegion(&bytes,0,0,0,&image,nullptr);
+            if(!submit() || FAILED(readback->Map(0,nullptr,&mapped)))return 1;
+            check(context->uploads==(write ? 2u:1u) && !std::memcmp(mapped,canonical,32),
+                "CPU reads preserve residency without another upload; CPU writes invalidate it and reach exact GPU pixels");
+            readback->Unmap(0,nullptr);
+        }
         if(FAILED(upload->Map(0,nullptr,&mapped)))return 1;
         std::memset(mapped,0xc3,32);upload->Unmap(0,nullptr);
         bytes.pResource=upload.Get();
@@ -2257,11 +2582,18 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         const auto capture=[&](TitleGpuResource& texture,UINT64 value,BYTE expected,bool release_first=false) {
             if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
                 begin_title_gpu_texture(texture,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false,nullptr,true)!=S_OK)return false;
+            check(transition_title_gpu_texture_subresource(texture,nullptr,0,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)==E_INVALIDARG &&
+                transition_title_gpu_texture_subresource(texture,list.Get(),1,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)==E_INVALIDARG &&
+                transition_title_gpu_texture_subresource(texture,list.Get(),0,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)==E_INVALIDARG,
+                "subresource transitions reject a foreign interval, missing mip and writes through a read-only owner");
             if(release_first && (release_title_gpu_resource(first,fence.Get(),fence->GetCompletedValue(),true)!=S_OK || first.resource))return false;
             D3D12_TEXTURE_COPY_LOCATION from{},to{};from.pResource=texture.resource;from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             to.pResource=readback.Get();to.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;to.PlacedFootprint=footprint;
             list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
-            if(end_title_gpu_texture(texture,list.Get())!=S_OK || FAILED(list->Close()))return false;
+            if(transition_title_gpu_texture_subresource(texture,list.Get(),0,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)!=S_OK ||
+                end_title_gpu_texture(texture,list.Get())!=S_OK || FAILED(list->Close()))return false;
+            check(transition_title_gpu_texture_subresource(texture,list.Get(),0,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)==E_INVALIDARG,
+                "closed texture intervals reject further state changes before submission");
             queue->ExecuteCommandLists(1,lists);HANDLE done=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!done)return false;
             const bool completed=SUCCEEDED(queue->Signal(fence.Get(),value)) && SUCCEEDED(fence->SetEventOnCompletion(value,done)) &&
                 WaitForSingleObject(done,3000)==WAIT_OBJECT_0;CloseHandle(done);

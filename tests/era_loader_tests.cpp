@@ -6,6 +6,7 @@
 #include "../src/era_memory.h"
 #include "../src/era_display.h"
 #include "../src/era_graphics_stream.h"
+#include "../src/era_shader_translation.h"
 #include "xboxone_native/appmodel.h"
 #include "xboxone_native/inventory.h"
 
@@ -37,6 +38,8 @@
 #include <utility>
 #include <thread>
 #include <atomic>
+#include <mutex>
+#include <vector>
 #include <cstring>
 #include <array>
 #include <algorithm>
@@ -183,6 +186,23 @@ std::vector<std::uint8_t> read(const char* path) {
 } // namespace
 
 int main(int argc, char** argv) {
+    {
+        // Declarations remain available when a title strips reflection; reject truncated operands before reading them.
+        const std::vector<UINT> declared{0x43425844,0,0,0,0,1,68,1,36,0x58454853,24,0x50,6,0x04000059,0x00208e46,12,8};
+        const auto bytes=[](const std::vector<UINT>& words) {std::vector<BYTE> out(words.size()*4);std::memcpy(out.data(),words.data(),out.size());return out;};
+        std::vector<D3D11_SHADER_INPUT_BIND_DESC> bindings;
+        check(xboxone::era::add_declared_bindings(bytes(declared),bindings)==S_OK && bindings.size()==1 &&
+            bindings[0].Type==D3D_SIT_CBUFFER && bindings[0].BindPoint==12 && bindings[0].BindCount==1,
+            "stripped-reflection declarations preserve the native constant register");
+        check(xboxone::era::add_declared_bindings(bytes(declared),bindings)==S_FALSE && bindings.size()==1,
+            "declaration recovery never duplicates an existing reflected register");
+        auto truncated=declared;truncated.resize(14);truncated[6]=56;truncated[10]=12;truncated[12]=3;truncated[13]=0x01000059;
+        check(xboxone::era::add_declared_bindings(bytes(truncated),bindings)==E_INVALIDARG && bindings.size()==1,
+            "a declaration without an operand is rejected before any operand read");
+        truncated=declared;truncated.resize(15);truncated[6]=60;truncated[10]=16;truncated[12]=4;truncated[13]=0x02000059;truncated[14]=0x80208e46;
+        check(xboxone::era::add_declared_bindings(bytes(truncated),bindings)==E_INVALIDARG && bindings.size()==1,
+            "a truncated extended declaration operand preserves existing bindings");
+    }
     if(argc==2 && std::string(argv[1])=="--game-transport") {
         using namespace xboxone::era;
         const auto initialized=RoInitialize(RO_INIT_MULTITHREADED);if(FAILED(initialized))return 1;
@@ -284,6 +304,22 @@ int main(int argc, char** argv) {
             "graphics stream shutdown drains submitted commands before releasing storage");
         drained.get();
         check(retained.expired(),"retired graphics commands release retained resources");
+        std::atomic<UINT> drains{0};std::atomic<bool> drain_thread{true};
+        {
+            GraphicsCallStream stream([&] {++drains;if(std::this_thread::get_id()==producer)drain_thread=false;});
+            std::promise<void> release;auto gate=release.get_future().share();
+            auto blocked=stream.submit([gate] {gate.wait();});
+            std::vector<std::future<void>> queued;
+            for(UINT i=0;i<256;++i)queued.push_back(stream.submit([] {}));
+            auto request=std::async(std::launch::async,[&] {stream.request_drain();});
+            check(request.wait_for(std::chrono::milliseconds(500))==std::future_status::ready,
+                "CPU drain notification never waits for space in a full graphics command queue");
+            release.set_value();request.get();blocked.get();for(auto& call:queued)call.get();
+            check(drains==1 && drain_thread,"requested flush runs on the consumer before subsequent queued work");
+            stream.request_drain();stream.invoke([] {});
+            check(drains==2,"an idle graphics consumer wakes to publish pending GPU work");
+        }
+        check(drains==3,"graphics shutdown drains pending native recording before destroying its consumer");
         return failures ? 1:0;
     }
 
@@ -927,6 +963,29 @@ int main(int argc, char** argv) {
             const auto create_computer = reinterpret_cast<CreateComputer>(resolve_xg_module({"xg_x.dll","XGCreateTexture2DComputer",0}));
             check(create_computer != nullptr,"revision-bound XG exposes its original depth layout factory");
             if (!create_computer) return 1;
+            // Observed FH2 D32 depth (40): original XG yields the same layout as R32_TYPELESS (39).
+            for (const auto shape : {std::array<UINT,3>{480,270,4},std::array<UINT,3>{128,128,1}}) {
+                TitleTextureLayout d32,r32;
+                const HRESULT d32_hr=create_xg_texture_layout(shape[0],shape[1],1,1,DXGI_FORMAT_D32_FLOAT,UINT_MAX,d32,D3D11_BIND_DEPTH_STENCIL,shape[2]);
+                const HRESULT r32_hr=create_xg_texture_layout(shape[0],shape[1],1,1,DXGI_FORMAT_R32_TYPELESS,UINT_MAX,r32,D3D11_BIND_DEPTH_STENCIL,shape[2]);
+                check(d32_hr==S_OK && r32_hr==S_OK && d32.bytes==r32.bytes && d32.alignment==r32.alignment &&
+                      d32.resource_desc.Format==DXGI_FORMAT_R32_TYPELESS && d32.resource_desc.SampleDesc.Count==shape[2] &&
+                      (d32.resource_desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && d32.guest_descriptor==r32.guest_descriptor,
+                      "legacy D32 depth uses the approved typeless HTILE/depth planes");
+                if (FAILED(r32_hr)) continue;
+                std::array<std::array<unsigned char,0xd40>,2> raw{};
+                bool built=true;
+                for (UINT i=0;i<2;++i) {
+                    std::array<UINT,15> descriptor{shape[0],shape[1],1,1,i ? 39u : 40u,shape[2],0,0,0x40,0,0,0,0,r32.tile_mode,0};
+                    void* computer=nullptr;
+                    built=built && SUCCEEDED(create_computer(descriptor.data(),&computer)) && computer;
+                    if (!computer) continue;
+                    auto** table=*static_cast<void***>(computer);
+                    built=built && SUCCEEDED(reinterpret_cast<HRESULT(*)(void*,void*)>(table[2])(computer,raw[i].data()));
+                    reinterpret_cast<ULONG(*)(void*)>(table[1])(computer);
+                }
+                check(built && raw[0]==raw[1],"original XG lays out D32_FLOAT and R32_TYPELESS depth byte-for-byte alike");
+            }
             for (const auto dimensions : {std::array<UINT,2>{32,16},std::array<UINT,2>{1920,1080}}) {
                 std::array<UINT,15> descriptor{dimensions[0],dimensions[1],1,1,19,4,0,0,0x40,0,0,0,0,1,0};
                 void* computer = nullptr;
@@ -1228,6 +1287,13 @@ int main(int argc, char** argv) {
                 check(create_srv(device,texture,&partial,&view)==E_INVALIDARG && !view,"partial texture view rejects an out-of-bounds base mip");
                 check(create_srv(device, texture, nullptr, nullptr) == S_FALSE, "default texture view validates without ownership changes");
                 check(create_srv(device, texture, nullptr, &view) == S_OK && view, "default texture SRV owns a native descriptor");
+                {
+                    // Some drivers refuse a device's 4096th descriptor heap; live views must not each need one.
+                    std::vector<void*> many(5000,nullptr);bool created=true;
+                    for(auto& entry:many) created=create_srv(device,texture,nullptr,&entry)==S_OK && entry && created;
+                    check(created,"five thousand live SRVs share descriptor storage");
+                    for(auto* entry:many) if(entry) reinterpret_cast<Count>(vt(entry)[2])(entry);
+                }
                 if (view) {
                     std::array<UINT32, 8> srd{};
                     std::memcpy(srd.data(), static_cast<char*>(view) + 48, sizeof srd);
@@ -1277,6 +1343,87 @@ int main(int argc, char** argv) {
                 }
                 set_d3d11x_trap_handler(nullptr);
                 reinterpret_cast<Count>(vt(view)[2])(view);for(auto* object:objects)reinterpret_cast<Count>(vt(object)[2])(object);
+            }
+            {
+                // Observed FH2 placements: BC1/BC4/BC5 mip chains (tile 14) and single-sample R32 depth (tile 0).
+                for(const auto format:{DXGI_FORMAT_BC1_UNORM_SRGB,DXGI_FORMAT_BC4_UNORM,DXGI_FORMAT_BC5_UNORM}) {
+                    TitleTextureLayout layout;
+                    const bool created=create_xg_texture_layout(64,64,7,1,format,14,layout,D3D11_BIND_SHADER_RESOURCE)==S_OK && layout.copy;
+                    check(created,"placed BC1/BC4/BC5 mip chains use the original XG layout");
+                    if(!created) continue;
+                    const UINT block=format==DXGI_FORMAT_BC5_UNORM ? 16:8;
+                    std::vector<BYTE> tiled(layout.bytes,0),in(16*16*block),out(in.size());
+                    for(SIZE_T i=0;i<in.size();++i) in[i]=BYTE(i*37+format);
+                    for(const UINT mip:{0u,6u}) {
+                        const UINT blocks=mip ? 1:16,pitch=blocks*block;
+                        check(layout.copy(layout.context.get(),true,in.data(),tiled.data(),mip,pitch,pitch*blocks,nullptr)==S_OK &&
+                            layout.copy(layout.context.get(),false,out.data(),tiled.data(),mip,pitch,pitch*blocks,nullptr)==S_OK &&
+                            std::equal(in.begin(),in.begin()+pitch*blocks,out.begin()),"BC1/BC4/BC5 mips round-trip through the original XG copy");
+                    }
+                }
+                TitleTextureLayout depth;
+                check(create_xg_texture_layout(1024,1024,1,1,DXGI_FORMAT_R32_TYPELESS,0,depth,D3D11_BIND_DEPTH_STENCIL|D3D11_BIND_SHADER_RESOURCE,1)==S_OK,
+                      "placed single-sample R32 depth accepts the title's explicit depth tile mode");
+            }
+            {
+                // Observed FH2 owned depth: D32 MSAA4/single-sample and unplaced R32G8X24 MSAA4.
+                using CreateOwned=HRESULT(STDMETHODCALLTYPE*)(void*,const Desc*,const D3D11_SUBRESOURCE_DATA*,void**);
+                using CreateDsv=HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_DEPTH_STENCIL_VIEW_DESC*,void**);
+                const struct { DXGI_FORMAT format; UINT samples,bind; DXGI_FORMAT view; } cases[]{
+                    {DXGI_FORMAT_D32_FLOAT,4,D3D11_BIND_DEPTH_STENCIL,DXGI_FORMAT_D32_FLOAT},
+                    {DXGI_FORMAT_D32_FLOAT,1,D3D11_BIND_DEPTH_STENCIL,DXGI_FORMAT_D32_FLOAT},
+                    {DXGI_FORMAT_R32G8X24_TYPELESS,4,D3D11_BIND_DEPTH_STENCIL|D3D11_BIND_SHADER_RESOURCE,DXGI_FORMAT_D32_FLOAT_S8X24_UINT},
+                    {DXGI_FORMAT_R32G8X24_TYPELESS,1,D3D11_BIND_DEPTH_STENCIL,DXGI_FORMAT_D32_FLOAT_S8X24_UINT},
+                    {DXGI_FORMAT_D32_FLOAT_S8X24_UINT,1,D3D11_BIND_DEPTH_STENCIL,DXGI_FORMAT_D32_FLOAT_S8X24_UINT},
+                    {DXGI_FORMAT_R16_TYPELESS,1,D3D11_BIND_DEPTH_STENCIL|D3D11_BIND_SHADER_RESOURCE,DXGI_FORMAT_D16_UNORM}};
+                for (const auto& c : cases) {
+                    Desc owned{};
+                    owned.standard={32,16,1,1,c.format,{c.samples,0},D3D11_USAGE_DEFAULT,c.bind,0,0};
+                    void* image=nullptr; void* view=nullptr;
+                    check(reinterpret_cast<CreateOwned>(vt(device)[5])(device,&owned,nullptr,&image)==S_OK && image,
+                          "legacy owned depth texture creates its XG planes");
+                    if (!image) continue;
+                    D3D11_DEPTH_STENCIL_VIEW_DESC dsv{};
+                    dsv.Format=c.view; dsv.ViewDimension=c.samples>1 ? D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION_TEXTURE2D;
+                    check(reinterpret_cast<CreateDsv>(vt(device)[10])(device,image,&dsv,&view)==S_OK && view,
+                          "legacy owned depth texture creates its native DSV");
+                    if (view && c.samples==1 && c.view==DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
+                        // Single-sample D32S8 (FH2 1x1 DS-only) crosses D3D12 as depth/stencil plane subresources.
+                        TitleTextureLayout planes;
+                        check(create_xg_texture_layout(32,16,1,1,c.format,UINT_MAX,planes,c.bind,1)==S_OK,
+                              "single-sample D32S8 uses the three-plane XG layout");
+                        void* canonical=nullptr;std::memcpy(&canonical,static_cast<BYTE*>(image)+208,sizeof canonical); // Texture::canonical.
+                        std::vector<BYTE> linear(32*16*8);
+                        const auto verify=[&](UINT bits,BYTE stencil) {
+                            bool exact=canonical && planes.copy && planes.copy(planes.context.get(),false,linear.data(),canonical,0,256,4096,nullptr)==S_OK;
+                            for(SIZE_T at=0;exact && at<linear.size();at+=8) {UINT actual=0;std::memcpy(&actual,linear.data()+at,4);exact=actual==bits && linear[at+4]==stencil;}
+                            check(exact,"single-sample depth/stencil clears keep exact depth bits and stencil across partial clears");
+                        };
+                        using ClearDepth=void(STDMETHODCALLTYPE*)(void*,void*,UINT,FLOAT,UINT8);
+                        const auto clear=reinterpret_cast<ClearDepth>(vt(context)[53]);
+                        clear(context,view,3,.5f,0x6d);verify(0x3f000000,0x6d);
+                        clear(context,view,1,.25f,0);verify(0x3e800000,0x6d);
+                        clear(context,view,2,std::numeric_limits<FLOAT>::quiet_NaN(),0x27);verify(0x3e800000,0x27);
+                    }
+                    if (view && c.view==DXGI_FORMAT_D16_UNORM) {
+                        // FH2 clears its D16 with depth|stencil; D16 has no stencil, so only depth changes.
+                        TitleTextureLayout plane;
+                        check(create_xg_texture_layout(32,16,1,1,c.format,UINT_MAX,plane,c.bind,1)==S_OK,"D16 uses its XG layout");
+                        void* canonical=nullptr;std::memcpy(&canonical,static_cast<BYTE*>(image)+208,sizeof canonical); // Texture::canonical.
+                        std::vector<BYTE> linear(32*16*2);
+                        const auto verify=[&](UINT16 bits) {
+                            bool exact=canonical && plane.copy && plane.copy(plane.context.get(),false,linear.data(),canonical,0,64,1024,nullptr)==S_OK;
+                            for(SIZE_T at=0;exact && at<linear.size();at+=2) {UINT16 actual=0;std::memcpy(&actual,linear.data()+at,2);exact=actual==bits;}
+                            check(exact,"D16 depth|stencil clear writes the quantized depth to every texel");
+                        };
+                        using ClearDepth=void(STDMETHODCALLTYPE*)(void*,void*,UINT,FLOAT,UINT8);
+                        const auto clear=reinterpret_cast<ClearDepth>(vt(context)[53]);
+                        clear(context,view,3,0.f,0);verify(0);
+                        clear(context,view,3,1.f,0x5a);verify(0xffff);
+                    }
+                    if (view) reinterpret_cast<Count>(vt(view)[2])(view);
+                    reinterpret_cast<Count>(vt(image)[2])(image);
+                }
             }
             Desc placed_depth{};
             placed_depth.standard={32,16,1,1,DXGI_FORMAT_R32G8X24_TYPELESS,{4,0},D3D11_USAGE_DEFAULT,
@@ -1349,6 +1496,27 @@ int main(int argc, char** argv) {
             check(std::all_of(depth_storage,depth_storage+98304+8192+32,[](auto x){return x==0x5a;}),
                 "depth placement and view retirement preserve every borrowed physical byte");
             free_memory(depth_storage,attributes);
+            {
+                // Observed FH2 placed cubes: BC6H/BC1 with TEXTURECUBE|RESOURCE_CLAMP (0x84), tile 13.
+                Desc cube{};cube.standard={32,32,6,6,DXGI_FORMAT_BC6H_UF16,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE,0,0x84};
+                TitleTextureLayout layout;
+                check(create_xg_texture_layout(32,32,6,6,DXGI_FORMAT_BC6H_UF16,13,layout,D3D11_BIND_SHADER_RESOURCE)==S_OK,"placed cube uses the XG six-slice layout");
+                auto* storage=static_cast<unsigned char*>(allocate(layout.bytes+layout.alignment,attributes));
+                if(!storage) return 1;
+                auto* base=reinterpret_cast<unsigned char*>((reinterpret_cast<std::uintptr_t>(storage)+layout.alignment-1)&~std::uintptr_t(layout.alignment-1));
+                void* placed=nullptr;void* view=nullptr;
+                check(place_texture(device,&cube,13,0,base,&placed)==S_OK && placed,"placement accepts a cube with RESOURCE_CLAMP");
+                using Srv=HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**);
+                if(placed) check(reinterpret_cast<Srv>(vt(device)[7])(device,placed,nullptr,&view)==S_OK && view,"placed cube creates its default cube SRV");
+                if(view) reinterpret_cast<Count>(vt(view)[2])(view);
+                if(placed) reinterpret_cast<Count>(vt(placed)[2])(placed);
+                cube.standard.MiscFlags=0x88; // An unsupported misc bit is still refused.
+                static UINT refused=0;refused=0;set_d3d11x_trap_handler([](const char*,UINT slot)->std::uintptr_t{refused=slot;return 0;});
+                placed=reinterpret_cast<void*>(1);
+                check(FAILED(place_texture(device,&cube,13,0,base,&placed)),"placement still refuses unknown misc flags");
+                set_d3d11x_trap_handler(nullptr);
+                free_memory(storage,attributes);
+            }
             auto* clear_storage=static_cast<unsigned char*>(allocate(98304+8192+32,attributes));
             if(!clear_storage) return 1;
             std::memset(clear_storage,0x5a,98304+8192+32);
@@ -1666,6 +1834,19 @@ int main(int argc, char** argv) {
                     set_d3d11x_trap_handler(nullptr);
                     check(rejections==6 && reinterpret_cast<Count>(vt(raw_view)[1])(raw_view)==3,
                           "truncated, metadata, range, pointer, unsupported-tail and zero-count packets preserve prior fast bindings transactionally");
+                    {
+                        static unsigned reset_traps=0; reset_traps=0;
+                        set_d3d11x_trap_handler([](const char* name,unsigned slot)->std::uintptr_t {
+                            if(std::strcmp(name,"ID3D11DeviceContextX")==0 && slot==222) ++reset_traps;
+                            return 0;
+                        });
+                        const auto reset_index=reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT)>(vt(context)[222]);
+                        reset_index(context,UINT_MAX);
+                        check(!reset_traps,"IASetPrimitiveResetIndex keeps the native all-ones strip cut");
+                        reset_index(context,0xffff);
+                        check(reset_traps==1,"custom primitive reset index remains explicit");
+                        set_d3d11x_trap_handler(nullptr);
+                    }
                     reinterpret_cast<Count>(vt(raw_view)[2])(raw_view);
                     fast(context,packet.data(),packet.data());
                     packet[0]=0x80040001;packet[1]=packet[2]=0;
@@ -1691,6 +1872,36 @@ int main(int argc, char** argv) {
                     bind_geometry(context,128,0,nullptr);
                     check(reinterpret_cast<Count>(vt(raw_view)[1])(raw_view)==6,"VS, PS, GS and CS SRV bindings own independent references and balance rebinds");
                     reinterpret_cast<Count>(vt(raw_view)[2])(raw_view);
+                    {
+                        const auto bind_hull=reinterpret_cast<BindResources>(vt(context)[59]);
+                        const auto bind_domain=reinterpret_cast<BindResources>(vt(context)[63]);
+                        bind_hull(context,0,1,views);bind_domain(context,0,1,views);bind_domain(context,0,1,views);
+                        check(reinterpret_cast<Count>(vt(raw_view)[1])(raw_view)==8,"HS and DS SRV bindings retain one reference per stage");
+                        reinterpret_cast<Count>(vt(raw_view)[2])(raw_view);
+                        bind_hull(context,0,1,nullptr);bind_domain(context,0,1,nullptr);
+                        check(reinterpret_cast<Count>(vt(raw_view)[1])(raw_view)==6,"HS and DS SRV unbind releases their views");
+                        reinterpret_cast<Count>(vt(raw_view)[2])(raw_view);
+                    }
+                    {
+                        using GetResources=void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void**);
+                        void* queried[3]{&queried,&queried,&queried};
+                        reinterpret_cast<GetResources>(vt(context)[73])(context,0,2,queried);
+                        check(queried[0]==raw_view && !queried[1] && queried[2]==&queried &&
+                              reinterpret_cast<Count>(vt(raw_view)[2])(raw_view)==5,"PSGetShaderResources returns referenced pixel views within bounds");
+                        static UINT refused=0;refused=0;set_d3d11x_trap_handler([](const char*,UINT slot)->std::uintptr_t{refused=slot;return 0;});
+                        reinterpret_cast<GetResources>(vt(context)[73])(context,127,2,queried);
+                        check(refused==73,"PSGetShaderResources refuses a range past slot 127");
+                        using Inherit=void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT,UINT);
+                        refused=0;reinterpret_cast<Inherit>(vt(context)[157])(context,4,13,4,0);
+                        reinterpret_cast<GetResources>(vt(context)[73])(context,13,1,queried);
+                        check(!refused && !queried[0] && reinterpret_cast<Count>(vt(raw_view)[1])(raw_view)==6 && reinterpret_cast<Count>(vt(raw_view)[2])(raw_view)==5,
+                              "an immediate SRV inheritance remap is the UMD no-op");
+                        reinterpret_cast<Inherit>(vt(context)[157])(context,6,0,4,0);
+                        check(refused==157,"SRV inheritance refuses a stage past compute");
+                        refused=0;reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[151])(context);
+                        check(!refused,"the global GPU cache flush needs no work between ordered immediate submissions");
+                        set_d3d11x_trap_handler(nullptr);
+                    }
                     reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);
                     check(reinterpret_cast<Count>(vt(raw_view)[1])(raw_view)==2,"ClearState releases VS SRVs with the other common bindings");
                     reinterpret_cast<Count>(vt(raw_view)[2])(raw_view);
@@ -2028,6 +2239,20 @@ int main(int argc, char** argv) {
                         reinterpret_cast<Count>(vt(view)[2])(view);
                         returned[0]=reinterpret_cast<void*>(1);get_targets(context,1,returned,nullptr);
                         check(!returned[0],"OMGetRenderTargets observes ClearState through the same binding state");
+                        {
+                            using SetTargetsUavs=void(STDMETHODCALLTYPE*)(void*,UINT,void* const*,void*,UINT,UINT,void* const*,const UINT*);
+                            const auto set_both=reinterpret_cast<SetTargetsUavs>(vt(context)[34]);
+                            void* const no_uav[1]{};
+                            set_both(context,1,targets,nullptr,1,1,no_uav,nullptr);
+                            get_targets(context,1,returned,nullptr);
+                            check(returned[0]==view,"OMSetRenderTargetsAndUnorderedAccessViews binds targets while unbinding pixel UAVs");
+                            if(returned[0])reinterpret_cast<Count>(vt(returned[0])[2])(returned[0]);
+                            set_both(context,UINT_MAX,nullptr,nullptr,0,0,nullptr,nullptr);
+                            get_targets(context,1,returned,nullptr);
+                            check(returned[0]==view,"KEEP render targets preserves the bound target");
+                            if(returned[0])reinterpret_cast<Count>(vt(returned[0])[2])(returned[0]);
+                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);
+                        }
                         constexpr FLOAT white[]{1,1,1,1};
                         reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,view,white);
                         void* alias=nullptr;
@@ -2270,7 +2495,10 @@ int main(int argc, char** argv) {
                                         else if(f.kind==1)body="u[id.x]-=int(id.x)+1;";
                                         else if(f.channels==4)body=f.bits==10 ? "u[id.x]+=uint4(1,2,3,0)+id.x;":"u[id.x]+=uint4(1,2,3,4)+id.x;";
                                         else body="u[id.x]+=id.x+1;";
-                                        const std::string source=(raw ? "RWByteAddressBuffer":"RWBuffer<"+type+">")+std::string(" u:register(u0);[numthreads(1,1,1)]void main(uint3 id:SV_DispatchThreadID){")+body+"}";
+                                        // Unbound t1/u2/b3 and undeclared t0/u1 read zero and drop writes, immediate and replayed.
+                                        const bool nulls=f.format==DXGI_FORMAT_R32_UINT;
+                                        if(nulls)body+="u[id.x]+=n.Load(id.x)+k;z[id.x]=5;";
+                                        const std::string source=(nulls ? "cbuffer K:register(b3){uint k;};Buffer<uint> n:register(t1);RWBuffer<uint> z:register(u2);":"")+std::string(raw ? "RWByteAddressBuffer":"RWBuffer<"+type+">")+" u:register(u0);[numthreads(1,1,1)]void main(uint3 id:SV_DispatchThreadID){"+body+"}";
                                         Microsoft::WRL::ComPtr<ID3DBlob> code;
                                         check(SUCCEEDED(compile(source.data(),source.size(),nullptr,nullptr,nullptr,"main","cs_5_0",0,0,&code,nullptr)) &&
                                             reinterpret_cast<CreateShader>(vt(device)[18])(device,code->GetBufferPointer(),code->GetBufferSize(),nullptr,&objects[2])==S_OK && objects[2],"typed UAV shader creates a real native typed-load/store compute pipeline");if(!objects[2])return 1;
@@ -2479,7 +2707,98 @@ int main(int argc, char** argv) {
                                             check(SUCCEEDED(copied) && std::all_of(linear.begin(),linear.end(),[&](auto value){return value==(pass ? 191:64);}),
                                                 "CPU access retires a queued draw before original-XG pixel conversion");
                                         }
-                                        draw(context,3,0);
+                                        const char* batch_source="cbuffer C:register(b0){float4 amount[17];};float4 main():SV_Target{return float4(amount[0].x+amount[7].x+amount[16].x,0,0,1);}";
+                                        Microsoft::WRL::ComPtr<ID3DBlob> batch_code;void* batch_shader=nullptr;void* batch_constants=nullptr;
+                                        struct BatchBufferDesc {D3D11_BUFFER_DESC standard;UINT64 extension;};
+                                        const BatchBufferDesc batch_desc{{3072,D3D11_USAGE_DEFAULT,D3D11_BIND_CONSTANT_BUFFER,0,0,0},0};
+                                        std::array<FLOAT,768> batch_values{};batch_values[168*4]=batch_values[160*4]=.25f;batch_values[176*4]=batch_values[144*4]=.75f;
+                                        batch_values[175*4]=batch_values[183*4]=.125f; // Excluded constants must read zero from CBV padding.
+                                        const D3D11_SUBRESOURCE_DATA batch_initial{batch_values.data(),0,0};
+                                        if(FAILED(compile(batch_source,std::strlen(batch_source),nullptr,nullptr,nullptr,"main","ps_5_0",0,0,&batch_code,nullptr)) ||
+                                            reinterpret_cast<CreateShader>(vt(device)[15])(device,batch_code->GetBufferPointer(),batch_code->GetBufferSize(),nullptr,&batch_shader)!=S_OK ||
+                                            reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[3])(device,&batch_desc,&batch_initial,&batch_constants)!=S_OK)return 1;
+                                        void* batch_producer=nullptr;void* batch_list=nullptr;
+                                        if(reinterpret_cast<Deferred>(vt(device)[27])(device,0,&batch_producer)!=S_OK || !batch_producer)return 1;
+                                        bind_targets(batch_producer,1,&queued_view,nullptr);
+                                        auto* batch_data=static_cast<char*>(batch_producer);batch_data[0x390]=1;
+                                        std::memcpy(batch_data+0x170,&topology,sizeof topology);std::memcpy(batch_data+0x178,&empty_layout,sizeof empty_layout);
+                                        std::memcpy(batch_data+0x180,&shaders[0],sizeof(void*));
+                                        std::memcpy(batch_data+0x188,&batch_shader,sizeof batch_shader);
+                                        for(UINT i=0;i<43;++i) {
+                                            const D3D11_VIEWPORT stripe{FLOAT(i%32),0,1,16,0,1};
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(batch_producer)[44])(batch_producer,1,&stripe);
+                                            const UINT first_constant=(i&2) ? (i&1 ? 144:160) : (i&1 ? 176:168),constant_count=(i&2) ? 16:7;
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*,const UINT*)>(vt(batch_producer)[123])(
+                                                batch_producer,0,1,&batch_constants,&first_constant,&constant_count);
+                                            draw(batch_producer,3,0);
+                                        }
+                                        if(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**)>(vt(batch_producer)[114])(batch_producer,FALSE,&batch_list)!=S_OK || !batch_list)return 1;
+                                        reinterpret_cast<Count>(vt(batch_producer)[2])(batch_producer);
+                                        reinterpret_cast<Count>(vt(batch_constants)[2])(batch_constants);reinterpret_cast<Count>(vt(batch_shader)[2])(batch_shader);
+                                        for(UINT pass=0;pass<2;++pass) {
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,batch_list,FALSE);
+                                            const auto copied=pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr);
+                                            check(SUCCEEDED(copied) && [&]{for(SIZE_T i=0;i<linear.size();++i)if(linear[i]!=((i%32)&1 ? 191:64))return false;return true;}(),
+                                                "tracked target preserves 43 aligned and unaligned constant windows, out-of-window zero reads and immutable snapshots across batch boundaries and list reuse");
+                                        }
+                                        bind_targets(context,1,&queued_view,nullptr);
+                                        static_cast<BYTE*>(context)[0x390]=1;
+                                        std::memcpy(static_cast<char*>(context)+0x170,&topology,sizeof topology);
+                                        std::memcpy(static_cast<char*>(context)+0x178,&empty_layout,sizeof empty_layout);
+                                        std::memcpy(static_cast<char*>(context)+0x180,&shaders[0],sizeof(void*));
+                                        std::memcpy(static_cast<char*>(context)+0x188,&batch_shader,sizeof batch_shader);
+                                        for(UINT i=0;i<43;++i) {
+                                            const D3D11_VIEWPORT stripe{FLOAT(i%32),0,1,16,0,1};const UINT first_constant=(i&2) ? (i&1 ? 144:160) : (i&1 ? 176:168),constant_count=(i&2) ? 16:7;
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(context)[44])(context,1,&stripe);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*,const UINT*)>(vt(context)[123])(
+                                                context,0,1,&batch_constants,&first_constant,&constant_count);
+                                            draw(context,3,0);
+                                        }
+                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);
+                                        reinterpret_cast<Count>(vt(batch_list)[2])(batch_list);
+                                        check(pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr)==S_OK &&
+                                            [&]{for(SIZE_T i=0;i<linear.size();++i)if(linear[i]!=((i%32)&1 ? 191:64))return false;return true;}(),
+                                            "CPU observation wakes an idle immediate batch and preserves every constant window after unbinding and releasing the recorded owners");
+                                        const char* structured_source="struct R{float value;float p0;float p1;float p2;float p3;float p4;float p5;};StructuredBuffer<R> data:register(t0);float4 main():SV_Target{return data[0].value;}";
+                                        Microsoft::WRL::ComPtr<ID3DBlob> structured_code;
+                                        void* structured_buffer=nullptr;void* structured_view=nullptr;void* structured_shader=nullptr;
+                                        std::array<FLOAT,21> records{};records[0]=.875f;records[7]=.25f;records[14]=.125f;
+                                        const BatchBufferDesc structured_desc{{sizeof records,D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE,0,D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,28},0};
+                                        const D3D11_SUBRESOURCE_DATA structured_initial{records.data(),0,0};
+                                        D3D11_SHADER_RESOURCE_VIEW_DESC structured_srv{};structured_srv.ViewDimension=D3D11_SRV_DIMENSION_BUFFEREX;structured_srv.BufferEx={1,1,0};
+                                        check(SUCCEEDED(compile(structured_source,std::strlen(structured_source),nullptr,nullptr,nullptr,"main","ps_5_0",0,0,&structured_code,nullptr)) &&
+                                            reinterpret_cast<CreateShader>(vt(device)[15])(device,structured_code->GetBufferPointer(),structured_code->GetBufferSize(),nullptr,&structured_shader)==S_OK &&
+                                            reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[3])(device,&structured_desc,&structured_initial,&structured_buffer)==S_OK &&
+                                            reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**)>(vt(device)[7])(device,structured_buffer,&structured_srv,&structured_view)==S_OK && structured_view,
+                                            "original-XG graphics path creates a sliced structured BUFFEREX reader");
+                                        if(!structured_view || !structured_shader)return 1;
+                                        BYTE* structured_canonical=nullptr;std::memcpy(&structured_canonical,static_cast<BYTE*>(structured_buffer)+48,sizeof structured_canonical);
+                                        void* structured_producer=nullptr;void* structured_list=nullptr;
+                                        if(reinterpret_cast<Deferred>(vt(device)[27])(device,0,&structured_producer)!=S_OK || !structured_producer)return 1;
+                                        bind_targets(structured_producer,1,&queued_view,nullptr);
+                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(structured_producer)[44])(structured_producer,1,&viewport);
+                                        auto* structured_state=static_cast<BYTE*>(structured_producer);structured_state[0x390]=1;
+                                        std::memcpy(structured_state+0x170,&topology,sizeof topology);std::memcpy(structured_state+0x178,&empty_layout,sizeof empty_layout);
+                                        std::memcpy(structured_state+0x180,&shaders[0],sizeof(void*));std::memcpy(structured_state+0x188,&structured_shader,sizeof structured_shader);
+                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(structured_producer)[9])(structured_producer,0,1,&structured_view);
+                                        draw(structured_producer,3,0);
+                                        if(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**)>(vt(structured_producer)[114])(structured_producer,FALSE,&structured_list)!=S_OK || !structured_list)return 1;
+                                        for(auto* object:{structured_producer,structured_view,structured_buffer,structured_shader})reinterpret_cast<Count>(vt(object)[2])(object);
+                                        for(UINT pass=0;pass<2;++pass) {
+                                            const FLOAT value=pass ? .75f:.25f;std::memcpy(structured_canonical+28,&value,4);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,structured_list,FALSE);
+                                            check(pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr)==S_OK &&
+                                                std::all_of(linear.begin(),linear.end(),[pass](BYTE pixel){return pixel==(pass ? 191:64);}),
+                                                "BUFFEREX reads the selected twenty-eight-byte record on the GPU and refreshes changed bytes after producer/resource release on list reuse");
+                                        }
+                                        reinterpret_cast<Count>(vt(structured_list)[2])(structured_list);
+                                        bind_targets(context,1,&queued_view,nullptr);
+                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(context)[44])(context,1,&viewport);
+                                        static_cast<BYTE*>(context)[0x390]=1;
+                                        std::memcpy(static_cast<char*>(context)+0x170,&topology,sizeof topology);
+                                        std::memcpy(static_cast<char*>(context)+0x178,&empty_layout,sizeof empty_layout);
+                                        std::memcpy(static_cast<char*>(context)+0x180,&shaders[0],sizeof(void*));
+                                        std::memcpy(static_cast<char*>(context)+0x188,&shaders[2],sizeof(void*));draw(context,3,0);
                                         bind_targets(context,1,targets,nullptr);
                                         reinterpret_cast<Count>(vt(queued_view)[2])(queued_view);
                                         reinterpret_cast<Count>(vt(queued_texture)[2])(queued_texture);
@@ -2498,6 +2817,212 @@ int main(int argc, char** argv) {
                                     }
                                     check(reinterpret_cast<Count>(vt(shaders[1])[1])(shaders[1])==2,"inline PS replacement releases the prior shader binding");
                                     reinterpret_cast<Count>(vt(shaders[1])[2])(shaders[1]);
+                                    for(UINT variant=0;variant<4;++variant) {
+                                        // RT0/u1 exercise typed writes and all structured counter reflection kinds.
+                                        const char* sources[]{
+                                            "RWBuffer<uint> u:register(u1);float4 main(float4 p:SV_Position):SV_Target{u[1]=7;return float4(.25,.25,.25,.25);}",
+                                            "RWStructuredBuffer<uint> u:register(u1);float4 main(float4 p:SV_Position):SV_Target{if(p.x<1&&p.y<1){uint n=u.IncrementCounter();u[n]=7;}return float4(.25,.25,.25,.25);}",
+                                            "AppendStructuredBuffer<uint> u:register(u1);float4 main(float4 p:SV_Position):SV_Target{if(p.x<1&&p.y<1)u.Append(7);return float4(.25,.25,.25,.25);}",
+                                            "ConsumeStructuredBuffer<uint> u:register(u1);float4 main(float4 p:SV_Position):SV_Target{if(p.x<1&&p.y<1)return float4(u.Consume()/28.0,0,0,1);return float4(.25,.25,.25,.25);}"};
+                                        const auto* uav_source=sources[variant];
+                                        Microsoft::WRL::ComPtr<ID3DBlob> code;void* writer=nullptr;void* storage=nullptr;void* uav=nullptr;
+                                        struct UavBufferDesc {D3D11_BUFFER_DESC standard;UINT64 extension;};
+                                        const UavBufferDesc desc{{16,D3D11_USAGE_DEFAULT,D3D11_BIND_UNORDERED_ACCESS,0,
+                                            variant ? D3D11_RESOURCE_MISC_BUFFER_STRUCTURED:0u,variant ? 4u:0u},0};
+                                        const UINT zeros[4]{0,variant==3 ? 7u:0u,0,0};const D3D11_SUBRESOURCE_DATA initial{zeros,0,0};
+                                        D3D11_UNORDERED_ACCESS_VIEW_DESC view_desc{};view_desc.Format=variant ? DXGI_FORMAT_UNKNOWN:DXGI_FORMAT_R32_UINT;
+                                        view_desc.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;view_desc.Buffer={0,4,variant ? (variant==1 ? D3D11_BUFFER_UAV_FLAG_COUNTER:D3D11_BUFFER_UAV_FLAG_APPEND):0u};
+                                        using MakeBuffer=HRESULT(STDMETHODCALLTYPE*)(void*,const UavBufferDesc*,const D3D11_SUBRESOURCE_DATA*,void**);
+                                        using MakeUav=HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_UNORDERED_ACCESS_VIEW_DESC*,void**);
+                                        const bool made=SUCCEEDED(compile(uav_source,std::strlen(uav_source),nullptr,nullptr,nullptr,"main","ps_5_0",0,0,&code,nullptr)) &&
+                                            reinterpret_cast<CreateShader>(vt(device)[15])(device,code->GetBufferPointer(),code->GetBufferSize(),nullptr,&writer)==S_OK &&
+                                            reinterpret_cast<MakeBuffer>(vt(device)[3])(device,&desc,&initial,&storage)==S_OK &&
+                                            reinterpret_cast<MakeUav>(vt(device)[8])(device,storage,&view_desc,&uav)==S_OK;
+                                        check(made,"pixel UAV fixture creates a ps_5_0 writer and a typed buffer UAV");
+                                        if(!made)return 1;
+                                        using SetTargetsUavs=void(STDMETHODCALLTYPE*)(void*,UINT,void* const*,void*,UINT,UINT,void* const*,const UINT*);
+                                        const UINT seed=2;
+                                        reinterpret_cast<SetTargetsUavs>(vt(context)[34])(context,1,targets,nullptr,1,1,&uav,variant ? &seed:nullptr);
+                                        std::memcpy(static_cast<char*>(context)+0x188,&writer,sizeof(void*));
+                                        draw(context,3,0);
+                                        UINT written[4]{};BYTE* canonical=nullptr;std::memcpy(&canonical,static_cast<BYTE*>(storage)+48,sizeof canonical);
+                                        std::memcpy(written,canonical,sizeof written);
+                                        const UINT selected=variant==1 || variant==2 ? 2:1;
+                                        check(written[0]==0 && written[selected]==7 && written[selected==1 ? 2:1]==0 && written[3]==0,
+                                            "pixel typed/counter/append/consume UAVs preserve their exact selected data elements");
+                                        if(variant) {
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT,void*)>(vt(context)[49])(context,storage,12,uav);
+                                            UINT count=0;std::memcpy(&count,canonical+12,4);
+                                            check(count==(variant==3 ? 1u:3u),"pixel shader increments/appends/consumes the same native counter reset by OM");
+                                        }
+                                        reinterpret_cast<SetTargetsUavs>(vt(context)[34])(context,UINT_MAX,nullptr,nullptr,0,0,nullptr,nullptr);
+                                        std::memcpy(static_cast<char*>(context)+0x188,&shaders[2],sizeof(void*));
+                                        draw(context,3,0);
+                                        for(void* object:{uav,storage,writer})reinterpret_cast<Count>(vt(object)[2])(object);
+                                    }
+                                    for(const UINT faces:{1u,4u,6u}) {
+                                        struct ArrayDesc {D3D11_TEXTURE2D_DESC standard;UINT extra[2]{};} desc{};
+                                        desc.standard={8,8,2,faces,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE,0,
+                                            faces==6 ? UINT(D3D11_RESOURCE_MISC_TEXTURECUBE):0u};
+                                        std::vector<std::vector<BYTE>> source(faces*2);
+                                        std::vector<D3D11_SUBRESOURCE_DATA> initial(faces*2);
+                                        for(UINT face=0;face<faces;++face)for(UINT mip=0;mip<2;++mip) {
+                                            const UINT index=face*2+mip,width=8>>mip;
+                                            source[index].assign(width*width*4,BYTE(32+face*40+mip*8));
+                                            initial[index]={source[index].data(),width*4,UINT(source[index].size())};
+                                        }
+                                        using ArrayCreate=HRESULT(STDMETHODCALLTYPE*)(void*,const ArrayDesc*,const D3D11_SUBRESOURCE_DATA*,void**);
+                                        using ArraySrv=HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**);
+                                        void* texture=nullptr;void* selected=nullptr;void* writer=nullptr;
+                                        if(reinterpret_cast<ArrayCreate>(vt(device)[5])(device,&desc,initial.data(),&texture)!=S_OK || !texture)return 1;
+                                        D3D11_SHADER_RESOURCE_VIEW_DESC range{};range.Format=desc.standard.Format;range.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+                                        const UINT first_face=faces==1 ? 0:1,selected_faces=faces==1 ? 1:2;
+                                        range.Texture2DArray={1,1,first_face,selected_faces};
+                                        check(reinterpret_cast<ArraySrv>(vt(device)[7])(device,texture,&range,&selected)==S_OK && selected,
+                                            "2D array SRV selects an original mip and a strict slice subset");
+                                        if(!selected)return 1;
+                                        std::array<UINT,8> srd{};std::memcpy(srd.data(),static_cast<BYTE*>(selected)+48,sizeof srd);
+                                        check(((srd[3]>>12)&15)==1 && ((srd[3]>>16)&15)==1 && (srd[5]&8191)==first_face && ((srd[5]>>13)&8191)==first_face+selected_faces-1,
+                                            "original array SRD preserves first/last mip and slice independently");
+                                        D3D11_SHADER_RESOURCE_VIEW_DESC observed{};
+                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,D3D11_SHADER_RESOURCE_VIEW_DESC*)>(vt(selected)[9])(selected,&observed);
+                                        check(!std::memcmp(&observed,&range,sizeof range),"array GetDesc retains the complete selected range");
+                                        auto invalid=range;invalid.Texture2DArray.FirstArraySlice=faces;void* none=nullptr;
+                                        check(reinterpret_cast<ArraySrv>(vt(device)[7])(device,texture,&invalid,&none)==E_INVALIDARG && !none,
+                                            "array SRV refuses a slice beyond the original resource");
+                                        const char* shader=faces==1 ? "Texture2DArray<float4> t:register(t0);float4 main(float4 p:SV_Position):SV_Target{return t.Load(int4(0,0,0,0));}":
+                                            "Texture2DArray<float4> t:register(t0);float4 main(float4 p:SV_Position):SV_Target{return t.Load(int4(0,0,1,0));}";
+                                        Microsoft::WRL::ComPtr<ID3DBlob> code;
+                                        if(FAILED(compile(shader,std::strlen(shader),nullptr,nullptr,nullptr,"main","ps_5_0",0,0,&code,nullptr)) ||
+                                            reinterpret_cast<CreateShader>(vt(device)[15])(device,code->GetBufferPointer(),code->GetBufferSize(),nullptr,&writer)!=S_OK)return 1;
+                                        using ArrayBind=void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*);
+                                        const auto resources=reinterpret_cast<ArrayBind>(vt(context)[9]);
+                                        resources(context,0,1,&selected);
+                                        using Lod=void(STDMETHODCALLTYPE*)(void*,void*,FLOAT);
+                                        reinterpret_cast<Lod>(vt(context)[223])(context,selected,1.f);
+                                        reinterpret_cast<Lod>(vt(context)[223])(context,selected,0.f);
+                                        std::memcpy(static_cast<char*>(context)+0x188,&writer,sizeof(void*));draw(context,3,0);
+                                        const auto copied=pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr);
+                                        check(SUCCEEDED(copied) && std::all_of(linear.begin(),linear.end(),[&](BYTE value){return value==(faces==1 ? 40:120);}),
+                                            "real pixel shader reads the view-relative slice and mip from the original array image");
+                                        resources(context,0,1,&none);
+                                        std::memcpy(static_cast<char*>(context)+0x188,&shaders[2],sizeof(void*));draw(context,3,0);
+                                        for(auto* object:{writer,selected,texture})reinterpret_cast<Count>(vt(object)[2])(object);
+                                    }
+                                    for(const UINT samples:{2u,4u,8u}) {
+                                        // Rasterize, then resolve/read with original XG: clears alone cannot catch a PSO sample-pattern mismatch.
+                                        Desc colour_desc{},depth_desc{},resolved_desc{};
+                                        colour_desc.standard={32,16,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{samples,0},D3D11_USAGE_DEFAULT,D3D11_BIND_RENDER_TARGET,0,0x40000};
+                                        depth_desc.standard={32,16,1,1,DXGI_FORMAT_R32_TYPELESS,{samples,0},D3D11_USAGE_DEFAULT,D3D11_BIND_DEPTH_STENCIL,0,0x40000};
+                                        resolved_desc.standard={32,16,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE,0,0};
+                                        using Make=HRESULT(STDMETHODCALLTYPE*)(void*,const Desc*,const D3D11_SUBRESOURCE_DATA*,void**);
+                                        using MakeRtv=HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_RENDER_TARGET_VIEW_DESC*,void**);
+                                        using MakeDsv=HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_DEPTH_STENCIL_VIEW_DESC*,void**);
+                                        using MakeSrv=HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**);
+                                        using Resolve=void(STDMETHODCALLTYPE*)(void*,void*,UINT,void*,UINT,DXGI_FORMAT);
+                                        void* colour=nullptr;void* depth=nullptr;void* resolved=nullptr;void* rtv=nullptr;void* dsv=nullptr;void* srv=nullptr;
+                                        D3D11_DEPTH_STENCIL_VIEW_DESC depth_view{};depth_view.Format=DXGI_FORMAT_D32_FLOAT;depth_view.ViewDimension=D3D11_DSV_DIMENSION_TEXTURE2DMS;
+                                        const auto make=reinterpret_cast<Make>(vt(device)[5]);
+                                        const bool made=make(device,&colour_desc,nullptr,&colour)==S_OK && make(device,&depth_desc,nullptr,&depth)==S_OK &&
+                                            make(device,&resolved_desc,nullptr,&resolved)==S_OK && reinterpret_cast<MakeRtv>(vt(device)[9])(device,colour,nullptr,&rtv)==S_OK &&
+                                            reinterpret_cast<MakeDsv>(vt(device)[10])(device,depth,&depth_view,&dsv)==S_OK &&
+                                            reinterpret_cast<MakeSrv>(vt(device)[7])(device,resolved,nullptr,&srv)==S_OK;
+                                        check(made,"MSAA raster fixture creates colour, depth and resolve resources");if(!made)return 1;
+                                        BYTE* depth_bytes=nullptr;BYTE* resolved_bytes=nullptr;
+                                        std::memcpy(&depth_bytes,static_cast<BYTE*>(depth)+208,sizeof depth_bytes);
+                                        std::memcpy(&resolved_bytes,static_cast<BYTE*>(srv)+80,sizeof resolved_bytes);
+                                        TitleTextureLayout depth_layout,resolved_layout;
+                                        if(FAILED(create_xg_texture_layout(32,16,1,1,DXGI_FORMAT_R32_TYPELESS,UINT_MAX,depth_layout,D3D11_BIND_DEPTH_STENCIL,samples)) ||
+                                            FAILED(create_xg_texture_layout(32,16,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,UINT_MAX,resolved_layout,D3D11_BIND_SHADER_RESOURCE)))return 1;
+                                        const FLOAT black[4]{};
+                                        for(const bool depth_only:{false,true}) {
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,rtv,black);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT,FLOAT,UINT8)>(vt(context)[53])(context,dsv,D3D11_CLEAR_DEPTH,1.f,0);
+                                            bind_targets(context,depth_only ? 0:1,depth_only ? nullptr:&rtv,dsv);
+                                            void* pixel=depth_only ? nullptr:shaders[1];
+                                            std::memcpy(static_cast<char*>(context)+0x188,&pixel,sizeof pixel);draw(context,3,0);
+                                            std::vector<float> actual_depth(32*16*samples,1.f);
+                                            const auto copied=depth_layout.copy(depth_layout.context.get(),false,actual_depth.data(),depth_bytes,0,32*samples*4,UINT(actual_depth.size()*4),nullptr);
+                                            if(FAILED(copied) || std::any_of(actual_depth.begin(),actual_depth.end(),[](float v){return v!=0.f;}))
+                                                std::fprintf(stderr,"MSAA depth samples=%u only=%u copy=0x%08lX first=%g zeros=%zu/%zu\n",samples,UINT(depth_only),copied,actual_depth[0],std::count(actual_depth.begin(),actual_depth.end(),0.f),actual_depth.size());
+                                            check(SUCCEEDED(copied) && std::all_of(actual_depth.begin(),actual_depth.end(),[](float v){return v==0.f;}),
+                                                "MSAA colour/depth-only rasterization writes every depth sample with the native sample pattern");
+                                            if(!depth_only) {
+                                                reinterpret_cast<Resolve>(vt(context)[57])(context,resolved,0,colour,0,DXGI_FORMAT_R8G8B8A8_UNORM);
+                                                std::vector<UINT> actual(32*16);
+                                                const auto read=resolved_layout.copy(resolved_layout.context.get(),false,actual.data(),resolved_bytes,0,32*4,UINT(actual.size()*4),nullptr);
+                                                check(SUCCEEDED(read) && std::all_of(actual.begin(),actual.end(),[](UINT v){return v==0xff000040;}),
+                                                    "MSAA rasterized colour resolves to exact original-XG pixels instead of the clear value");
+                                            }
+                                        }
+                                        bind_targets(context,1,targets,nullptr);
+                                        std::memcpy(static_cast<char*>(context)+0x188,&shaders[2],sizeof(void*));
+                                        for(void* object:{srv,dsv,rtv,resolved,depth,colour})reinterpret_cast<Count>(vt(object)[2])(object);
+                                    }
+                                    {
+                                        // READ_ONLY_DEPTH drops depth writes of a writing state; colour still lands.
+                                        struct TextureDesc { D3D11_TEXTURE2D_DESC standard; UINT extra[2]{}; } depth_desc{};
+                                        depth_desc.standard={32,16,1,1,DXGI_FORMAT_R32_TYPELESS,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_DEPTH_STENCIL,0,0};
+                                        void* depth=nullptr;void* dsv=nullptr;void* state=nullptr;void* writable=nullptr;
+                                        D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc{};dsv_desc.Format=DXGI_FORMAT_D32_FLOAT;dsv_desc.ViewDimension=D3D11_DSV_DIMENSION_TEXTURE2D;
+                                        dsv_desc.Flags=D3D11_DSV_READ_ONLY_DEPTH;
+                                        D3D12_DEPTH_STENCIL_DESC writes{};writes.DepthEnable=TRUE;writes.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ALL;writes.DepthFunc=D3D12_COMPARISON_FUNC_ALWAYS;
+                                        writes.FrontFace=writes.BackFace={D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_COMPARISON_FUNC_ALWAYS};
+                                        using MakeTexture=HRESULT(STDMETHODCALLTYPE*)(void*,const TextureDesc*,const D3D11_SUBRESOURCE_DATA*,void**);
+                                        using MakeDsv=HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_DEPTH_STENCIL_VIEW_DESC*,void**);
+                                        using MakeState=HRESULT(STDMETHODCALLTYPE*)(void*,const D3D12_DEPTH_STENCIL_DESC*,void**);
+                                        auto writable_desc=dsv_desc;writable_desc.Flags=0;
+                                        const bool made=reinterpret_cast<MakeTexture>(vt(device)[5])(device,&depth_desc,nullptr,&depth)==S_OK &&
+                                            reinterpret_cast<MakeDsv>(vt(device)[10])(device,depth,&dsv_desc,&dsv)==S_OK &&
+                                            reinterpret_cast<MakeDsv>(vt(device)[10])(device,depth,&writable_desc,&writable)==S_OK &&
+                                            reinterpret_cast<MakeState>(vt(device)[21])(device,&writes,&state)==S_OK;
+                                        check(made,"read-only depth fixture creates a D32 target, read-only DSV and writing depth state");
+                                        if(!made)return 1;
+                                        BYTE* depth_bytes=nullptr;std::memcpy(&depth_bytes,static_cast<BYTE*>(depth)+208,sizeof depth_bytes);
+                                        const FLOAT one=1.0f;
+                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT,FLOAT,UINT8)>(vt(context)[53])(context,writable,D3D11_CLEAR_DEPTH,one,0);
+                                        const std::vector<BYTE> cleared(depth_bytes,depth_bytes+2048);
+                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT)>(vt(context)[36])(context,state,0);
+                                        bind_targets(context,1,targets,dsv);
+                                        std::memcpy(static_cast<char*>(context)+0x188,&shaders[1],sizeof(void*));draw(context,3,0);
+                                        std::memcpy(static_cast<char*>(context)+0x188,&shaders[2],sizeof(void*));draw(context,3,0);
+                                        const HRESULT copied=pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr);
+                                        check(SUCCEEDED(copied) && std::all_of(linear.begin(),linear.end(),[](auto value){return value==191;}),
+                                              "draws with a read-only DSV still write colour");
+                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT)>(vt(context)[36])(context,nullptr,0);
+                                        bind_targets(context,1,targets,nullptr);
+                                        check(!std::memcmp(cleared.data(),depth_bytes,cleared.size()),"READ_ONLY_DEPTH leaves the cleared depth bytes unchanged");
+                                        {
+                                            static UINT depth_only_trap=0;depth_only_trap=0;
+                                            set_d3d11x_trap_handler([](const char*,UINT slot)->std::uintptr_t{depth_only_trap=slot;return 0;});
+                                            // A depth-only pass (null PS) writes the VS depth; a later LESS colour draw at that depth is then occluded.
+                                            void* none=nullptr;void* less=nullptr;auto test=writes;test.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ZERO;test.DepthFunc=D3D12_COMPARISON_FUNC_LESS;
+                                            const auto set_depth=reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT)>(vt(context)[36]);
+                                            check(reinterpret_cast<MakeState>(vt(device)[21])(device,&test,&less)==S_OK,"depth-only fixture creates a LESS test state");
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT,FLOAT,UINT8)>(vt(context)[53])(context,writable,D3D11_CLEAR_DEPTH,one,0);
+                                            set_depth(context,state,0);bind_targets(context,0,nullptr,writable);
+                                            std::memcpy(static_cast<char*>(context)+0x188,&none,sizeof none);draw(context,3,0);
+                                            set_depth(context,less,0);bind_targets(context,1,targets,writable);
+                                            std::memcpy(static_cast<char*>(context)+0x188,&shaders[1],sizeof(void*));draw(context,3,0);
+                                            const HRESULT occluded=pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr);
+                                            std::memcpy(static_cast<char*>(context)+0x188,&shaders[2],sizeof(void*));
+                                            set_depth(context,nullptr,0);bind_targets(context,1,targets,nullptr);
+                                            set_d3d11x_trap_handler(nullptr);
+                                            check(!depth_only_trap && SUCCEEDED(occluded) && std::all_of(linear.begin(),linear.end(),[](auto value){return value==191;}),
+                                                  "a depth-only draw without a pixel shader writes depth that occludes a later LESS draw");
+                                            if(less)reinterpret_cast<Count>(vt(less)[2])(less);
+                                        }
+                                        for(void* object:{dsv,writable,depth,state})reinterpret_cast<Count>(vt(object)[2])(object);
+                                    }
+                                    {
+                                        static UINT empty_trap=0;empty_trap=0;
+                                        set_d3d11x_trap_handler([](const char*,UINT slot)->std::uintptr_t{empty_trap=slot;return 0;});
+                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(context)[44])(context,0,nullptr);
+                                        draw(context,0,0);draw(context,3,0);
+                                        set_d3d11x_trap_handler(nullptr);
+                                        check(!empty_trap,"empty draws and draws without a viewport rasterize nothing and do not trap");
+                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(context)[44])(context,1,&viewport);
+                                    }
                                     for(UINT epoch=0;epoch<3;++epoch) {
                                         const char* source="struct V{float4 p:SV_Position;nointerpolation float r:COLOR;}; V vs(float r:COLOR,float2 p:POSITION){V o;o.p=float4(p,0,1);o.r=r;return o;} float4 ps(V v):SV_Target{return float4(v.r*GAIN,0,0,1);}";
                                         const D3D_SHADER_MACRO defines[]{{"GAIN",epoch==2 ? "0.5":"1"},{nullptr,nullptr}};
@@ -2546,6 +3071,29 @@ int main(int argc, char** argv) {
                                                 return matches;
                                             };
                                             bind(context);
+                                            if(epoch==0) {
+                                                // Reference 1401fca90 prepares only input-layout slots, even with another bound CPU-mapped buffer.
+                                                void* unused=nullptr;BufferDesc desc{{64,D3D11_USAGE_DYNAMIC,D3D11_BIND_VERTEX_BUFFER,D3D11_CPU_ACCESS_WRITE,0,0},0};
+                                                const auto created=reinterpret_cast<BufferFactory>(vt(device)[3])(device,&desc,nullptr,&unused);
+                                                D3D11_MAPPED_SUBRESOURCE mapped{};
+                                                using Map=HRESULT(STDMETHODCALLTYPE*)(void*,void*,UINT,D3D11_MAP,UINT,D3D11_MAPPED_SUBRESOURCE*);
+                                                const auto mapped_hr=SUCCEEDED(created) ? reinterpret_cast<Map>(vt(context)[15])(context,unused,0,D3D11_MAP_WRITE_DISCARD,0,&mapped):created;
+                                                check(mapped_hr==S_OK && mapped.pData,"unused IA fixture retains an actual CPU-mapped vertex buffer");
+                                                if(mapped.pData) {
+                                                    const UINT stride=8,offset=0;
+                                                    reinterpret_cast<Vertices>(vt(context)[19])(context,31,1,&unused,&stride,&offset);
+                                                    static UINT ia_trap=0;ia_trap=0;
+                                                    set_d3d11x_trap_handler([](const char*,UINT slot)->std::uintptr_t{ia_trap=slot;return 0;});
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,view,black);
+                                                    reinterpret_cast<Instanced>(vt(context)[22])(context,3,(UINT64(3)<<32)|5,2);
+                                                    check(!ia_trap && exact(multiple),"unused CPU-mapped IA slots do not enter GPU ownership or disturb exact indexed-layout pixels");
+                                                    set_d3d11x_trap_handler(nullptr);
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(context)[16])(context,unused);
+                                                    void* none=nullptr;reinterpret_cast<Vertices>(vt(context)[19])(context,31,1,&none,&stride,&offset);
+                                                    bind(context);
+                                                }
+                                                if(unused)reinterpret_cast<Count>(vt(unused)[2])(unused);
+                                            }
                                             for(UINT indexed=0;indexed<2;++indexed) {
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,view,black);
                                                 if(indexed)reinterpret_cast<IndexedInstanced>(vt(context)[21])(context,(UINT64(3)<<32)|1,(UINT64(3)<<32)|UINT(-1),2);
@@ -2773,6 +3321,45 @@ int main(int argc, char** argv) {
                                                         copy_count(context,borrowed,0,counter_objects[1]);set_d3d11x_trap_handler(nullptr);
                                                         check(refused_count==49 && matches(5,3),"reference structure count rejects placement destinations without a CPU fallback");
                                                         reinterpret_cast<Count>(vt(borrowed)[2])(borrowed);
+                                                    }
+                                                    {
+                                                        using OmUavs=void(STDMETHODCALLTYPE*)(void*,UINT,void* const*,void*,UINT,UINT,void* const*,const UINT*);
+                                                        const auto om=reinterpret_cast<OmUavs>(vt(context)[34]);
+                                                        UINT value=7;
+                                                        om(context,UINT_MAX,nullptr,nullptr,1,1,&counter_objects[1],&value);
+                                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT)>(vt(context)[41])(context,2,1,1);
+                                                        std::memcpy(target,guards.data(),guards.size());copy_count(context,counter_objects[2],0,counter_objects[1]);
+                                                        check(matches(0,9),"OM initial count resets the shared UAV counter before subsequent real GPU increments");
+                                                        value=UINT_MAX;om(context,UINT_MAX,nullptr,nullptr,1,1,&counter_objects[1],&value);
+                                                        om(context,UINT_MAX,nullptr,nullptr,1,1,&counter_objects[1],nullptr);
+                                                        std::memcpy(target,guards.data(),guards.size());copy_count(context,counter_objects[2],0,counter_objects[1]);
+                                                        check(matches(0,9),"OM UINT_MAX and absent initial counts preserve the existing counter");
+                                                        void* invalid[]{counter_objects[1],counter_objects[0]};const UINT reset[]{0,0};
+                                                        refused_count=0;set_d3d11x_trap_handler([](const char*,UINT slot)->std::uintptr_t{refused_count=slot;return 0;});
+                                                        om(context,UINT_MAX,nullptr,nullptr,1,2,invalid,reset);set_d3d11x_trap_handler(nullptr);
+                                                        std::memcpy(target,guards.data(),guards.size());copy_count(context,counter_objects[2],0,counter_objects[1]);
+                                                        check(refused_count==34 && matches(0,9),"invalid later UAV binding cannot partially reset an earlier valid counter");
+                                                        void* recorder=nullptr;void* commands=nullptr;
+                                                        if(reinterpret_cast<Deferred>(vt(device)[27])(device,0,&recorder)!=S_OK || !recorder)return 1;
+                                                        value=11;reinterpret_cast<OmUavs>(vt(recorder)[34])(recorder,UINT_MAX,nullptr,nullptr,1,1,&counter_objects[1],&value);
+                                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(recorder)[69])(recorder,counter_objects[3]);
+                                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(recorder)[68])(recorder,0,1,&counter_objects[1]);
+                                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT)>(vt(recorder)[41])(recorder,2,1,1);
+                                                        reinterpret_cast<CopyCount>(vt(recorder)[49])(recorder,counter_objects[2],0,counter_objects[1]);
+                                                        using FinishCounter=HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**);
+                                                        if(reinterpret_cast<FinishCounter>(vt(recorder)[114])(recorder,FALSE,&commands)!=S_OK || !commands)return 1;
+                                                        reinterpret_cast<Count>(vt(recorder)[2])(recorder);
+                                                        copy_count(context,counter_objects[2],0,counter_objects[1]);check(matches(0,9),"deferred counter reset has no effect before replay");
+                                                        for(UINT pass=0;pass<2;++pass) {
+                                                            std::memcpy(target,guards.data(),guards.size());
+                                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,commands,FALSE);
+                                                            check(matches(0,13),"replayed OM reset retains its counter and precedes GPU increments and count copies");
+                                                        }
+                                                        reinterpret_cast<Count>(vt(commands)[2])(commands);
+                                                        value=3;om(context,UINT_MAX,nullptr,nullptr,1,1,&counter_objects[1],&value);
+                                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(context)[69])(context,counter_objects[3]);
+                                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(context)[68])(context,0,1,&counter_objects[1]);
+                                                        std::memcpy(target,guards.data(),guards.size());copy_count(context,counter_objects[2],5,counter_objects[1]);
                                                     }
                                                     void* producer=nullptr;void* list=nullptr;
                                                     if(reinterpret_cast<Deferred>(vt(device)[27])(device,0,&producer)==S_OK && producer) {
@@ -3052,6 +3639,12 @@ int main(int argc, char** argv) {
                                             std::memcpy(data+0x188,&shaders[1],sizeof(void*));
                                             clear(deferred_draw,view,white);
                                             reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT64,INT)>(vt(deferred_draw)[13])(deferred_draw,(UINT64(3)<<32)|1,0);
+                                            for(UINT column=0;column<43;++column) {
+                                                const D3D11_VIEWPORT stripe{FLOAT(column%32),0,1,16,0,1};
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(deferred_draw)[44])(deferred_draw,1,&stripe);
+                                                std::memcpy(data+0x188,&shaders[1+(column&1)],sizeof(void*));
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT64,INT)>(vt(deferred_draw)[13])(deferred_draw,(UINT64(3)<<32)|1,0);
+                                            }
                                         }
                                         void* list=nullptr;
                                         check(reinterpret_cast<Finish>(vt(deferred_draw)[114])(deferred_draw,TRUE,&list)==S_OK && list &&
@@ -3068,8 +3661,8 @@ int main(int argc, char** argv) {
                                                 reinterpret_cast<Clear>(vt(context)[50])(context,view,black);
                                                 reinterpret_cast<Execute>(vt(context)[58])(context,list,pass!=0);
                                                 check(pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr)==S_OK &&
-                                                    std::all_of(linear.begin(),linear.end(),[](auto value){return value==64;}),
-                                                    "deferred clears and original shader draws replay in order after producer release, with fenced exact pixels");
+                                                    [&]{for(SIZE_T i=0;i<linear.size();++i)if(linear[i]!=((i%32)&1 ? 191:64))return false;return true;}(),
+                                                    "43 indexed stripe draws cross batch limits with immutable per-draw bindings, exact pixels and list reuse after producer release");
                                             }
                                             void* merged=nullptr;
                                             check(reinterpret_cast<Deferred>(vt(device)[27])(device,0x60000,&merged)==S_OK && merged,"merged list has its own deferred producer");
@@ -3084,7 +3677,7 @@ int main(int argc, char** argv) {
                                                     reinterpret_cast<Clear>(vt(context)[50])(context,view,black);
                                                     reinterpret_cast<Execute>(vt(context)[58])(context,merged_list,FALSE);
                                                     check(pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr)==S_OK &&
-                                                        std::all_of(linear.begin(),linear.end(),[](auto value){return value==64;}),
+                                                        [&]{for(SIZE_T i=0;i<linear.size();++i)if(linear[i]!=((i%32)&1 ? 191:64))return false;return true;}(),
                                                         "merged list retains commands and resources after both producer and source list release");
                                                     reinterpret_cast<Count>(vt(merged_list)[2])(merged_list);
                                                 }
@@ -3153,6 +3746,97 @@ int main(int argc, char** argv) {
                                             "separate WRITE_DISCARD versions replay exact pixels after producer/resource release and remain reusable");
                                     }
                                     for(auto* version:versions) if(version) reinterpret_cast<Count>(vt(version)[2])(version);
+                                    {
+                                        // Reference 1401bdea0: a full cube-array SRV and a different writable mip share one image.
+                                        Desc desc{};desc.standard={8,8,3,6,DXGI_FORMAT_R32_UINT,{1,0},D3D11_USAGE_DEFAULT,
+                                            D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS,0,D3D11_RESOURCE_MISC_TEXTURECUBE};
+                                        TitleTextureLayout layout;
+                                        check(create_xg_texture_layout(8,8,3,6,DXGI_FORMAT_R32_UINT,~UINT{0},layout,desc.standard.BindFlags)==S_OK,
+                                            "compute cube mip fixture uses original XG layout");
+                                        std::array<std::array<UINT,64>,18> initial{};
+                                        std::array<D3D11_SUBRESOURCE_DATA,18> data{};
+                                        for(UINT face=0;face<6;++face)for(UINT mip=0;mip<3;++mip) {
+                                            const UINT sub=face*3+mip,width=8>>mip;
+                                            for(UINT y=0;y<width;++y)for(UINT x=0;x<width;++x)initial[sub][y*width+x]=mip ? 9000+sub:face*100+y*10+x;
+                                            data[sub]={initial[sub].data(),width*4,width*width*4};
+                                        }
+                                        using Bind=void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*);
+                                        using SetCs=void(STDMETHODCALLTYPE*)(void*,void*);
+                                        using Run=void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT);
+                                        using MakeUav=HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_UNORDERED_ACCESS_VIEW_DESC*,void**);
+                                        for(bool deferred : {false,true}) {
+                                            void* image=nullptr;void* source=nullptr;void* list=nullptr;void* recorder=context;
+                                            std::array<void*,2> programs{},destinations{};
+                                            check(reinterpret_cast<CreateOwned>(vt(device)[5])(device,&desc,data.data(),&image)==S_OK && image,
+                                                "compute cube mip fixture creates one native image");
+                                            if(!image)return 1;
+                                            D3D11_SHADER_RESOURCE_VIEW_DESC range{};range.Format=DXGI_FORMAT_R32_UINT;
+                                            range.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2DARRAY;range.Texture2DArray={0,3,0,6};
+                                            check(reinterpret_cast<MakeSrv>(vt(device)[7])(device,image,&range,&source)==S_OK && source,
+                                                "compute cube SRV preserves every mip and face");
+                                            if(!source)return 1;
+                                            void* canonical=nullptr;std::memcpy(&canonical,static_cast<BYTE*>(source)+80,sizeof canonical);
+                                            if(deferred)check(reinterpret_cast<Deferred>(vt(device)[27])(device,0x60000,&recorder)==S_OK && recorder,
+                                                "compute mip states record through the existing deferred context");
+                                            if(!recorder)return 1;
+                                            for(UINT pass=0;pass<2;++pass) {
+                                                const std::string code="Texture2DArray<uint> s:register(t0);RWTexture2DArray<uint> d:register(u0);[numthreads(1,1,1)]void main(uint3 p:SV_DispatchThreadID){d[p]=s.Load(int4(p.xy*2,p.z+1,"+std::to_string(pass)+"))+7;}";
+                                                Microsoft::WRL::ComPtr<ID3DBlob> compiled;
+                                                check(SUCCEEDED(compile(code.data(),code.size(),nullptr,nullptr,nullptr,"main","cs_5_0",0,0,&compiled,nullptr)) &&
+                                                    reinterpret_cast<CreateShader>(vt(device)[18])(device,compiled->GetBufferPointer(),compiled->GetBufferSize(),nullptr,&programs[pass])==S_OK,
+                                                    "compute adjacent-mip shader compiles and validates");
+                                                D3D11_UNORDERED_ACCESS_VIEW_DESC target{};target.Format=DXGI_FORMAT_R32_UINT;
+                                                target.ViewDimension=D3D11_UAV_DIMENSION_TEXTURE2DARRAY;target.Texture2DArray={pass+1,1,4};
+                                                check(reinterpret_cast<MakeUav>(vt(device)[8])(device,image,&target,&destinations[pass])==S_OK && destinations[pass],
+                                                    "compute UAV selects one mip and four middle cube faces");
+                                                if(!programs[pass] || !destinations[pass])return 1;
+                                                if(deferred) {
+                                                    reinterpret_cast<SetCs>(vt(recorder)[69])(recorder,programs[pass]);
+                                                    reinterpret_cast<Bind>(vt(recorder)[67])(recorder,0,1,&source);
+                                                    reinterpret_cast<Bind>(vt(recorder)[68])(recorder,0,1,&destinations[pass]);
+                                                    reinterpret_cast<Run>(vt(recorder)[41])(recorder,4>>pass,4>>pass,4);
+                                                }
+                                            }
+                                            if(deferred) {
+                                                check(reinterpret_cast<FinishDeferred>(vt(recorder)[114])(recorder,FALSE,&list)==S_OK && list,
+                                                    "compute mip state commands retain their original order");
+                                                reinterpret_cast<Count>(vt(recorder)[2])(recorder);
+                                                if(!list)return 1;
+                                            }
+                                            for(UINT repeat=0;repeat<2;++repeat) {
+                                                for(UINT sub=0;sub<18;++sub) {
+                                                    auto values=initial[sub];if(sub%3==0)for(auto& value:values)value+=repeat*17;
+                                                    const UINT width=8>>(sub%3);
+                                                    check(layout.copy(layout.context.get(),true,values.data(),canonical,sub,width*4,width*width*4,nullptr)==S_OK,
+                                                        "CPU refresh preserves the same coherent cube allocation");
+                                                }
+                                                if(deferred)reinterpret_cast<ExecuteDeferred>(vt(context)[58])(context,list,FALSE);
+                                                else for(UINT pass=0;pass<2;++pass) {
+                                                    reinterpret_cast<SetCs>(vt(context)[69])(context,programs[pass]);
+                                                    reinterpret_cast<Bind>(vt(context)[67])(context,0,1,&source);
+                                                    reinterpret_cast<Bind>(vt(context)[68])(context,0,1,&destinations[pass]);
+                                                    reinterpret_cast<Run>(vt(context)[41])(context,4>>pass,4>>pass,4);
+                                                }
+                                                bool exact=true;
+                                                for(UINT face=0;face<6;++face)for(UINT mip=0;mip<3;++mip) {
+                                                    const UINT width=8>>mip,sub=face*3+mip;std::array<UINT,64> actual{};
+                                                    exact=exact && layout.copy(layout.context.get(),false,actual.data(),canonical,sub,width*4,width*width*4,nullptr)==S_OK;
+                                                    for(UINT y=0;y<width;++y)for(UINT x=0;x<width;++x) {
+                                                        const UINT expected=mip && face>=1 && face<5 ? face*100+(y<<mip)*10+(x<<mip)+mip*7+repeat*17:
+                                                            initial[sub][y*width+x]+(mip ? 0:repeat*17);
+                                                        exact=exact && actual[y*width+x]==expected;
+                                                    }
+                                                }
+                                                check(exact,"immediate/deferred adjacent-mip dispatches preserve exact pixels, untouched faces and CPU invalidation on replay");
+                                            }
+                                            void* none=nullptr;reinterpret_cast<Bind>(vt(context)[67])(context,0,1,&none);
+                                            reinterpret_cast<Bind>(vt(context)[68])(context,0,1,&none);reinterpret_cast<SetCs>(vt(context)[69])(context,nullptr);
+                                            if(list)reinterpret_cast<Count>(vt(list)[2])(list);
+                                            for(auto* object:programs)reinterpret_cast<Count>(vt(object)[2])(object);
+                                            for(auto* object:destinations)reinterpret_cast<Count>(vt(object)[2])(object);
+                                            reinterpret_cast<Count>(vt(source)[2])(source);reinterpret_cast<Count>(vt(image)[2])(image);
+                                        }
+                                    }
                                     const char* compute_source="Texture2D<float> src:register(t0); Buffer<float4> halfs:register(t1); Buffer<uint> words:register(t2); Texture2D<float4> alpha:register(t3); RWTexture2D<float> dst:register(u0); SamplerState point_sampler:register(s0); cbuffer C:register(b0){float amount;}; [numthreads(8,8,1)] void main(uint3 id:SV_DispatchThreadID){float4 mask=alpha.Load(int3(127,0,0));bool valid=src.SampleLevel(point_sampler,float2(-1,-1),0)==1 && all(mask.rgb==0) && mask.a>.599 && mask.a<.601 && all(halfs.Load(1)==float4(1,.5,-2,4)) && all(halfs.Load(2)==0) && words.Load(2)==400 && words.Load(3)==65530 && words.Load(4)==0;dst[id.xy]=valid ? src.SampleLevel(point_sampler,(float2(id.xy)+.5)/float2(32,16),0)+amount:0;}";
                                     Microsoft::WRL::ComPtr<ID3DBlob> compute_code;
                                     bool compute_ready=SUCCEEDED(compile(compute_source,std::strlen(compute_source),nullptr,nullptr,nullptr,"main","cs_5_0",0,0,&compute_code,nullptr));
@@ -3447,6 +4131,119 @@ int main(int argc, char** argv) {
                                             check(pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr)==S_OK &&
                                                 std::all_of(linear.begin(),linear.end(),[](BYTE pixel){return pixel==64;}),
                                                 "cached compute pipeline uses the current dispatch dimensions and preserves pixels for zero groups");
+                                        }
+                                        {
+                                            using Inherit=void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT,UINT);
+                                            using BindConstants=void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*);
+                                            using BindConstants1=void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*,const UINT*);
+                                            constexpr GUID context1_iid{0xbb2c6faa,0xb5fb,0x4082,{0x8e,0x6b,0x38,0x8b,0x8c,0xfa,0x90,0xe1}};
+                                            void* context1=nullptr;
+                                            check(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,REFIID,void**)>(vt(context)[0])(context,context1_iid,&context1)==S_OK && context1==context,
+                                                  "Context1 query preserves the original context identity and public dispatch layout");
+                                            if(!context1)return 1;
+                                            reinterpret_cast<Count>(vt(context1)[2])(context1);
+                                            const FLOAT higher[4]{.55f,0,0,0};const D3D11_SUBRESOURCE_DATA higher_data{higher,0,0};
+                                            void* inherited_buffer=nullptr;
+                                            check(reinterpret_cast<CreateDynamic>(vt(device)[3])(device,&constant_desc,&higher_data,&inherited_buffer)==S_OK && inherited_buffer,"CB inheritance creates a distinct live source");
+                                            auto ranged_desc=constant_desc;ranged_desc.standard.ByteWidth=4096;
+                                            std::array<FLOAT,1024> ranged_values{};ranged_values[0]=.05f;ranged_values[64]=.55f;ranged_values[672]=.55f;ranged_values[700]=.9f;
+                                            const D3D11_SUBRESOURCE_DATA ranged_data{ranged_values.data(),0,0};void* ranged_buffer=nullptr;
+                                            check(reinterpret_cast<CreateDynamic>(vt(device)[3])(device,&ranged_desc,&ranged_data,&ranged_buffer)==S_OK && ranged_buffer,
+                                                  "constant windows share one buffer with distinct aligned and Xbox sixteen-byte offsets");
+                                            if(!ranged_buffer)return 1;
+                                            std::array<void*,6> lists{};
+                                            for(UINT mode=0;mode<lists.size();++mode) {
+                                                void* recorder=nullptr;
+                                                check(reinterpret_cast<Deferred>(vt(device)[27])(device,0x60000,&recorder)==S_OK && recorder,"CB inheritance creates a producer");
+                                                if(!recorder)return 1;
+                                                static UINT refused=0;refused=0;
+                                                set_d3d11x_trap_handler([](const char*,UINT slot)->std::uintptr_t{refused=slot;return 0;});
+                                                reinterpret_cast<Inherit>(vt(recorder)[156])(recorder,5,14,4,12);
+                                                check(refused==156,"CB inheritance refuses slot fourteen");
+                                                refused=0;reinterpret_cast<Inherit>(vt(recorder)[156])(recorder,6,0,4,12);
+                                                check(refused==156,"CB inheritance refuses an invalid shader stage");
+                                                UINT first=0,invalid_size=4097;refused=0;
+                                                reinterpret_cast<BindConstants1>(vt(recorder)[124])(recorder,0,1,&ranged_buffer,&first,&invalid_size);
+                                                check(refused==124,"constant windows refuse a range beyond native shader limits before changing bindings");
+                                                set_d3d11x_trap_handler(nullptr);
+                                                void* rejected=nullptr;
+                                                check(reinterpret_cast<FinishDeferred>(vt(recorder)[114])(recorder,FALSE,&rejected)==E_NOTIMPL && !rejected,"invalid inheritance prevents publishing a partial command list");
+                                                reinterpret_cast<Count>(vt(recorder)[2])(recorder);recorder=nullptr;
+                                                check(reinterpret_cast<Deferred>(vt(device)[27])(device,0x60000,&recorder)==S_OK && recorder,"valid inheritance uses a fresh producer after the negative control");
+                                                if(!recorder)return 1;
+                                                bind_compute(recorder);
+                                                reinterpret_cast<Inherit>(vt(recorder)[156])(recorder,5,0,mode==3 ? 1:mode==4 ? 2:4,12);
+                                                if(mode==1)reinterpret_cast<BindConstants>(vt(recorder)[71])(recorder,0,1,&compute_objects[5]);
+                                                if(mode==2){reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(recorder)[110])(recorder);bind_compute(recorder);}
+                                                if(mode==5) {
+                                                    const UINT first=16,size=16;
+                                                    reinterpret_cast<BindConstants1>(vt(recorder)[124])(recorder,0,1,&ranged_buffer,&first,&size);
+                                                }
+                                                reinterpret_cast<Dispatch>(vt(recorder)[41])(recorder,4,2,1);
+                                                check(reinterpret_cast<FinishDeferred>(vt(recorder)[114])(recorder,FALSE,&lists[mode])==S_OK && lists[mode],"CB inheritance finishes its snapshot");
+                                                reinterpret_cast<Count>(vt(recorder)[2])(recorder);
+                                            }
+                                            for(UINT pass=0;pass<10;++pass) {
+                                                void* source=pass==1 ? compute_objects[5] : pass==2 ? inherited_buffer : pass==3 || pass==4 || pass==6 || pass==8 ? ranged_buffer:nullptr;
+                                                reinterpret_cast<BindConstants>(vt(context)[17])(context,12,1,&source);
+                                                void* direct_source=pass==2 ? nullptr:source;
+                                                reinterpret_cast<BindConstants>(vt(context)[62])(context,12,1,&direct_source);
+                                                reinterpret_cast<BindConstants>(vt(context)[66])(context,12,1,&direct_source);
+                                                if(pass==2)for(UINT stage:{1u,2u}) {
+                                                    std::array<UINT,5> packet{0x90000c01u|(stage<<16),0,0,0,0};
+                                                    std::memcpy(packet.data()+1,&source,sizeof source);
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,const void*,const void*)>(vt(context)[209])(
+                                                        context,packet.data(),packet.data()+packet.size());
+                                                }
+                                                if(pass==3 || pass==4 || pass==6 || pass==8) {
+                                                    const UINT first=pass==3 ? 16:pass==6 ? 512:pass==8 ? 168:0,size=pass==8 ? 7:16;
+                                                    for(UINT slot:{120u,121u,123u})reinterpret_cast<BindConstants1>(vt(context)[slot])(context,12,1,&source,&first,&size);
+                                                }
+                                                if(pass==8)for(UINT stage:{1u,2u,4u}) {
+                                                    std::array<UINT,10> packets{};packets[0]=0x90000b01u|(stage<<16);packets[5]=0x90000d01u|(stage<<16);
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,const void*,const void*)>(vt(context)[209])(
+                                                        context,packets.data(),packets.data()+packets.size());
+                                                }
+                                                // The immediate 11295 table is RET, so this must not replace CS b0.
+                                                reinterpret_cast<Inherit>(vt(context)[156])(context,5,0,4,12);
+                                                reinterpret_cast<Dispatch>(vt(context)[41])(context,4,2,1);
+                                                check(pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr)==S_OK &&
+                                                    std::all_of(linear.begin(),linear.end(),[](BYTE pixel){return pixel==64;}),"immediate CB inheritance preserves its original binding");
+                                                for(UINT mode=0;mode<lists.size();++mode)if(lists[mode]) {
+                                                    reinterpret_cast<ExecuteDeferred>(vt(context)[58])(context,lists[mode],TRUE);
+                                                    const BYTE expected=mode==5 ? 191 : mode==1 || mode==2 ? 64 : pass==1 || pass==4 ? 64 : pass==2 || pass==3 || pass==8 ? 191 : 51;
+                                                    check(pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr)==S_OK &&
+                                                        std::all_of(linear.begin(),linear.end(),[&](BYTE pixel){return pixel==expected;}),
+                                                        "CB inheritance resolves later cross-stage bindings and nulls on replay; explicit binds and ClearState cancel it");
+                                                }
+                                            }
+                                            // A shader reads the first constant outside the seven-constant window.
+                                            // The original backing there is deliberately nonzero; CBV padding must read zero.
+                                            std::string tail_source=compute_source;const auto amount_at=tail_source.find("float amount;");
+                                            if(amount_at==std::string::npos)return 1;
+                                            tail_source.replace(amount_at,std::strlen("float amount;"),"float4 prefix[7]; float amount;");
+                                            Microsoft::WRL::ComPtr<ID3DBlob> tail_code;void* tail_shader=nullptr;
+                                            check(SUCCEEDED(compile(tail_source.data(),tail_source.size(),nullptr,nullptr,nullptr,"main","cs_5_0",0,0,&tail_code,nullptr)) && tail_code &&
+                                                reinterpret_cast<CreateShader>(vt(device)[18])(device,tail_code->GetBufferPointer(),tail_code->GetBufferSize(),nullptr,&tail_shader)==S_OK && tail_shader,
+                                                "window padding control compiles a shader that reads the excluded constant");
+                                            if(!tail_shader)return 1;
+                                            bind_compute(context);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(context)[69])(context,tail_shader);
+                                            const UINT window_first=168,window_size=7;
+                                            reinterpret_cast<BindConstants1>(vt(context)[124])(context,0,1,&ranged_buffer,&window_first,&window_size);
+                                            reinterpret_cast<Dispatch>(vt(context)[41])(context,4,2,1);
+                                            check(pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr)==S_OK &&
+                                                std::all_of(linear.begin(),linear.end(),[](BYTE pixel){return pixel==51;}),
+                                                "Xbox seven-constant window reads zero beyond its end instead of exposing the nonzero neighboring constant");
+                                            bind_compute(context);
+                                            check(reinterpret_cast<Count>(vt(tail_shader)[2])(tail_shader)==0,"window control shader releases after restoring the context");
+                                            for(auto* list:lists)if(list)reinterpret_cast<Count>(vt(list)[2])(list);
+                                            if(inherited_buffer)check(reinterpret_cast<Count>(vt(inherited_buffer)[2])(inherited_buffer)==0,"inherited CB source ownership ends after null replay and list release");
+                                            check(reinterpret_cast<Count>(vt(ranged_buffer)[2])(ranged_buffer)==0,"constant windows release the original buffer after null replay and list retirement");
+                                            bind_compute(context);reinterpret_cast<Dispatch>(vt(context)[41])(context,4,2,1);
+                                            check(pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr)==S_OK &&
+                                                std::all_of(linear.begin(),linear.end(),[](BYTE pixel){return pixel==64;}),
+                                                "CB inheritance fixture restores the shared compute baseline");
                                         }
                                         void* producer=nullptr;void* compute_list=nullptr;
                                         check(reinterpret_cast<Deferred>(vt(device)[27])(device,0x60000,&producer)==S_OK && producer,"compute recording creates a deferred producer");
@@ -3763,7 +4560,7 @@ int main(int argc, char** argv) {
                 }
             }
             // Reference 1401ca160 / 1405869a0: full-chain creation, per-face mip filtering and retained deferred work.
-            for(const UINT faces:{1u,6u})for(const bool restricted:{false,true}) {
+            for(const UINT faces:{1u,6u,12u})for(const bool restricted:{false,true}) {
                 Desc generated{};generated.standard={8,8,0,faces,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,
                     D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET,0,UINT(D3D11_RESOURCE_MISC_GENERATE_MIPS)|(faces==6 ? UINT(D3D11_RESOURCE_MISC_TEXTURECUBE):0)};
                 std::vector<std::vector<BYTE>> sources(faces*4),expected(faces*4);
@@ -3785,9 +4582,11 @@ int main(int argc, char** argv) {
                 check(queried.standard.MipLevels==4 && queried.standard.ArraySize==faces && queried.standard.MiscFlags==generated.standard.MiscFlags,
                     "MipLevels zero expands the complete chain without losing cube/autogen metadata");
                 D3D11_SHADER_RESOURCE_VIEW_DESC desc{};desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
-                desc.ViewDimension=faces==6 ? D3D11_SRV_DIMENSION_TEXTURECUBE:D3D11_SRV_DIMENSION_TEXTURE2D;
+                desc.ViewDimension=faces==6 ? D3D11_SRV_DIMENSION_TEXTURECUBE:faces==12 ? D3D11_SRV_DIMENSION_TEXTURE2DARRAY:D3D11_SRV_DIMENSION_TEXTURE2D;
                 const UINT base=restricted ? 1:0,levels=restricted ? 2:4;
+                const UINT first_face=faces==12 && restricted ? 3:0,selected_faces=faces==12 && restricted ? 4:faces;
                 desc.Texture2D.MostDetailedMip=base;desc.Texture2D.MipLevels=levels;
+                if(faces==12){desc.Texture2DArray.FirstArraySlice=first_face;desc.Texture2DArray.ArraySize=selected_faces;}
                 using MakeSrv=HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**);
                 void* view=nullptr;hr=reinterpret_cast<MakeSrv>(vt(device)[7])(device,object,&desc,&view);
                 check(hr==S_OK && view,"mip generation accepts the selected original view range");if(!view)return 1;
@@ -3810,6 +4609,28 @@ int main(int argc, char** argv) {
                             "clamped array RTV clears only the last face/mip and preserves every other subresource");
                     }
                 }
+                {
+                    using MinLod=void(STDMETHODCALLTYPE*)(void*,void*,FLOAT);
+                    static UINT refused=0;refused=0;set_d3d11x_trap_handler([](const char*,UINT slot)->std::uintptr_t{refused=slot;return 0;});
+                    reinterpret_cast<MinLod>(vt(context)[223])(context,view,1.0f);
+                    reinterpret_cast<MinLod>(vt(context)[223])(context,nullptr,0.0f);
+                    check(!refused,"SetShaderResourceViewMinLOD clamps a texture SRV and ignores a null view");
+                    reinterpret_cast<MinLod>(vt(context)[223])(context,view,-1.0f);
+                    check(refused==223,"SetShaderResourceViewMinLOD refuses a negative clamp");
+                    set_d3d11x_trap_handler(nullptr);
+                    reinterpret_cast<MinLod>(vt(context)[223])(context,view,0.0f);
+                }
+                {
+                    using WriteValue=void(STDMETHODCALLTYPE*)(void*,void*,UINT);
+                    alignas(8) static volatile LONG labels[2]{};labels[0]=0;
+                    static UINT refused=0;refused=0;set_d3d11x_trap_handler([](const char*,UINT slot)->std::uintptr_t{refused=slot;return 0;});
+                    reinterpret_cast<WriteValue>(vt(context)[214])(context,const_cast<LONG*>(labels),0x1234);
+                    for(UINT i=0;i<500 && labels[0]!=0x1234;++i)Sleep(10);
+                    check(!refused && labels[0]==0x1234 && !labels[1],"GPU value write publishes exactly its label after queued work");
+                    reinterpret_cast<WriteValue>(vt(context)[214])(context,reinterpret_cast<char*>(const_cast<LONG*>(labels))+1,1);
+                    check(refused==214,"GPU value write refuses an unaligned label");
+                    set_d3d11x_trap_handler(nullptr);
+                }
                 const std::vector<BYTE> before(static_cast<BYTE*>(canonical),static_cast<BYTE*>(canonical)+layout.bytes);
                 using Generate=void(STDMETHODCALLTYPE*)(void*,void*);
                 using Finish=HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**);
@@ -3824,8 +4645,13 @@ int main(int argc, char** argv) {
                     reinterpret_cast<Count>(vt(view)[2])(view);view=nullptr;reinterpret_cast<Count>(vt(object)[2])(object);object=nullptr;
                     if(!commands)return 1;
                     reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,commands,FALSE);
-                } else reinterpret_cast<Generate>(vt(context)[54])(context,view);
-                for(UINT face=0;face<faces;++face)for(UINT mip=base+1;mip<base+levels;++mip) {
+                } else {
+                    static UINT null_mips=0;null_mips=0;set_d3d11x_trap_handler([](const char*,UINT slot)->std::uintptr_t{null_mips=slot;return 0;});
+                    reinterpret_cast<Generate>(vt(context)[54])(context,nullptr);set_d3d11x_trap_handler(nullptr);
+                    check(!null_mips,"GenerateMips ignores a null view like the reference");
+                    reinterpret_cast<Generate>(vt(context)[54])(context,view);
+                }
+                for(UINT face=first_face;face<first_face+selected_faces;++face)for(UINT mip=base+1;mip<base+levels;++mip) {
                     const UINT width=8>>mip,source_width=width*2;
                     for(UINT y=0;y<width;++y)for(UINT x=0;x<width;++x)for(UINT c=0;c<4;++c) {
                         UINT sum=0;for(UINT dy=0;dy<2;++dy)for(UINT dx=0;dx<2;++dx)sum+=expected[face*4+mip-1][((2*y+dy)*source_width+2*x+dx)*4+c];
@@ -3835,7 +4661,8 @@ int main(int argc, char** argv) {
                 for(UINT index=0;index<faces*4;++index) {
                     const UINT mip=index%4,width=8>>mip;std::vector<BYTE> actual(width*width*4);
                     hr=layout.copy(layout.context.get(),false,actual.data(),canonical,index,width*4,UINT(actual.size()),nullptr);
-                    const int tolerance=mip>base && mip<base+levels ? 2:0;bool exact=SUCCEEDED(hr);
+                    const UINT face=index/4;
+                    const int tolerance=face>=first_face && face<first_face+selected_faces && mip>base && mip<base+levels ? 2:0;bool exact=SUCCEEDED(hr);
                     for(size_t i=0;i<actual.size();++i)exact=exact && std::abs(int(actual[i])-int(expected[index][i]))<=tolerance;
                     check(exact,"GenerateMips linearly filters each selected face/mip, including alpha, and preserves the source and unselected levels");
                 }
@@ -3950,6 +4777,71 @@ int main(int argc, char** argv) {
                 check(reinterpret_cast<Create2D>(vt(device)[5])(device,&hdr,nullptr,&hdr_texture)==S_OK && hdr_texture,
                     "BC6H array is created with its native block format");
                 if(hdr_texture)reinterpret_cast<Count>(vt(hdr_texture)[2])(hdr_texture);
+                {
+                    // FH2 creates BC6H staging images with initial data, then copies into an array slice.
+                    constexpr UINT row_bytes=64,rows=4,source_pitch=80;
+                    std::vector<BYTE> blocks(source_pitch*rows+16,0x5a),zero(row_bytes*rows,0);
+                    for(UINT y=0;y<rows;++y)for(UINT x=0;x<row_bytes;++x)blocks[y*source_pitch+x]=BYTE(y*37+x*13);
+                    const auto original=blocks;
+                    auto expected_blocks=blocks;
+                    D3D11_SUBRESOURCE_DATA initial{blocks.data(),source_pitch,source_pitch*rows};
+                    Desc staging{};staging.standard={16,16,1,1,DXGI_FORMAT_BC6H_SF16,{1,0},D3D11_USAGE_STAGING,0,
+                        D3D11_CPU_ACCESS_READ|D3D11_CPU_ACCESS_WRITE,0};
+                    void* producer=nullptr;void* consumer=nullptr;void* array=nullptr;
+                    const auto create=reinterpret_cast<Create2D>(vt(device)[5]);
+                    check(create(device,&staging,&initial,&producer)==S_OK && producer,"BC6H staging creation preserves pitched initial blocks");
+                    staging.standard.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+                    check(create(device,&staging,nullptr,&consumer)==S_OK && consumer,"read-only staging texture has real copy storage");
+                    Desc target=staging;target.standard.ArraySize=3;target.standard.Usage=D3D11_USAGE_DEFAULT;
+                    target.standard.BindFlags=D3D11_BIND_SHADER_RESOURCE;target.standard.CPUAccessFlags=0;
+                    const D3D11_SUBRESOURCE_DATA zeros[3]{{zero.data(),row_bytes,UINT(zero.size())},{zero.data(),row_bytes,UINT(zero.size())},{zero.data(),row_bytes,UINT(zero.size())}};
+                    check(create(device,&target,zeros,&array)==S_OK && array,"BC6H copy target retains three independent array slices");
+                    if(!producer || !consumer || !array)return 1;
+                    using StageSrv=HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**);
+                    D3D11_SHADER_RESOURCE_VIEW_DESC denied{};denied.Format=DXGI_FORMAT_BC6H_SF16;denied.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;denied.Texture2D.MipLevels=1;
+                    void* invalid_view=nullptr;
+                    check(reinterpret_cast<StageSrv>(vt(device)[7])(device,producer,&denied,&invalid_view)==E_INVALIDARG && !invalid_view,
+                        "staging storage never acquires a shader binding absent from the guest descriptor");
+                    using StageMap=HRESULT(STDMETHODCALLTYPE*)(void*,void*,UINT,D3D11_MAP,UINT,D3D11_MAPPED_SUBRESOURCE*);
+                    using StageUnmap=void(STDMETHODCALLTYPE*)(void*,void*);
+                    using CopyRegion=void(STDMETHODCALLTYPE*)(void*,void*,UINT,UINT,UINT,UINT,void*,UINT,const D3D11_BOX*);
+                    const auto map=reinterpret_cast<StageMap>(vt(context)[15]);const auto unmap=reinterpret_cast<StageUnmap>(vt(context)[16]);
+                    const auto copy=reinterpret_cast<CopyRegion>(vt(context)[46]);
+                    D3D11_MAPPED_SUBRESOURCE mapped{};
+                    check(map(context,producer,1,D3D11_MAP_READ,0,&mapped)==E_INVALIDARG && !mapped.pData,
+                        "staging Map rejects an out-of-range subresource without publishing a pointer");
+                    check(map(context,producer,0,D3D11_MAP_WRITE_DISCARD,0,&mapped)==E_INVALIDARG && !mapped.pData,
+                        "staging Map refuses dynamic-only discard semantics");
+                    check(map(context,consumer,0,D3D11_MAP_WRITE,0,&mapped)==E_INVALIDARG && !mapped.pData,
+                        "staging Map enforces the requested CPU access flags");
+                    for(UINT iteration=0;iteration<2;++iteration) {
+                        if(map(context,producer,0,D3D11_MAP_READ_WRITE,0,&mapped)!=S_OK)return 1;
+                        bool exact=mapped.RowPitch>=row_bytes && mapped.DepthPitch>=mapped.RowPitch*rows;
+                        for(UINT y=0;y<rows;++y)exact&=!std::memcmp(static_cast<BYTE*>(mapped.pData)+SIZE_T(y)*mapped.RowPitch,expected_blocks.data()+y*source_pitch,row_bytes);
+                        check(exact,"staging CPU reads decode the original pitched BC6H bytes exactly");
+                        for(UINT y=0;y<rows;++y)for(UINT x=0;x<row_bytes;++x)
+                            static_cast<BYTE*>(mapped.pData)[SIZE_T(y)*mapped.RowPitch+x]=expected_blocks[y*source_pitch+x]^=BYTE(0x37+iteration);
+                        unmap(context,producer);
+                        static UINT refused=0;refused=0;set_d3d11x_trap_handler([](const char*,UINT slot)->std::uintptr_t{refused=slot;return 0;});
+                        copy(context,array,2,0,0,0,producer,0,nullptr);
+                        for(UINT slice=0;slice<3;++slice) {
+                            copy(context,consumer,0,0,0,0,array,slice,nullptr);
+                            check(!refused,"staging and default images use the existing real GPU copy path");
+                            if(refused)return 1;
+                            if(map(context,consumer,0,D3D11_MAP_READ,0,&mapped)!=S_OK)return 1;
+                            bool same=true;
+                            for(UINT y=0;y<rows;++y)same&=!std::memcmp(static_cast<BYTE*>(mapped.pData)+SIZE_T(y)*mapped.RowPitch,
+                                slice==2 ? expected_blocks.data()+y*source_pitch:zero.data()+y*row_bytes,row_bytes);
+                            unmap(context,consumer);
+                            check(same,"GPU copies refresh CPU changes and preserve every unselected array slice");
+                        }
+                        set_d3d11x_trap_handler(nullptr);
+                    }
+                    check(blocks==original,"staging creation and CPU maps never modify the caller's initial image");
+                    bool guards=true;for(UINT y=0;y<rows;++y)for(UINT x=row_bytes;x<source_pitch;++x)guards&=blocks[y*source_pitch+x]==0x5a;
+                    check(guards && std::all_of(blocks.end()-16,blocks.end(),[](BYTE value){return value==0x5a;}),"staging initial row padding and trailing guards remain untouched");
+                    for(auto* object:{producer,consumer,array})reinterpret_cast<Count>(vt(object)[2])(object);
+                }
             }
             struct VolumeDesc { D3D11_TEXTURE3D_DESC standard; std::array<UINT, 2> extension{}; } volume_desc{};
             static_assert(sizeof(VolumeDesc) == 44);
@@ -3966,6 +4858,16 @@ int main(int argc, char** argv) {
             texture = nullptr;
             check(create_volume(device, &volume_desc, nullptr, nullptr) == S_FALSE,
                   "volume descriptor validation does not acquire ownership");
+            {
+                // Observed FH2: R32_UINT UAV|SRV volume in ESRAM (misc 0x20000, extension {offset,size}).
+                VolumeDesc esram{};esram.standard={32,16,16,1,DXGI_FORMAT_R32_UINT,D3D11_USAGE_DEFAULT,
+                    D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS,0,0x20000};
+                check(create_volume(device,&esram,nullptr,nullptr)==S_FALSE,"volume accepts the owned ESRAM placement");
+                esram.extension={1,0};
+                check(create_volume(device,&esram,nullptr,nullptr)==E_INVALIDARG,"volume ESRAM offset keeps the layout alignment");
+                D3D11_SUBRESOURCE_DATA none{volume_source.data(),volume_pitch,volume_slice};esram.extension={};
+                check(FAILED(create_volume(device,&esram,&none,nullptr)),"ESRAM volume refuses initial data like ESRAM 2D");
+            }
             check(create_volume(device, &volume_desc, &volume_initial, &texture) == S_OK && texture,
                   "observed volume factory owns original XG storage and a native UAV-capable texture");
             if (texture) {
@@ -4206,6 +5108,11 @@ int main(int argc, char** argv) {
             hr = create_xg_texture3d_layout(16, 16, 16, 5, volume_desc.standard.Format,
                 volume_desc.standard.BindFlags, volume_layout, 13);
             check(hr == S_OK, "placement volume uses its specified original tile mode");
+            {
+                TitleTextureLayout rg;
+                check(create_xg_texture3d_layout(8, 8, 16, 1, DXGI_FORMAT_R8G8_UNORM, D3D11_BIND_SHADER_RESOURCE, rg, 8) == S_OK &&
+                      rg.bytes >= 8 * 8 * 16 * 2 && rg.alignment, "original XG lays out the FH2 R8G8 8x8x16 tile-8 volume");
+            }
             if (SUCCEEDED(hr)) {
                 auto* storage = static_cast<unsigned char*>(allocate(volume_layout.bytes + volume_layout.alignment + 32, attributes));
                 if (!storage) return 1;
@@ -4219,6 +5126,16 @@ int main(int argc, char** argv) {
                 check(place_volume(device, &volume_desc, 13, 0, reinterpret_cast<void*>(placed), &texture) == S_OK && texture,
                       "native slot sixty-five pins borrowed tiled volume storage");
                 if (texture) reinterpret_cast<Count>(vt(texture)[2])(texture);
+                {
+                    auto hinted = volume_desc; void* hinted_texture = nullptr;
+                    hinted.standard.CPUAccessFlags = 0x10000;
+                    check(place_volume(device, &hinted, 13, 0, reinterpret_cast<void*>(placed), &hinted_texture) == S_OK && hinted_texture,
+                          "placement volumes accept the reference 0x10000 CPU hint");
+                    if (hinted_texture) reinterpret_cast<Count>(vt(hinted_texture)[2])(hinted_texture);
+                    hinted.standard.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                    check(place_volume(device, &hinted, 13, 0, reinterpret_cast<void*>(placed), &hinted_texture) == DXGI_ERROR_UNSUPPORTED,
+                          "placement volumes still refuse CPU read access");
+                }
                 MEMORY_BASIC_INFORMATION retained{};
                 VirtualQuery(storage, &retained, sizeof retained);
                 check(retained.State == MEM_COMMIT &&
@@ -4373,7 +5290,8 @@ int main(int argc, char** argv) {
         get_title_activation_factory(name, __uuidof(IActivationFactory), &factory);
         return 1; // The diagnostic must terminate before returning here.
     }
-    if (argc != 3 && argc != 4) { std::cerr << "usage: era_loader_tests <era_component.exe> <era_tls_component.exe> [era_module_component.dll]\n"; return 2; }
+    if(argc==5 && std::string(argv[4])=="--warp") {set_graphics_diagnostics(false,true);--argc;}
+    if (argc != 3 && argc != 4) { std::cerr << "usage: era_loader_tests <era_component.exe> <era_tls_component.exe> [era_module_component.dll] [--warp]\n"; return 2; }
     {
         using Allocate = void* (WINAPI*)(SIZE_T, ULONGLONG);
         using Release = void (WINAPI*)(void*, ULONGLONG);
@@ -5039,6 +5957,17 @@ int main(int argc, char** argv) {
                         set_d3d11x_trap_handler([](const char*,UINT slot)->std::uintptr_t{collection_slot=slot;return 0;});
                         collect(device,1);set_d3d11x_trap_handler(nullptr);
                         check(collection_slot==69 && refs(buffer)==1,"unsupported garbage collection flags stay explicit and preserve live resources");
+                        // Context slot 240 (11295 180018100): SetResourceCompression, mode 0 only (reference 140561800).
+                        using Compression=void(STDMETHODCALLTYPE*)(void*,void*,UINT);
+                        const auto compression=reinterpret_cast<Compression>(vt(context)[240]);
+                        collection_slot=0;set_d3d11x_trap_handler([](const char*,UINT slot)->std::uintptr_t{collection_slot=slot;return 0;});
+                        compression(context,buffer,0);
+                        check(collection_slot==0 && refs(buffer)==1,"uncompressed resource mode is accepted without ownership change");
+                        compression(context,buffer,1);
+                        check(collection_slot==240,"kept compression modes stay explicit");
+                        collection_slot=0;compression(context,device,0);
+                        check(collection_slot==240,"SetResourceCompression refuses a non-resource object");
+                        set_d3d11x_trap_handler(nullptr);
                         using BindVertices=void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*,const UINT*);
                         const auto bind_vertices=reinterpret_cast<BindVertices>(vt(context)[19]);
                         const UINT stride=12,offset=4;void* buffers[]{buffer};
@@ -5189,6 +6118,30 @@ int main(int argc, char** argv) {
                         }
                         reinterpret_cast<Count>(vt(buffer)[2])(buffer);
                     }
+                    {
+                        // Observed GPU readback: a four-byte structured staging buffer with CPU read access.
+                        const UINT32 word = 0x13572468;
+                        const D3D11_SUBRESOURCE_DATA source_data{&word, 0, 0};
+                        void* source = nullptr; void* staging = nullptr;
+                        desc.standard = {4, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4};
+                        check(factory(device, &desc, &source_data, &source) == S_OK && source, "readback source buffer created");
+                        desc.standard = {4, D3D11_USAGE_STAGING, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4};
+                        check(factory(device, &desc, nullptr, &staging) == DXGI_ERROR_UNSUPPORTED && !staging, "staging buffers refuse pipeline bindings");
+                        desc.standard.BindFlags = 0;
+                        check(factory(device, &desc, nullptr, &staging) == S_OK && staging, "structured staging read buffer created");
+                        if (source && staging) {
+                            using Map = HRESULT (STDMETHODCALLTYPE*)(void*, void*, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE*);
+                            const auto map = reinterpret_cast<Map>(vt(context)[15]);
+                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,void*)>(vt(context)[47])(context, staging, source);
+                            D3D11_MAPPED_SUBRESOURCE mapped{};
+                            check(map(context, staging, 0, D3D11_MAP_WRITE, 0, &mapped) == E_INVALIDARG, "read-only staging refuses write maps");
+                            check(map(context, staging, 0, D3D11_MAP_READ, 0, &mapped) == S_OK && mapped.pData &&
+                                  *static_cast<const UINT32*>(mapped.pData) == word, "staging read map returns GPU-copied bytes after the copy fence");
+                            if (mapped.pData) reinterpret_cast<void (STDMETHODCALLTYPE*)(void*, void*)>(vt(context)[16])(context, staging);
+                        }
+                        if (staging) reinterpret_cast<Count>(vt(staging)[2])(staging);
+                        if (source) reinterpret_cast<Count>(vt(source)[2])(source);
+                    }
                     desc.standard = {280000, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
                         0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 28};
                     check(factory(device, &desc, nullptr, &buffer) == S_OK && buffer, "observed structured UAV buffer binds actual shared GPU resource");
@@ -5322,6 +6275,27 @@ int main(int argc, char** argv) {
                         }
                         check(create_srv(device, buffer, nullptr, &view) == S_OK && view, "null SRV descriptor uses the full structured range");
                         if (view) reinterpret_cast<Count>(vt(view)[2])(view);
+                        srv_desc.ViewDimension=D3D11_SRV_DIMENSION_BUFFEREX;srv_desc.BufferEx={1,9999,0};
+                        check(create_srv(device,buffer,&srv_desc,nullptr)==S_FALSE && refs(buffer)==1,
+                            "reference BUFFEREX accepts a structured view without RAW and validation preserves ownership");
+                        check(create_srv(device,buffer,&srv_desc,&view)==S_OK && view,
+                            "structured BUFFEREX preserves the original twenty-eight-byte records");
+                        if(view) {
+                            struct {D3D11_SHADER_RESOURCE_VIEW_DESC desc{};UINT guard=0xabcdef;} actual;
+                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,D3D11_SHADER_RESOURCE_VIEW_DESC*)>(vt(view)[9])(view,&actual.desc);
+                            check(actual.desc.Format==DXGI_FORMAT_UNKNOWN && actual.desc.ViewDimension==D3D11_SRV_DIMENSION_BUFFEREX &&
+                                actual.desc.BufferEx.FirstElement==1 && actual.desc.BufferEx.NumElements==9999 && !actual.desc.BufferEx.Flags && actual.guard==0xabcdef,
+                                "structured BUFFEREX GetDesc preserves its dimension, range, flags and output extent");
+                            reinterpret_cast<Count>(vt(view)[2])(view);
+                        }
+                        srv_desc.BufferEx.NumElements=10000;
+                        check(create_srv(device,buffer,&srv_desc,&view)==E_INVALIDARG && !view,"structured BUFFEREX rejects an out-of-range slice");
+                        srv_desc.BufferEx.NumElements=9999;
+                        for(UINT flags:{1u,2u}) {
+                            srv_desc.BufferEx.Flags=flags;
+                            check(create_srv(device,buffer,&srv_desc,&view)==DXGI_ERROR_UNSUPPORTED && !view,
+                                "structured BUFFEREX refuses RAW and unknown flags");
+                        }
                         reinterpret_cast<Count>(vt(buffer)[2])(buffer);
                     }
                     graphics_force_header = false;
@@ -5355,6 +6329,9 @@ int main(int argc, char** argv) {
                         check(refs(state)==2,"legacy raster slot 43 retains its native state");
                         set_raster(context,state);
                         check(refs(state)==2,"rebinding a rasterizer preserves one context owner");
+                        void* bound=nullptr;reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void**)>(vt(context)[94])(context,&bound);
+                        check(bound==state && refs(state)==3,"RSGetState returns the bound rasterizer with a caller reference");
+                        if(bound)reinterpret_cast<Count>(vt(bound)[2])(bound);
                         set_raster(context,nullptr);
                         check(refs(state)==1,"legacy raster reset releases context ownership");
                         set_raster(context,state);
@@ -5370,6 +6347,39 @@ int main(int argc, char** argv) {
                     }
                     desc.FillMode = static_cast<D3D11_FILL_MODE>(4);
                     check(factory(device, &desc, &state) == E_INVALIDARG && !state, "unsupported fill mode rejected");
+                }
+                {
+                    using CreateQuery=HRESULT(STDMETHODCALLTYPE*)(void*,const D3D11_QUERY_DESC*,void**);
+                    using Async=void(STDMETHODCALLTYPE*)(void*,void*);
+                    using GetData=HRESULT(STDMETHODCALLTYPE*)(void*,void*,void*,UINT,UINT);
+                    const auto create=reinterpret_cast<CreateQuery>(vt(device)[24]);
+                    const auto begin=reinterpret_cast<Async>(vt(context)[27]),end=reinterpret_cast<Async>(vt(context)[28]);
+                    const auto get=reinterpret_cast<GetData>(vt(context)[29]);
+                    void* disjoint=nullptr;void* stamp=nullptr;void* event=nullptr;
+                    const D3D11_QUERY_DESC kinds[]{{D3D11_QUERY_TIMESTAMP_DISJOINT,0},{D3D11_QUERY_TIMESTAMP,0},{D3D11_QUERY_EVENT,0}};
+                    check(create(device,&kinds[0],&disjoint)==S_OK && create(device,&kinds[1],&stamp)==S_OK &&
+                          create(device,&kinds[2],&event)==S_OK && disjoint && stamp && event,"CreateQuery serves EVENT, TIMESTAMP and TIMESTAMP_DISJOINT");
+                    if(disjoint && stamp && event) {
+                        UINT64 time=0;
+                        check(get(context,stamp,&time,sizeof time,0)==DXGI_ERROR_INVALID_CALL,"a query has no data before its first End");
+                        begin(context,disjoint);end(context,stamp);end(context,disjoint);end(context,event);
+                        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT interval{};BOOL done=FALSE;
+                        HRESULT a=S_FALSE,b=S_FALSE,c=S_FALSE;
+                        for(UINT i=0;i<500 && (a!=S_OK || b!=S_OK || c!=S_OK);++i) {
+                            a=get(context,stamp,&time,sizeof time,0);b=get(context,disjoint,&interval,sizeof interval,0);
+                            c=get(context,event,&done,sizeof done,D3D11_ASYNC_GETDATA_DONOTFLUSH);if(c!=S_OK)Sleep(10);
+                        }
+                        check(a==S_OK && b==S_OK && c==S_OK && time && interval.Frequency && !interval.Disjoint && done,
+                              "queries report a GPU timestamp, its frequency and event completion");
+                        static UINT refused=0;refused=0;set_d3d11x_trap_handler([](const char*,UINT slot)->std::uintptr_t{refused=slot;return 0;});
+                        (void)get(context,stamp,&time,4,0);
+                        check(refused==29,"GetData refuses a size that differs from the query data");
+                        const D3D11_QUERY_DESC occlusion{D3D11_QUERY_OCCLUSION,0};void* unsupported=nullptr;
+                        (void)create(device,&occlusion,&unsupported);
+                        check(refused==24 && !unsupported,"unsupported query types remain explicit");
+                        set_d3d11x_trap_handler(nullptr);
+                    }
+                    for(void* query:{disjoint,stamp,event}) if(query) check(reinterpret_cast<Count>(vt(query)[2])(query)==0,"queries retire on their last release");
                 }
                 {
                     using CreateState = HRESULT (STDMETHODCALLTYPE*)(void*, const D3D11_BLEND_DESC*, void**);
@@ -5399,6 +6409,11 @@ int main(int argc, char** argv) {
                         const FLOAT factor[]{.125f,.25f,.5f,1.f};
                         set_blend(context,state,factor,0x55555555);
                         check(refs(state)==2,"legacy slot 35 retains its real blend state");
+                        void* bound=nullptr;FLOAT got[4]{};UINT got_mask=0;
+                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void**,FLOAT*,UINT*)>(vt(context)[91])(context,&bound,got,&got_mask);
+                        check(bound==state && !std::memcmp(got,factor,sizeof got) && got_mask==0x55555555 && refs(state)==3,
+                              "OMGetBlendState returns the bound state, factor and sample mask");
+                        if(bound)reinterpret_cast<Count>(vt(bound)[2])(bound);
                         set_blend(context,state,nullptr,UINT_MAX);
                         check(refs(state)==2,"rebinding the same legacy blend preserves exactly one context owner");
                         set_blend(context,nullptr,nullptr,UINT_MAX);
@@ -5564,6 +6579,10 @@ int main(int argc, char** argv) {
                         const auto set_depth=reinterpret_cast<SetDepth>(vt(context)[36]);
                         set_depth(context,state,0x7a);set_depth(context,state,0x5c);
                         check(refs(state)==2,"legacy depth binding retains exactly one state reference across stencil-reference changes");
+                        void* bound=nullptr;UINT reference=0;
+                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void**,UINT*)>(vt(context)[92])(context,&bound,&reference);
+                        check(bound==state && reference==0x5c && refs(state)==3,"OMGetDepthStencilState returns the bound state and stencil reference");
+                        if(bound)reinterpret_cast<Count>(vt(bound)[2])(bound);
                         set_depth(context,nullptr,0);
                         check(refs(state)==1,"legacy depth unbinding releases the context state owner");
                         check(reinterpret_cast<Count>(vt(state)[2])(state) == 0, "depth state cache entry retires with final reference");
@@ -5752,6 +6771,100 @@ int main(int argc, char** argv) {
                     while ((pending(device, produced) || pending(device, consumed)) && GetTickCount64() < deadline) Sleep(1);
                     check(!pending(device, produced) && !pending(device, consumed), "separate DMA queues preserve cross-fence order");
                     check(refs(device) == 1, "DMA ownership preserves public device count");
+                    // Context slot 154 (11295 180015600): graphics fence a DMA engine can wait on.
+                    const UINT64 graphics = reinterpret_cast<Fence>(vt(context)[154])(context, 0);
+                    check(graphics != 0, "graphics InsertFence returns a token");
+                    check(reinterpret_cast<Fence>(vt(context)[154])(context, 1) > graphics, "deferred graphics fence advances");
+                    reinterpret_cast<Wait>(vt(consumer)[17])(consumer, 0, graphics);
+                    const UINT64 after = reinterpret_cast<Fence>(vt(consumer)[16])(consumer, 0);
+                    const auto graphics_deadline = GetTickCount64() + 3000;
+                    while ((pending(device, graphics) || pending(device, after)) && GetTickCount64() < graphics_deadline) Sleep(1);
+                    check(!pending(device, graphics) && !pending(device, after), "DMA waits on a real graphics queue fence");
+                    // DMA slot 22 (11295 18008fa80): CONSTANT_FILL of bytes/4 dwords, applied in queue order at Submit.
+                    using Fill = void (STDMETHODCALLTYPE*)(void*, UINT64, UINT64, UINT);
+                    UINT* words = nullptr; // The GPU address space ends at 1 TiB; title memory lives below it.
+                    for (UINT64 hint = UINT64{1} << 36; !words && hint < (UINT64{1} << 40); hint += UINT64{1} << 32)
+                        words = static_cast<UINT*>(VirtualAlloc(reinterpret_cast<void*>(hint), 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+                    check(words != nullptr, "DMA fill fixture below 1 TiB");
+                    if (words) {
+                        const auto fill = reinterpret_cast<Fill>(vt(consumer)[22]);
+                        reinterpret_cast<Wait>(vt(consumer)[17])(consumer, 0, reinterpret_cast<Fence>(vt(context)[154])(context, 0));
+                        fill(consumer, reinterpret_cast<UINT64>(words), 14, 0xFFFFFFFFu);
+                        fill(consumer, reinterpret_cast<UINT64>(words + 8), 3, 0x12345678u);
+                        fill(consumer, UINT64{1} << 40, 64, 0x12345678u);
+                        check(words[0] == 0, "DMA fill waits for Submit");
+                        check(reinterpret_cast<Submit>(vt(consumer)[18])(consumer) == S_OK, "DMA fill submits");
+                        check(words[0] == ~0u && words[2] == ~0u && words[3] == 0 && words[8] == 0,
+                              "DMA fill writes whole dwords only and ignores empty requests");
+                        // Context slot 155 (11295 180015730): graphics waits on a DMA fence; flags are ignored.
+                        const UINT64 copied = reinterpret_cast<Fence>(vt(consumer)[16])(consumer, 0);
+                        reinterpret_cast<Wait>(vt(context)[155])(context, 1, copied);
+                        check(!pending(device, copied), "graphics InsertWaitOnFence returns after the DMA fence completes");
+                        reinterpret_cast<Wait>(vt(context)[155])(context, 0, 0);
+                        // Reference 140576430/1405768b0: DMA zlib decode and ordered last-result publication.
+                        using Lz = HRESULT(STDMETHODCALLTYPE*)(void*,UINT64,UINT64,UINT);
+                        using Status = void(STDMETHODCALLTYPE*)(void*,UINT64);
+                        const auto lz=reinterpret_cast<Lz>(vt(consumer)[24]);
+                        const auto status=reinterpret_cast<Status>(vt(consumer)[19]);
+                        constexpr BYTE compressed[]{0x78,0x01,0xcb,0x48,0xcd,0xc9,0xc9,0x57,0xc8,0x40,0x90,0x8a,0x0c,0x00,0x47,0x6a,0x06,0x9e};
+                        auto* source=reinterpret_cast<BYTE*>(words)+2048;
+                        auto* destination=reinterpret_cast<BYTE*>(words)+1024;
+                        auto* result=reinterpret_cast<HRESULT*>(words+128);
+                        const auto destination_address=reinterpret_cast<UINT64>(destination),source_address=reinterpret_cast<UINT64>(source);
+                        std::memcpy(source,compressed,sizeof compressed);
+                        std::memset(destination,0x5a,32);*result=E_PENDING;
+                        check(lz(consumer,destination_address,source_address,0)==E_INVALIDARG &&
+                              lz(consumer,UINT64{1}<<40,source_address,sizeof compressed)==E_INVALIDARG &&
+                              lz(consumer,destination_address,source_address,0x3fffe1)==E_INVALIDARG,
+                              "DMA LZ validates size and address space against UMD 11295");
+                        check(lz(consumer,destination_address,source_address,sizeof compressed)==S_OK,"DMA LZ accepts a validated packet");
+                        status(consumer,reinterpret_cast<UINT64>(result));
+                        check(*result==E_PENDING && destination[0]==0x5a,"DMA LZ and status wait for Submit");
+                        check(reinterpret_cast<Submit>(vt(consumer)[18])(consumer)==S_OK && *result==S_OK &&
+                              !std::memcmp(destination,"hello hello hello!",19) && destination[19]==0x5a,"DMA LZ decodes exact bytes without changing trailing guards");
+                        source[sizeof compressed-1]^=1;std::memset(destination,0x5a,32);
+                        check(lz(consumer,destination_address,source_address,sizeof compressed)==S_OK,"DMA checksum failure is evaluated in queue order");
+                        status(consumer,reinterpret_cast<UINT64>(result));
+                        const auto lz_fence=reinterpret_cast<Fence>(vt(consumer)[16])(consumer,0);
+                        reinterpret_cast<Wait>(vt(context)[155])(context,0,lz_fence);
+                        check(*result==HRESULT_FROM_WIN32(ERROR_CRC) && destination[0]==0x5a && destination[18]==0x5a && !pending(device,lz_fence),
+                              "DMA failed decode preserves output, publishes real error and retires its fence");
+                        DWORD old_protection=0;
+                        check(VirtualProtect(reinterpret_cast<BYTE*>(words)+4096,4096,PAGE_NOACCESS,&old_protection)!=FALSE,"DMA LZ destination guard page");
+                        source[sizeof compressed-1]^=1;
+                        std::memset(reinterpret_cast<BYTE*>(words)+4088,0x5a,8);
+                        check(lz(consumer,reinterpret_cast<UINT64>(words)+4088,source_address,sizeof compressed)==S_OK,"DMA LZ queues a guarded destination");
+                        status(consumer,reinterpret_cast<UINT64>(result));
+                        check(reinterpret_cast<Submit>(vt(consumer)[18])(consumer)==S_OK && *result==E_INVALIDARG &&
+                              reinterpret_cast<BYTE*>(words)[4088]==0x5a,"DMA LZ validates the whole destination before any write");
+                        check(lz(consumer,destination_address,source_address,sizeof compressed)==S_OK,"DMA LZ can recover after invalid output");
+                        status(consumer,reinterpret_cast<UINT64>(result));
+                        check(reinterpret_cast<Submit>(vt(consumer)[18])(consumer)==S_OK && *result==S_OK,"later successful DMA LZ replaces the previous error");
+                        // DMA slot 9 (11295 18008f6a0, reference 140574100): CopyResource in queue order, flags 0.
+                        struct CopyDesc { D3D11_BUFFER_DESC standard; UINT64 extension; } copy_desc{{64, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0}, 0};
+                        using CreateCopyBuffer = HRESULT (STDMETHODCALLTYPE*)(void*, const CopyDesc*, const D3D11_SUBRESOURCE_DATA*, void**);
+                        std::array<UINT, 16> source_words{}, zero_words{};
+                        for (UINT i = 0; i < source_words.size(); ++i) source_words[i] = 0x5eed0000u + i;
+                        const D3D11_SUBRESOURCE_DATA source_data{source_words.data(), 0, 0}, zero_data{zero_words.data(), 0, 0};
+                        void* copy_source = nullptr; void* copy_destination = nullptr;
+                        const auto create_copy_buffer = reinterpret_cast<CreateCopyBuffer>(vt(device)[3]);
+                        check(create_copy_buffer(device, &copy_desc, &source_data, &copy_source) == S_OK &&
+                              create_copy_buffer(device, &copy_desc, &zero_data, &copy_destination) == S_OK, "DMA copy buffers created");
+                        if (copy_source && copy_destination) {
+                            using DmaCopy = void (STDMETHODCALLTYPE*)(void*, void*, void*, UINT);
+                            reinterpret_cast<DmaCopy>(vt(consumer)[9])(consumer, copy_destination, copy_source, 0);
+                            check(reinterpret_cast<Submit>(vt(consumer)[18])(consumer) == S_OK, "DMA copy submits");
+                            const UINT64 done = reinterpret_cast<Fence>(vt(consumer)[16])(consumer, 0);
+                            const auto copy_deadline = GetTickCount64() + 3000;
+                            while (pending(device, done) && GetTickCount64() < copy_deadline) Sleep(1);
+                            void* bytes = nullptr; std::memcpy(&bytes, static_cast<BYTE*>(copy_destination) + 48, sizeof bytes); // Buffer::allocation_start.
+                            check(!pending(device, done) && bytes && !std::memcmp(bytes, source_words.data(), sizeof source_words),
+                                  "DMA CopyResource publishes the source bytes before its later fence");
+                        }
+                        if (copy_source) reinterpret_cast<Count>(vt(copy_source)[2])(copy_source);
+                        if (copy_destination) reinterpret_cast<Count>(vt(copy_destination)[2])(copy_destination);
+                        VirtualFree(words, 0, MEM_RELEASE);
+                    }
                 }
                 if (consumer) reinterpret_cast<Count>(vt(consumer)[2])(consumer);
                 if (producer) reinterpret_cast<Count>(vt(producer)[2])(producer);
@@ -6000,6 +7113,46 @@ int main(int argc, char** argv) {
             return hr;
         };
         {
+            // Offline party (observed FH2 statics): events subscribe and never fire; other IIDs stay explicit.
+            constexpr GUID iid_party{0xe6110c4c,0x3660,0x4230,{0x98,0x80,0x20,0x8b,0x14,0x9a,0x3c,0xa4}};
+            constexpr GUID iid_party_b{0x87521843,0x2298,0x43c4,{0x81,0xf1,0xc7,0xc5,0x0a,0xb7,0x94,0xe1}};
+            void* statics=nullptr; void* other=nullptr; void* unknown=nullptr;
+            check(activate(L"Windows.Xbox.Multiplayer.Party",iid_party,&statics)==S_OK && statics &&
+                  activate(L"Windows.Xbox.Multiplayer.Party",iid_party_b,&other)==S_OK && other,
+                  "offline Party serves the observed statics interfaces");
+            check(activate(L"Windows.Xbox.Multiplayer.Party",__uuidof(IClassFactory),&unknown)==E_NOINTERFACE && !unknown,
+                  "offline Party refuses unobserved interfaces");
+            if (other) {
+                void* operation=nullptr; void* info=nullptr;
+                using Request=HRESULT(STDMETHODCALLTYPE*)(void*,INT32,void**);
+                check(reinterpret_cast<Request>((*static_cast<void***>(other))[6])(other,0,&operation)==S_OK && operation,
+                      "party service request returns an async operation");
+                constexpr GUID iid_async_info{0x00000036,0,0,{0xC0,0,0,0,0,0,0,0x46}};
+                if (operation && static_cast<IUnknown*>(operation)->QueryInterface(iid_async_info,&info)==S_OK && info) {
+                    auto** v=*static_cast<void***>(info); INT32 status=0; HRESULT code=S_OK;
+                    reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,INT32*)>(v[7])(info,&status);
+                    reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,HRESULT*)>(v[8])(info,&code);
+                    check(status==3 && code==HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE),
+                          "offline party request completes with the real network-unreachable error");
+                    static_cast<IUnknown*>(info)->Release();
+                } else check(false,"party operation exposes IAsyncInfo");
+                if (operation) static_cast<IUnknown*>(operation)->Release();
+            }
+            if (statics) {
+                auto** table=*static_cast<void***>(statics);
+                struct EventRegistrationToken { INT64 value; }; // ABI of eventtoken.h
+                using Add=HRESULT(STDMETHODCALLTYPE*)(void*,IUnknown*,EventRegistrationToken*);
+                using Remove=HRESULT(STDMETHODCALLTYPE*)(void*,EventRegistrationToken);
+                EventRegistrationToken first{},second{};
+                IUnknown* handler=static_cast<IUnknown*>(statics);
+                check(reinterpret_cast<Add>(table[18])(statics,handler,&first)==S_OK && reinterpret_cast<Add>(table[24])(statics,handler,&second)==S_OK &&
+                      first.value>0 && second.value!=first.value,"party events return distinct registration tokens");
+                check(reinterpret_cast<Add>(table[16])(statics,nullptr,&first)==E_POINTER,"party event rejects a null handler");
+                check(reinterpret_cast<Remove>(table[25])(statics,second)==S_OK && reinterpret_cast<Remove>(table[19])(statics,EventRegistrationToken{-1})==E_INVALIDARG,
+                      "party event removal accepts issued tokens only");
+            }
+        }
+        {
             const auto root=std::filesystem::path(package)/L"metadata-\u03a9";
             std::filesystem::create_directory(root);
             const auto xml=root/L"AppxManifest.xml",exe=root/L"owned.exe";
@@ -6061,7 +7214,40 @@ int main(int argc, char** argv) {
                                 "watcher preserves the Xbox instance IID and identity");
                             if(same)same->Release();
                             auto** vt=*reinterpret_cast<void***>(observer);
-                            for(UINT slot:{7u,9u,11u}) {
+                            {
+                                // ChunkCompleted reports exactly the catalog's local chunks, asynchronously, once per subscriber.
+                                struct Chunks : IUnknown {
+                                    std::atomic<ULONG> refs{1};std::mutex lock;std::vector<UINT32> seen;HANDLE done=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+                                    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID,void** out) override {if(!out)return E_POINTER;*out=nullptr;return E_NOINTERFACE;}
+                                    ULONG STDMETHODCALLTYPE AddRef() override {return ++refs;}
+                                    ULONG STDMETHODCALLTYPE Release() override {const auto n=--refs;if(n==1)SetEvent(done);return n;}
+                                    virtual HRESULT STDMETHODCALLTYPE Invoke(IInspectable*,IInspectable* args) {
+                                        UINT32 chunk=0;
+                                        const auto get=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(IInspectable*,UINT32*)>((*reinterpret_cast<void***>(args))[6]);
+                                        if(get(args,&chunk)==S_OK){std::lock_guard guard(lock);seen.push_back(chunk);}
+                                        return S_OK;
+                                    }
+                                } chunks;
+                                std::int64_t token=0;
+                                auto** chunk_vt=*reinterpret_cast<void***>(observer);
+                                check(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,IUnknown*,std::int64_t*)>(chunk_vt[7])(observer,nullptr,&token)==E_INVALIDARG &&
+                                      reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,IUnknown*,std::int64_t*)>(chunk_vt[7])(observer,&chunks,nullptr)==E_INVALIDARG &&
+                                      chunks.refs==1,"ChunkCompleted refuses invalid registrations without notifying");
+                                check(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,IUnknown*,std::int64_t*)>(chunk_vt[7])(observer,&chunks,&token)==S_OK && token,
+                                    "watcher accepts a ChunkCompleted subscriber");
+                                check(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,std::int64_t)>(chunk_vt[8])(observer,token)==S_OK,
+                                    "ChunkCompleted subscription is removable");
+                                // Delivery ends when the notifier releases its reference (only the test's own remains).
+                                check(WaitForSingleObject(chunks.done,10000)==WAIT_OBJECT_0,"ChunkCompleted delivery finishes");
+                                // Without a package catalog nothing is reported; with one, exactly its chunks.
+                                std::vector<std::uint32_t> local;
+                                const HRESULT listed=xboxone::era::title_installed_chunks(local);
+                                check(SUCCEEDED(listed) ? !local.empty() && chunks.seen==std::vector<UINT32>(local.begin(),local.end())
+                                                        : chunks.seen.empty(),
+                                    "ChunkCompleted reports exactly the catalog's local chunks");
+                                CloseHandle(chunks.done);
+                            }
+                            for(UINT slot:{9u,11u}) {
                                 auto add=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,IUnknown*,std::int64_t*)>(vt[slot]);
                                 auto remove=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,std::int64_t)>(vt[slot+1]);
                                 std::int64_t token=0;
@@ -6073,7 +7259,7 @@ int main(int argc, char** argv) {
                                     "watcher removes each event subscription exactly once");
                             }
                             std::int64_t token=0;
-                            reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,IUnknown*,std::int64_t*)>(vt[7])(observer,&handler,&token);
+                            reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,IUnknown*,std::int64_t*)>(vt[9])(observer,&handler,&token);
                             IWeakReferenceSource* source=nullptr;IWeakReference* weak=nullptr;
                             check(observer->QueryInterface(__uuidof(IWeakReferenceSource),reinterpret_cast<void**>(&source))==S_OK && source,
                                 "watcher supports the original caller's weak event ownership");
@@ -6446,6 +7632,28 @@ int main(int argc, char** argv) {
                         out.write(reinterpret_cast<const char*>(record), sizeof record);
                     }
                     check(installed(instance, 69, &present) == S_OK && present, "local catalog supplies installed chunk");
+                    {
+                        using Open = FILE*(__cdecl*)(const char*, const char*);
+                        using OpenS = errno_t(__cdecl*)(FILE**, const char*, const char*);
+                        const auto open = reinterpret_cast<Open>(resolve_title_import({"MSVCR110.dll", "fopen", 0}));
+                        const auto open_s = reinterpret_cast<OpenS>(resolve_title_import({"MSVCR110.dll", "fopen_s", 0}));
+                        const HMODULE crt = LoadLibraryExW(L"msvcr110.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+                        const auto close = crt ? reinterpret_cast<int(__cdecl*)(FILE*)>(GetProcAddress(crt, "fclose")) : nullptr;
+                        const auto read = crt ? reinterpret_cast<size_t(__cdecl*)(void*, size_t, size_t, FILE*)>(GetProcAddress(crt, "fread")) : nullptr;
+                        // Relative names follow the title root working directory that xone-era sets; tests use package paths.
+                        const auto manifest = std::filesystem::path(catalog).string();
+                        const auto absent = (std::filesystem::path(package) / "missing.bin").string();
+                        FILE* file = open ? open(manifest.c_str(), "rb") : nullptr;
+                        unsigned char record[12]{};
+                        check(file && read && read(record, 1, sizeof record, file) == sizeof record && record[8] == 69,
+                              "title CRT fopen reads package files");
+                        if (file && close) close(file);
+                        file = reinterpret_cast<FILE*>(1);
+                        check(open_s && open_s(&file, manifest.c_str(), "wb") == EACCES && !file, "title CRT cannot write into the package");
+                        check(open_s && open_s(&file, absent.c_str(), "rb") == ENOENT && !file, "missing title file reports ENOENT");
+                        check(!resolve_title_import({"MSVCR110.dll", "_wfopen", 0}) || resolve_title_import({"MSVCR110.dll", "_wfopen", 0}) ==
+                              reinterpret_cast<void*>(GetProcAddress(crt, "_wfopen")), "only audited CRT opens are wrapped");
+                    }
                     check(installed(instance, 70, &present) == S_OK && !present, "absent chunk is not invented");
                     check(installed(instance, 0xffffffff, &present) == S_OK && !present, "reserved chunk never installed");
                     check(batch(instance,iterable,&present)==S_OK && present && !sequence.cursor_refs,"empty batch is true only for a valid catalog");
@@ -6453,6 +7661,12 @@ int main(int argc, char** argv) {
                     check(batch(instance,iterable,&present)==S_OK && present && !sequence.cursor_refs,"batch checks every requested local chunk, including duplicates");
                     sequence.values={69,70};
                     check(batch(instance,iterable,&present)==S_OK && !present,"a missing batch member is never reported installed");
+                    const auto order=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,IInspectable*,INT32)>(
+                        (*reinterpret_cast<void***>(instance))[6]);
+                    sequence.values={69};
+                    check(order(instance,iterable,0)==S_OK && order(instance,iterable,1)==E_INVALIDARG,"install order accepts local chunks with default behavior");
+                    sequence.values={69,70};
+                    check(order(instance,iterable,0)==HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && !sequence.cursor_refs,"install order cannot schedule an absent chunk");
                     sequence.values={0xffffffff};
                     check(batch(instance,iterable,&present)==S_OK && !present,"reserved batch chunk is never invented");
                     sequence.failure=E_ABORT;

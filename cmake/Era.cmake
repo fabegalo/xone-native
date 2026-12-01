@@ -110,6 +110,9 @@ if(XBOXONE_NATIVE_BUILD_TESTS)
     add_test(NAME era_loader_regressions COMMAND xboxone_era_loader_tests $<TARGET_FILE:era_component>
              $<TARGET_FILE:era_tls_component> $<TARGET_FILE:era_module_component>)
     set_tests_properties(era_loader_regressions PROPERTIES TIMEOUT 20 LABELS "windows;synthetic;era")
+    add_test(NAME era_loader_warp_regressions COMMAND xboxone_era_loader_tests $<TARGET_FILE:era_component>
+             $<TARGET_FILE:era_tls_component> $<TARGET_FILE:era_module_component> --warp)
+    set_tests_properties(era_loader_warp_regressions PROPERTIES TIMEOUT 20 LABELS "windows;synthetic;era;software-gpu")
     add_executable(xboxone_era_storage_tests ${PROJECT_SOURCE_DIR}/tests/era_storage_tests.cpp)
     target_link_libraries(xboxone_era_storage_tests PRIVATE xboxone_era)
     add_test(NAME era_storage_regressions COMMAND xboxone_era_storage_tests)

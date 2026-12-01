@@ -144,4 +144,67 @@ HRESULT translate_reference_shader(std::vector<std::uint8_t>& code,const char* c
     }
     if(!changed)return S_FALSE;const auto bytes=UINT(result.size());std::memcpy(result.data()+24,&bytes,4);checksum(result);code=std::move(result);return S_OK;
 }
+HRESULT add_declared_bindings(const std::vector<std::uint8_t>& code,std::vector<D3D11_SHADER_INPUT_BIND_DESC>& bindings) {
+    if(code.size()<32 || code.size()>(16u<<20))return E_INVALIDARG;
+    Words container((code.size()+3)/4);std::memcpy(container.data(),code.data(),code.size());
+    if(container[0]!=0x43425844 || container[7]>(code.size()-32)/4)return E_INVALIDARG;
+    const auto group=[](D3D_SHADER_INPUT_TYPE type) {
+        return type==D3D_SIT_CBUFFER || type==D3D_SIT_TBUFFER ? 0 : type==D3D_SIT_SAMPLER ? 2 :
+            type==D3D_SIT_TEXTURE || type==D3D_SIT_STRUCTURED || type==D3D_SIT_BYTEADDRESS ? 1 : 3;
+    };
+    const auto present=[&](int kind,UINT slot) {
+        for(const auto& b:bindings)if(group(b.Type)==kind && slot>=b.BindPoint && slot-b.BindPoint<b.BindCount)return true;
+        return false;
+    };
+    // D3D10_SB_RESOURCE_DIMENSION -> D3D_SRV_DIMENSION (buffers 1/11/12 are BUFFER).
+    constexpr D3D_SRV_DIMENSION dimensions[]{D3D_SRV_DIMENSION_UNKNOWN,D3D_SRV_DIMENSION_BUFFER,D3D_SRV_DIMENSION_TEXTURE1D,
+        D3D_SRV_DIMENSION_TEXTURE2D,D3D_SRV_DIMENSION_TEXTURE2DMS,D3D_SRV_DIMENSION_TEXTURE3D,D3D_SRV_DIMENSION_TEXTURECUBE,
+        D3D_SRV_DIMENSION_TEXTURE1DARRAY,D3D_SRV_DIMENSION_TEXTURE2DARRAY,D3D_SRV_DIMENSION_TEXTURE2DMSARRAY,
+        D3D_SRV_DIMENSION_TEXTURECUBEARRAY,D3D_SRV_DIMENSION_BUFFER,D3D_SRV_DIMENSION_BUFFER};
+    bool added=false;
+    for(UINT i=0;i<container[7];++i) {
+        const SIZE_T offset=container[8+i];if(offset%4 || offset>code.size()-8)return E_INVALIDARG;
+        const auto kind=container[offset/4],size=container[offset/4+1];
+        if(kind!=0x52444853 && kind!=0x58454853)continue;
+        if(size%4 || size<8 || size>code.size()-offset-8)return E_INVALIDARG;
+        const std::span<const std::uint32_t> words(container.data()+offset/4+2,size/4);
+        if(words[1]>words.size())return E_INVALIDARG;
+        for(SIZE_T at=2;at<words[1];) {
+            const auto token=words[at],op=token&0x7ff;
+            const SIZE_T length=op==53 ? (at+1<words.size() ? words[at+1] : 0) : (token>>24)&127;
+            if(!length || length>words[1]-at)return E_INVALIDARG;
+            D3D11_SHADER_INPUT_BIND_DESC binding{};int group_kind=-1;
+            switch(op) {
+            case 89: binding.Type=D3D_SIT_CBUFFER;group_kind=0;break;
+            case 88: binding.Type=D3D_SIT_TEXTURE;group_kind=1;break;
+            case 161: binding.Type=D3D_SIT_BYTEADDRESS;group_kind=1;break;
+            case 162: binding.Type=D3D_SIT_STRUCTURED;group_kind=1;break;
+            case 90: binding.Type=D3D_SIT_SAMPLER;group_kind=2;break;
+            case 156: binding.Type=D3D_SIT_UAV_RWTYPED;group_kind=3;break;
+            case 157: binding.Type=D3D_SIT_UAV_RWBYTEADDRESS;group_kind=3;break;
+            case 158: binding.Type=D3D_SIT_UAV_RWSTRUCTURED;group_kind=3;break;
+            default: break;
+            }
+            if(group_kind>=0) {
+                if(length<2)return E_INVALIDARG;
+                SIZE_T cursor=at+1;auto operand_token=words[cursor++];auto extension=operand_token;
+                while(extension&0x80000000u){if(cursor>=at+length)return E_INVALIDARG;extension=words[cursor++];}
+                const unsigned indices=(operand_token>>20)&3;
+                if(indices==3)return DXGI_ERROR_UNSUPPORTED; // SM5.1 ranges carry space and bounds.
+                if(!indices || ((operand_token>>22)&7) || cursor+indices>at+length)return E_INVALIDARG;
+                binding.BindPoint=words[cursor];binding.BindCount=1;cursor+=indices;
+                const UINT resource=(token>>11)&31;
+                binding.Dimension=resource<std::size(dimensions) ? dimensions[resource] : D3D_SRV_DIMENSION_UNKNOWN;
+                if(op==161 || op==162 || op==157 || op==158)binding.Dimension=D3D_SRV_DIMENSION_BUFFER;
+                if((op==88 || op==156) && cursor<at+length)binding.ReturnType=D3D_RESOURCE_RETURN_TYPE(words[cursor]&15);
+                if((op==162 || op==158) && cursor<at+length)binding.NumSamples=words[cursor]; // Reflection reports the stride here.
+                if(op==88 && (resource==4 || resource==9))binding.NumSamples=(token>>16)&127;
+                if(op!=89 && op!=90 && binding.Dimension==D3D_SRV_DIMENSION_UNKNOWN)return E_INVALIDARG;
+                if(!present(group_kind,binding.BindPoint)){bindings.push_back(binding);added=true;}
+            }
+            at+=length;
+        }
+    }
+    return added ? S_OK : S_FALSE;
+}
 }

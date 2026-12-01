@@ -5,8 +5,11 @@
 #include <memory>
 #include <array>
 #include <span>
+#include <atomic>
 
 namespace xboxone::era {
+// Publish tracked GPU writes before host-side CPU I/O; preserve CPU/GPU exclusion.
+HRESULT prepare_title_cpu_access(const void* address,std::size_t bytes,bool write);
 // ACP heaps retain registered CPU backing until their session ends.
 HRESULT pin_title_audio_memory(void* address, std::size_t bytes);
 void unpin_title_audio_memory(void* address);
@@ -24,9 +27,11 @@ struct TitleTextureSampleOffsets {
     UINT element_bytes=8;
     bool depth_stencil=true;
 };
+struct TitleTextureRange {std::size_t offset=0,size=0;};
 struct TitleTextureLayout {
     std::size_t bytes = 0, alignment = 0;
     bool demand_coherence = false; // Provider is retained and supports publication through a private canonical image.
+    bool streaming = false; // Placement SRVs use the reference's contiguous resident-mip tail.
     UINT tile_mode = UINT_MAX;
     D3D12_RESOURCE_DESC resource_desc{};
     std::array<UINT32, 8> guest_descriptor{}; // Produced by the pinned XG revision, before memory binding.
@@ -40,6 +45,8 @@ struct TitleTextureLayout {
     // S_FALSE keeps the CPU reference path for other layouts/revisions.
     HRESULT (*offsets)(void* context,const UINT32** values,std::size_t* count) = nullptr;
     HRESULT (*sample_offsets)(void* context,TitleTextureSampleOffsets* out) = nullptr;
+    // Conservative original-provider byte bounds for one subresource; required for partial residency.
+    HRESULT (*subresource_range)(void* context,UINT subresource,TitleTextureRange* out) = nullptr;
 };
 HRESULT create_xg_texture_layout(UINT width, UINT height, UINT mips, UINT arrays, DXGI_FORMAT format,
                                  UINT tile_mode, TitleTextureLayout& out, UINT bind_flags = 0, UINT samples = 1);
@@ -68,8 +75,22 @@ HRESULT map_title_esram(UINT flags, void* address, UINT pages, const UINT* page_
 HRESULT acquire_title_gpu_buffer(void* address, std::size_t size, ID3D12Device* device, TitleGpuResource& out,
                                  D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE, bool aligned = false);
 HRESULT acquire_title_gpu_texture(void* address, const TitleTextureLayout& layout, ID3D12Device* device, TitleGpuResource& out);
+HRESULT title_gpu_texture_first_resident_mip(const TitleGpuResource& texture,UINT& first_mip);
 // Query the existing ownership registry, including distinct virtual views of ESRAM.
 HRESULT title_gpu_resources_overlap(const TitleGpuResource& first,const TitleGpuResource& second,bool& overlap);
+// A batch stays inside the existing recording interval. CPU observers request its submission;
+// the recording thread drains it before entering a blocking CPU operation.
+// The flag and notification context stay alive until submission/completion clears the request.
+// notify only wakes the consumer; it must not wait for GPU work or queue capacity.
+void set_title_gpu_batch_drain(void(*drain)(void*),void* context);
+void drain_title_gpu_batch();
+HRESULT set_title_gpu_batch_request(TitleGpuResource& resource,std::atomic<bool>* request,void(*notify)(void*)=nullptr,void* context=nullptr);
+// Recorder-only immutable copy, with existing CPU ownership when the source is idle,
+// or current canonical input of this thread's read-only batch. S_FALSE requires
+// normal drain/map synchronization; this never grants a guest CPU map.
+HRESULT copy_title_gpu_batch_input(TitleGpuResource& resource,std::size_t offset,std::size_t bytes,void* destination);
+HRESULT can_begin_title_gpu_resource(TitleGpuResource& resource,ID3D12GraphicsCommandList* list,
+                                     D3D12_RESOURCE_STATES state,ID3D12CommandQueue* queue,UINT first_mip=0);
 // Aligned bindings retain storage; GPU use remains explicit. Tracked graphics
 // mappings keep native contents resident and publish canonical bytes on CPU
 // access or incompatible alias use. Completion still requires the real fence.
@@ -77,12 +98,19 @@ HRESULT title_gpu_resources_overlap(const TitleGpuResource& first,const TitleGpu
 // Return the representation to the state passed to begin before calling end.
 // read_only promises no writes or write-state transitions within this interval;
 // it skips redundant writeback, but retains exclusion and fence retirement.
-HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state,bool read_only=false,ID3D12CommandQueue* ordered_queue=nullptr);
+// cache_input validates read-only native contents against bounded cached CPU bytes.
+// Reuse across submissions requires actual publication; GPU writes invalidate the proof.
+HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state,bool read_only=false,ID3D12CommandQueue* ordered_queue=nullptr,bool cache_input=true,UINT64* uploaded_bytes=nullptr);
 HRESULT end_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandList* list);
 // discard_contents requires a full overwrite: every aspect/subresource for COPY_DEST/RESOLVE_DEST,
 // or every aspect of a single-subresource texture for render/depth clears.
+// first_mip restricts a read-only interval to resident mips in every array slice.
+// Lowering it revalidates required pages before expanding the coherent image.
 HRESULT begin_title_gpu_texture(TitleGpuResource& texture, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state,bool discard_contents=false,
-                                const D3D12_SUBRESOURCE_DATA* first_subresource=nullptr,bool read_only=false,ID3D12CommandQueue* ordered_queue=nullptr);
+                                const D3D12_SUBRESOURCE_DATA* first_subresource=nullptr,bool read_only=false,ID3D12CommandQueue* ordered_queue=nullptr,UINT first_mip=0);
+// Reference 1401bdea0: view-local states share the active ownership interval.
+// end restores the uniform state before canonical publication and fence retirement.
+HRESULT transition_title_gpu_texture_subresource(TitleGpuResource& texture,ID3D12GraphicsCommandList* list,UINT subresource,D3D12_RESOURCE_STATES state);
 HRESULT end_title_gpu_texture(TitleGpuResource& texture, ID3D12GraphicsCommandList* list);
 // Publish guest completion only after S_OK. For tracked mappings, protected CPU
 // reads/writes retire the canonical image before the faulting access resumes.
@@ -94,7 +122,8 @@ HRESULT complete_title_gpu_resource(TitleGpuResource& buffer, ID3D12Fence* fence
 // CPU maps share the canonical bytes and exclude GPU access to the parent.
 // E_PENDING means a GPU interval still needs its completion fence. Blocking maps
 // wait for another submission thread's retirement, with the normal 5 s deadline.
-HRESULT map_title_gpu_resource(TitleGpuResource& buffer, void** address, bool wait=false);
+// write=false publishes preceding GPU writes without invalidating unchanged native contents.
+HRESULT map_title_gpu_resource(TitleGpuResource& buffer, void** address, bool wait=false,bool write=true);
 HRESULT unmap_title_gpu_resource(TitleGpuResource& buffer);
 // E_PENDING preserves the pin; a logical retained_owner may hand off to an existing queued lease.
 HRESULT release_title_gpu_resource(TitleGpuResource& buffer, ID3D12Fence* fence, UINT64 value,bool retained_owner=false);

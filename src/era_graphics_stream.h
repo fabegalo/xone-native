@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <deque>
 #include <future>
+#include <functional>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -14,7 +15,7 @@ namespace xboxone::era {
 // Reference 1401bf790/1401bf9e0/1401c11c0: publish, consume in order, drain before destruction.
 class GraphicsCallStream {
 public:
-    GraphicsCallStream():worker_([this] {run();}) {}
+    explicit GraphicsCallStream(std::function<void()> drain={}):drain_(std::move(drain)),worker_([this] {run();}) {}
     GraphicsCallStream(const GraphicsCallStream&)=delete;
     GraphicsCallStream& operator=(const GraphicsCallStream&)=delete;
     ~GraphicsCallStream() {
@@ -26,6 +27,11 @@ public:
         worker_.join();
     }
     bool on_worker() const {return std::this_thread::get_id()==worker_.get_id();}
+    // CPU observers wake the existing consumer without waiting for queue space.
+    void request_drain() {
+        {std::lock_guard lock(mutex_);drain_requested_=true;}
+        ready_.notify_one();
+    }
     template<class F> auto submit(F&& operation) -> std::future<std::invoke_result_t<F>> {
         using Result=std::invoke_result_t<F>;
         std::packaged_task<Result()> task(std::forward<F>(operation));
@@ -48,20 +54,25 @@ private:
     void run() {
         for(;;) {
             std::packaged_task<void()> call;
+            bool drain=false,done=false;
             {
                 std::unique_lock lock(mutex_);
-                ready_.wait(lock,[this] {return closing_ || !calls_.empty();});
-                if(calls_.empty())return;
-                call=std::move(calls_.front());calls_.pop_front();
+                ready_.wait(lock,[this] {return closing_ || drain_requested_ || !calls_.empty();});
+                if(drain_requested_) {drain_requested_=false;drain=true;}
+                else if(!calls_.empty()) {call=std::move(calls_.front());calls_.pop_front();}
+                else {drain=true;done=true;}
             }
             space_.notify_one();
-            call();
+            if(drain) {if(drain_)drain_();if(done)return;}
+            else call();
         }
     }
     std::mutex mutex_;
     std::condition_variable ready_,space_;
     std::deque<std::packaged_task<void()>> calls_;
     bool closing_=false;
+    bool drain_requested_=false;
+    std::function<void()> drain_;
     std::thread worker_;
 };
 }

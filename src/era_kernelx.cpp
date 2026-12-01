@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <climits>
 #include <iterator>
 #include <map>
@@ -66,15 +67,32 @@ std::atomic<HMODULE> title_module{nullptr};
 std::mutex storage_mutex;
 std::recursive_mutex memory_mutex;
 std::condition_variable_any memory_changed;
+thread_local void(*batch_drain)(void*)=nullptr;
+thread_local void* batch_context=nullptr;
+void drain_current_gpu_batch() {if(batch_drain)batch_drain(batch_context);}
 using WatchKey = std::pair<std::uintptr_t,SIZE_T>;
 struct WatchedPage;
+struct BufferInputProof {
+    std::vector<BYTE> bytes;
+    ID3D12Device* device=nullptr; // Identity only; the cache never retains a device.
+    bool published=false;
+};
 struct GpuWindow {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     unsigned owners = 0;
     TitleGpuResource* active = nullptr;
+    std::atomic<bool>* batch_request=nullptr;
+    void(*batch_notify)(void*)=nullptr;
+    void* batch_notify_context=nullptr;
+    void request_batch() const {
+        if(batch_request && !batch_request->exchange(true) && batch_notify)batch_notify(batch_notify_context);
+    }
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> recording_uploads;
+    std::weak_ptr<BufferInputProof> input_proof; // Eviction only loses an optimization, never native ownership.
     TitleGpuResource* cpu = nullptr;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+    std::vector<D3D12_RESOURCE_STATES> subresource_states;
     bool copied_back = false;
     bool read_only = false;
     bool preparing = false, completing = false;
@@ -95,6 +113,10 @@ struct GpuWindow {
     bool gpu_layout_active = false, gpu_layout_refused = false;
     std::array<bool, 512> physical_pages{};
     bool tracked = false, resident = false, pending_cpu = false, reuse = false;
+    bool sealed = false, sealed_noaccess = false; // Aggregate invalidated by any watched-page protection change.
+    UINT first_mip=0; // Lowest mip covered by the tracked resident image.
+    UINT resident_mip=0;
+    UINT64 resident_generation=UINT64_MAX;
     // The resident image was written by the GPU; its publication stores expanded HTILE, so
     // decoding it with or without the depth block yields the same image.
     bool htile_neutral = false;
@@ -133,6 +155,7 @@ struct CoherenceReadback {
 };
 struct GpuBacking {
     SIZE_T size;
+    UINT64 residency_generation=0; // Commit, decommit or ESRAM remap invalidates the resident-mip cache.
     DWORD guest_protection = 0;
     bool retiring = false;
     UINT esram_page = UINT_MAX;
@@ -167,15 +190,19 @@ struct TitleRegion : GpuBacking {
 };
 std::map<std::uintptr_t, TitleRegion> title_regions;
 constexpr SIZE_T esram_page_bytes = 65536, esram_bytes = 32u << 20;
-struct PhysicalGate { TitleGpuResource* gpu = nullptr; TitleGpuResource* cpu = nullptr; DWORD gpu_thread = 0; };
+struct PhysicalGate {
+    TitleGpuResource* gpu = nullptr; TitleGpuResource* cpu = nullptr; DWORD gpu_thread = 0;
+    std::vector<TitleGpuResource*> readers; // Read-only co-owners in gpu's list; gpu stays set while any remain.
+};
 struct EsramPool {
     Microsoft::WRL::Wrappers::FileHandle mapping;
     std::array<PhysicalGate, 512> pages{};
 } esram;
 HRESULT reset_gpu_tracking(std::uintptr_t start=0,SIZE_T size=SIZE_MAX);
 HRESULT reset_esram_tracking(const std::vector<UINT>& pages);
-HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait=true);
+HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait=true,bool drain_batch=true);
 HRESULT flush_gpu_window(GpuWindow& window,const char* reason="retire");
+HRESULT drain_pending_gpu_range(std::uintptr_t start,SIZE_T size);
 void detach_gpu_tracking(GpuWindow& window);
 void forget_tracked_addresses(std::uintptr_t start,SIZE_T size);
 constexpr UINT64 title_budget = 0x140000000ull;
@@ -432,6 +459,14 @@ LPVOID WINAPI era_VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD pr
     const bool graphics_commit = address && type == (mem_graphics | MEM_LARGE_PAGES | MEM_COMMIT) &&
         !(reinterpret_cast<std::uintptr_t>(address) & 65535) &&
         (protection == PAGE_READWRITE || protection == (PAGE_READWRITE | 0x10000));
+    // Combined graphics reserve+commit is the Win32 two-step on one 64 KiB-aligned reservation.
+    if (graphics && size && (type & ~(mem_graphics | MEM_LARGE_PAGES)) == (MEM_RESERVE | MEM_COMMIT) && (type & MEM_LARGE_PAGES)) {
+        void* reserved = era_VirtualAlloc(address, size, type & ~MEM_COMMIT, protection);
+        if (reserved && !era_VirtualAlloc(reserved, size, mem_graphics | MEM_LARGE_PAGES | MEM_COMMIT, protection)) {
+            const DWORD error = GetLastError(); era_VirtualFree(reserved, 0, MEM_RELEASE); SetLastError(error); return nullptr;
+        }
+        return reserved;
+    }
     if (!size || (!graphics_reserve && !graphics_commit && (type & ~(supported | mem_title)))) {
         memory_error(address, size, type, protection, ERROR_NOT_SUPPORTED); return nullptr;
     }
@@ -492,6 +527,7 @@ LPVOID WINAPI era_VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD pr
                 if (!result) return fail();
                 region->second.physical_bytes += size;
                 title_committed += size;
+                ++region->second.residency_generation;
                 return result;
             } catch (const std::bad_alloc&) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         }
@@ -542,24 +578,36 @@ LPVOID WINAPI era_VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD pr
         }
     }
     if (result) {
-        if (ordinary) ordinary->physical_bytes += extra;
+        if (ordinary) {ordinary->physical_bytes += extra;++ordinary->residency_generation;}
         title_committed += extra;
     }
     return result;
 }
 
 BOOL WINAPI era_VirtualFree(LPVOID address, SIZE_T size, DWORD type) {
+    drain_current_gpu_batch();
+    if(type==MEM_DECOMMIT) {
+        const auto drained=drain_pending_gpu_range(reinterpret_cast<std::uintptr_t>(address),size);
+        if(FAILED(drained)){SetLastError(HRESULT_CODE(drained));return FALSE;}
+    }
     std::lock_guard lock(memory_mutex);
     const auto at = reinterpret_cast<std::uintptr_t>(address);
     auto region = title_regions.upper_bound(at);
     if (region == title_regions.begin()) { SetLastError(ERROR_INVALID_ADDRESS); return FALSE; }
     --region;
-    if (region->second.gpu_pins || region->second.xmem) { SetLastError(ERROR_BUSY); return FALSE; }
+    const bool graphics_decommit=type==MEM_DECOMMIT && region->second.graphics;
+    if ((region->second.gpu_pins && !graphics_decommit) || region->second.xmem) { SetLastError(ERROR_BUSY); return FALSE; }
     const auto offset = at - region->first;
     if ((type == MEM_RELEASE && (offset || size)) ||
         (type == MEM_DECOMMIT && (offset >= region->second.size || size > region->second.size - offset)) ||
         (type != MEM_RELEASE && type != MEM_DECOMMIT)) {
         SetLastError(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    if(graphics_decommit)for(const auto& [range,window]:region->second.engaged_windows()) {
+        if(offset<range.first+range.second && range.first<offset+size &&
+            (window->active || window->cpu || window->preparing || window->completing)) {
+            SetLastError(ERROR_BUSY);return FALSE;
+        }
     }
     if (!region->second.commits.empty()) {
         auto& commits = region->second.commits;
@@ -568,6 +616,7 @@ BOOL WINAPI era_VirtualFree(LPVOID address, SIZE_T size, DWORD type) {
             if (commit == commits.end() || commit->second.size != size) { SetLastError(ERROR_NOT_SUPPORTED); return FALSE; }
             if (commit->second.gpu_pins) { SetLastError(ERROR_BUSY); return FALSE; }
             if (!unmap_graphics_backing(at, commit->second)) return FALSE;
+            ++region->second.residency_generation;
             if (commit->second.esram_page == UINT_MAX) {
                 region->second.physical_bytes -= commit->second.size;
                 title_committed -= commit->second.size;
@@ -580,6 +629,7 @@ BOOL WINAPI era_VirtualFree(LPVOID address, SIZE_T size, DWORD type) {
         while (!commits.empty()) {
             auto commit = commits.begin();
             if (!unmap_graphics_backing(commit->first, commit->second)) return FALSE;
+            ++region->second.residency_generation;
             if (commit->second.esram_page == UINT_MAX) {
                 region->second.physical_bytes -= commit->second.size;
                 title_committed -= commit->second.size;
@@ -600,6 +650,7 @@ BOOL WINAPI era_VirtualFree(LPVOID address, SIZE_T size, DWORD type) {
     if (ok) {
         title_committed -= released;
         region->second.physical_bytes -= released;
+        ++region->second.residency_generation;
     }
     if (ok && type == MEM_RELEASE) {forget_tracked_addresses(region->first,region->second.size);title_regions.erase(region);}
     return ok;
@@ -930,7 +981,14 @@ HMODULE WINAPI era_GetModuleHandleW(LPCWSTR name) {
 
 } // namespace
 
+HRESULT prepare_title_cpu_access(const void* address,std::size_t bytes,bool write) {
+    drain_current_gpu_batch();
+    return cpu_memory_access(address,bytes,write);
+}
+void set_title_gpu_batch_drain(void(*drain)(void*),void* context) {batch_drain=drain;batch_context=context;}
+
 HRESULT map_title_esram(UINT flags, void* address, UINT pages, const UINT* page_list) {
+    drain_current_gpu_batch();
     const SIZE_T unit = flags == 1 ? esram_page_bytes : flags == 2 ? SIZE_T{4} << 20 : 0;
     if (!unit || !address || !pages || pages > esram_bytes / unit || reinterpret_cast<std::uintptr_t>(address) % unit)
         return E_INVALIDARG;
@@ -959,6 +1017,7 @@ HRESULT map_title_esram(UINT flags, void* address, UINT pages, const UINT* page_
             for (const auto& [range, window] : region->second.windows)
                 if ((window.active || window.cpu) && at - region->first < range.first + range.second &&
                     range.first < at - region->first + bytes) {
+                    window.request_batch();
                     waitable = !window.cpu && window.active_thread != GetCurrentThreadId();
                     return HRESULT_FROM_WIN32(ERROR_BUSY);
                 }
@@ -979,6 +1038,9 @@ HRESULT map_title_esram(UINT flags, void* address, UINT pages, const UINT* page_
                 const UINT after = page_list ? UINT((SIZE_T(input[offset / unit]) * unit + offset % unit) / esram_page_bytes) : UINT_MAX;
                 for (const UINT physical : {before, after})
                     if (physical != UINT_MAX && (esram.pages[physical].gpu || esram.pages[physical].cpu)) {
+                        const auto* gpu=esram.pages[physical].gpu;
+                        auto* owner=gpu ? static_cast<GpuWindow*>(gpu->representation):nullptr;
+                        if(owner)owner->request_batch();
                         waitable = !esram.pages[physical].cpu && esram.pages[physical].gpu_thread != GetCurrentThreadId();
                         return HRESULT_FROM_WIN32(ERROR_BUSY);
                     }
@@ -1060,6 +1122,7 @@ HRESULT map_title_esram(UINT flags, void* address, UINT pages, const UINT* page_
                 commit.esram_page = change.after; commit.guest_protection = PAGE_READWRITE;
             }
         }
+        if(!changes.empty())++region->second.residency_generation;
         return S_OK;
     } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
 }
@@ -1067,8 +1130,8 @@ HRESULT map_title_esram(UINT flags, void* address, UINT pages, const UINT* page_
 // Reference 14056ada0: reuse a live native description bound to the same pinned range.
 static bool same_texture_description(const TitleTextureLayout& a,const TitleTextureLayout& b) {
     if(!a.context || !b.context || a.bytes!=b.bytes || a.alignment!=b.alignment ||
-        a.tile_mode!=b.tile_mode || a.demand_coherence!=b.demand_coherence || a.copy!=b.copy ||
-        a.offsets!=b.offsets || a.sample_offsets!=b.sample_offsets ||
+        a.tile_mode!=b.tile_mode || a.demand_coherence!=b.demand_coherence || a.streaming!=b.streaming || a.copy!=b.copy ||
+        a.offsets!=b.offsets || a.sample_offsets!=b.sample_offsets || a.subresource_range!=b.subresource_range ||
         a.guest_descriptor!=b.guest_descriptor || a.stencil_descriptor!=b.stencil_descriptor)return false;
     const auto& x=a.resource_desc;const auto& y=b.resource_desc;
     return x.Dimension==y.Dimension && x.Alignment==y.Alignment && x.Width==y.Width && x.Height==y.Height &&
@@ -1084,6 +1147,25 @@ static bool same_texture_storage(const TitleTextureLayout& a,const TitleTextureL
 
 // Buffer uploads and native buffers of retired windows; titles recreate transient buffers every frame.
 // Buffer windows refresh native contents on every claim, so a recycled resource carries no state.
+// Reference 1401bdb60 retains native buffer contents across ordered submissions.
+// Validate them against ordinary CPU memory, never a write-combined upload heap.
+std::vector<std::shared_ptr<BufferInputProof>> input_proofs;SIZE_T input_proof_bytes=0;
+void touch_input_proof(const std::shared_ptr<BufferInputProof>& proof) {
+    const auto at=std::find(input_proofs.begin(),input_proofs.end(),proof);
+    if(at!=input_proofs.end())input_proofs.erase(at);
+    else input_proof_bytes+=proof->bytes.size();
+    input_proofs.push_back(proof);
+}
+std::shared_ptr<BufferInputProof> capture_input_proof(ID3D12Device* device,const void* source,SIZE_T bytes) {
+    if(bytes>(32u<<20))return {};
+    // Bounded across every buffer/device; expired weak proofs simply upload again.
+    while(!input_proofs.empty() && (input_proofs.size()>=256 || input_proof_bytes+bytes>(64u<<20))) {
+        input_proof_bytes-=input_proofs.front()->bytes.size();input_proofs.erase(input_proofs.begin());
+    }
+    auto proof=std::make_shared<BufferInputProof>();proof->device=device;
+    proof->bytes.assign(static_cast<const BYTE*>(source),static_cast<const BYTE*>(source)+bytes);
+    touch_input_proof(proof);return proof;
+}
 std::multimap<UINT64,GpuWindow::SpareUpload> upload_pool; UINT64 upload_pool_bytes=0;
 std::multimap<std::pair<UINT64,UINT>,GpuWindow::SpareUpload> buffer_pool; UINT64 buffer_pool_bytes=0;
 // shortcut: each pool keeps at most 64 MiB, evicting its largest entries first; deeper transient sets allocate.
@@ -1120,6 +1202,10 @@ void forget_title_gpu_pools(ID3D12Device* device) {
         }
     };
     forget(upload_pool,upload_pool_bytes);forget(buffer_pool,buffer_pool_bytes);
+    for(auto at=input_proofs.begin();at!=input_proofs.end();) {
+        if((*at)->device!=device){++at;continue;}
+        input_proof_bytes-=(*at)->bytes.size();at=input_proofs.erase(at);
+    }
 }
 // Returns a retired buffer whose last queued use has completed on this device, or null.
 Microsoft::WRL::ComPtr<ID3D12Resource> take_pooled(auto& pool,UINT64& pool_bytes,const auto& key,ID3D12Device* device,UINT64 width) {
@@ -1154,10 +1240,16 @@ static HRESULT acquire_gpu_resource(void* address, std::size_t size, ID3D12Devic
             auto cursor = at;
             while (cursor < at + size) {
                 auto commit = found->second.commits.upper_bound(cursor);
-                if (commit == found->second.commits.begin()) return E_INVALIDARG;
+                // Textures may be placed over reserved pages committed later; every use
+                // still requires committed pages (physical_pages), as on a GPU page fault.
+                const auto next = commit == found->second.commits.end() ? at + size : (std::min)(at + size, commit->first);
+                if (commit == found->second.commits.begin() ||
+                    cursor - std::prev(commit)->first >= std::prev(commit)->second.size) {
+                    if (!texture) return E_INVALIDARG;
+                    cursor = next; continue;
+                }
                 --commit;
                 const auto inside = cursor - commit->first;
-                if (inside >= commit->second.size) return E_INVALIDARG;
                 if (commit->second.gpu_pins) return HRESULT_FROM_WIN32(ERROR_BUSY);
                 cursor += (std::min)(SIZE_T(at + size - cursor), commit->second.size - inside);
             }
@@ -1312,32 +1404,84 @@ GpuWindow* gpu_window(const TitleGpuResource& buffer, GpuBacking* backing) {
         if (&found->second == buffer.representation && found->second.resource.Get() == buffer.resource) return &found->second;
     return nullptr;
 }
-HRESULT physical_pages(const TitleGpuResource& buffer, std::array<bool, 512>& pages, bool reject_duplicates) {
+HRESULT physical_pages(const TitleGpuResource& buffer, std::array<bool, 512>& pages, bool reject_duplicates,std::span<const TitleTextureRange> access={},bool diagnose=true) {
     pages.fill(false);
     if (!buffer.composite) return S_OK;
     const auto base = reinterpret_cast<std::uintptr_t>(buffer.allocation);
     const auto region = title_regions.find(base);
     if (region == title_regions.end()) return E_INVALIDARG;
-    auto cursor = base + buffer.canonical_offset;
-    const auto end = cursor + buffer.size;
+    const TitleTextureRange whole{0,buffer.size};if(access.empty())access={&whole,1};
+    std::array<std::uintptr_t,512> page_source{};
+    for(const auto& span:access) {
+    if(!span.size || span.offset>buffer.size || span.size>buffer.size-span.offset)return E_INVALIDARG;
+    auto cursor = base + buffer.canonical_offset+span.offset;
+    const auto end = cursor + span.size;
     while (cursor < end) {
         auto commit = region->second.commits.upper_bound(cursor);
-        if (commit == region->second.commits.begin()) return E_INVALIDARG;
+        if (commit == region->second.commits.begin()) {
+            if(diagnose)std::fprintf(stderr,"xone-era: GPU physical gap at +0x%llX span=0x%llX next=0x%llX\n",UINT64(cursor-base),UINT64(buffer.size),
+                commit==region->second.commits.end() ? UINT64(region->second.size):UINT64(commit->first-base));
+            return E_INVALIDARG;
+        }
         --commit;
         const auto inside = cursor - commit->first;
-        if (inside >= commit->second.size) return E_INVALIDARG;
+        if (inside >= commit->second.size) {
+            const auto next=std::next(commit);
+            if(diagnose)std::fprintf(stderr,"xone-era: GPU physical gap at +0x%llX span=0x%llX previous_end=0x%llX next=0x%llX\n",UINT64(cursor-base),UINT64(buffer.size),
+                UINT64(commit->first-base+commit->second.size),next==region->second.commits.end() ? UINT64(region->second.size):UINT64(next->first-base));
+            return E_INVALIDARG;
+        }
         const UINT page = commit->second.esram_page;
         if (page != UINT_MAX) {
-            if (pages[page] && reject_duplicates) return DXGI_ERROR_UNSUPPORTED;
+            if (pages[page] && reject_duplicates && page_source[page]!=commit->first) return DXGI_ERROR_UNSUPPORTED;
             pages[page] = true;
+            page_source[page]=commit->first;
         }
         cursor += (std::min)(SIZE_T(end - cursor), commit->second.size - inside);
     }
+    }
     return S_OK;
+}
+HRESULT first_resident_mip(const TitleGpuResource& texture,UINT& first_mip) {
+    std::lock_guard lock(memory_mutex);
+    auto* backing=gpu_backing(texture);auto* window=gpu_window(texture,backing);
+    if(!window || backing->retiring || !window->texture.context)return E_INVALIDARG;
+    if(window->resident_generation==backing->residency_generation) {first_mip=window->resident_mip;return S_OK;}
+    const auto remember=[&](HRESULT hr) {
+        if(hr==S_OK){window->resident_mip=first_mip;window->resident_generation=backing->residency_generation;}
+        return hr;
+    };
+    const auto& layout=window->texture;const auto& desc=layout.resource_desc;
+    first_mip=0;
+    std::array<bool,512> pages{};
+    auto hr=physical_pages(texture,pages,true,{},false);
+    if(hr!=E_INVALIDARG)return remember(hr);
+    if(!layout.streaming || !layout.subresource_range || desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count!=1)
+        return E_INVALIDARG;
+    // Reference 140210050/14047bed0: all slices must have a contiguous resident tail.
+    first_mip=desc.MipLevels;
+    for(UINT mip=desc.MipLevels;mip--;) {
+        for(UINT slice=0;slice<desc.DepthOrArraySize;++slice) {
+            TitleTextureRange range;
+            hr=layout.subresource_range(layout.context.get(),slice*desc.MipLevels+mip,&range);
+            if(FAILED(hr))return hr;
+            hr=physical_pages(texture,pages,true,{&range,1},false);
+            if(hr==E_INVALIDARG)return remember(first_mip<desc.MipLevels ? S_OK:E_INVALIDARG);
+            if(FAILED(hr))return hr;
+        }
+        first_mip=mip;
+    }
+    return remember(S_OK);
 }
 void release_physical(GpuWindow& window, TitleGpuResource* owner, bool cpu) {
     for (UINT page = 0; page < window.physical_pages.size(); ++page) if (window.physical_pages[page]) {
-        auto*& gate = cpu ? esram.pages[page].cpu : esram.pages[page].gpu;
+        auto& physical = esram.pages[page];
+        auto*& gate = cpu ? physical.cpu : physical.gpu;
+        if (!cpu) {
+            auto& readers = physical.readers;
+            if (gate == owner && !readers.empty()) { gate = readers.back(); readers.pop_back(); continue; }
+            readers.erase(std::remove(readers.begin(), readers.end(), owner), readers.end());
+        }
         if (gate == owner) gate = nullptr;
     }
 }
@@ -1351,11 +1495,11 @@ HRESULT completed_fence(GpuBacking* backing, ID3D12Fence* fence, UINT64 value) {
     if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
     return completed < value ? E_PENDING : S_OK;
 }
-void gpu_transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+void gpu_transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after,UINT subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
     if (before == after) return;
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+    barrier.Transition = {resource, subresource, before, after};
     list->ResourceBarrier(1, &barrier);
 }
 struct WatchedPage {
@@ -1369,6 +1513,7 @@ std::map<std::uintptr_t,WatchKey> watched_virtual;
 std::uint64_t watched_protect_calls=0;
 HRESULT protect_watched(WatchedPage& page,DWORD protection) {
     if(page.protection==protection)return S_OK;
+    for(auto* window:page.windows)window->sealed=false;
     for(auto address:page.aliases) {
         DWORD before=0;
         ++watched_protect_calls;
@@ -1405,6 +1550,8 @@ HRESULT seal_watched(WatchedPage& page) {
     return protect_watched(page,sealed_protection(page));
 }
 HRESULT seal_tracked_window(GpuWindow& window) {
+    const bool noaccess=window.pending_cpu || (window.active && !window.read_only);
+    if(window.sealed && window.sealed_noaccess==noaccess)return S_OK;
     const DWORD last_error=GetLastError();
     static const bool timing=[] {wchar_t value[2]{};return GetEnvironmentVariableW(L"XONE_ERA_TIMING",value,2)==1 && value[0]==L'1';}();
     static unsigned observations=0;
@@ -1432,7 +1579,12 @@ HRESULT seal_tracked_window(GpuWindow& window) {
         i=end;
     }
     // Publish cached state only after every virtual alias has been protected.
-    for(auto* page:window.watch_pages)page->protection=SUCCEEDED(hr) ? sealed_protection(*page) : 0;
+    for(auto* page:window.watch_pages) {
+        const auto protection=SUCCEEDED(hr) ? sealed_protection(*page) : 0;
+        if(page->protection!=protection)for(auto* alias:page->windows)alias->sealed=false;
+        page->protection=protection;
+    }
+    window.sealed=SUCCEEDED(hr);window.sealed_noaccess=noaccess;
     if(timing && watched_protect_calls>before && window.watch_keys.size()>=4096 && observations<24) {
         ++observations;
         const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
@@ -1444,7 +1596,10 @@ HRESULT seal_tracked_window(GpuWindow& window) {
 HRESULT access_watched(WatchedPage& page,bool write,bool wait=true) {
     for(auto* window:page.windows) {
         const auto retired=wait_gpu_window(*window,wait);if(FAILED(retired))return retired;
-        if(window->active || window->preparing || window->completing) return E_PENDING;
+        if(window->active || window->preparing || window->completing) {
+            window->request_batch();
+            return E_PENDING;
+        }
         const HRESULT hr=flush_gpu_window(*window,write ? "cpu-write" : "cpu-read");if(FAILED(hr))return hr;
     }
     if(write) {
@@ -1475,7 +1630,10 @@ LONG CALLBACK gpu_memory_fault(EXCEPTION_POINTERS* exception) {
         const auto ready=[&] {
             const auto current=watched_virtual.find(address);if(current==watched_virtual.end() || !current->second.first)return true;
             for(auto* window:watched_physical.at(current->second).windows)
-                if(window->active || window->preparing || window->completing)return false;
+                if(window->active || window->preparing || window->completing) {
+                    window->request_batch();
+                    return false;
+                }
             return true;
         };
         if(!ready()) {
@@ -1493,7 +1651,7 @@ LONG CALLBACK gpu_memory_fault(EXCEPTION_POINTERS* exception) {
         return EXCEPTION_CONTINUE_EXECUTION;
     } catch(...) { return EXCEPTION_CONTINUE_SEARCH; }
 }
-HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window) try {
+HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,std::span<const TitleTextureRange> access) try {
     if(window.tracked)return S_OK;
     if(!window.texture.context || !window.texture.demand_coherence)return S_FALSE;
     const auto base=reinterpret_cast<std::uintptr_t>(resource.allocation);
@@ -1505,10 +1663,13 @@ HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window) tr
     };
     static Handler handler;
     if(!handler.token)return HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_MEMORY);
-    const auto start=base+resource.canonical_offset,end=start+resource.size;
+    const auto start=base+resource.canonical_offset;
+    const TitleTextureRange whole{0,resource.size};if(access.empty())access={&whole,1};
     window.tracked_resource=resource;
     window.tracked=true;
-    for(auto cursor=start;cursor<end;) {
+    for(const auto& requested:access) {
+    const auto end=start+requested.offset+requested.size;
+    for(auto cursor=start+requested.offset;cursor<end;) {
         auto commit=region->second.commits.upper_bound(cursor);if(commit==region->second.commits.begin()){detach_gpu_tracking(window);return E_INVALIDARG;}--commit;
         auto& backing=commit->second;
         const SIZE_T inside=cursor-commit->first;
@@ -1526,6 +1687,7 @@ HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window) tr
         for(auto page=cursor&~std::uintptr_t(4095);page<cursor+length;page+=4096) {
             const SIZE_T physical=esram_backing ? SIZE_T(backing.esram_page)*esram_page_bytes+page-commit->first : page-commit->first;
             const WatchKey key{reinterpret_cast<std::uintptr_t>(esram_backing ? static_cast<void*>(&esram) : static_cast<void*>(&backing)),physical};
+            if(access.size()>1 && std::find(window.watch_keys.begin(),window.watch_keys.end(),key)!=window.watch_keys.end())continue;
             // Commit boundaries are page-aligned; physical_pages already rejects repeated ESRAM pages.
             window.watch_keys.push_back(key);
             auto& watch=watched_physical[key];
@@ -1540,6 +1702,7 @@ HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window) tr
             const HRESULT hr=seal_watched(watch);if(FAILED(hr)){detach_gpu_tracking(window);return hr;}
         }
         cursor+=length;
+    }
     }
     for(const auto& key:window.watch_keys) {
         auto& page=watched_physical.at(key);window.watch_pages.push_back(&page);
@@ -1560,7 +1723,7 @@ void detach_gpu_tracking(GpuWindow& window) {
         } else if(FAILED(seal_watched(page)))__fastfail(FAST_FAIL_FATAL_APP_EXIT);
     }
     ++watch_generation;window.watch_pages.clear();window.alias_cache.clear();window.alias_generation=UINT64_MAX;
-    window.watch_aliases.clear();window.watch_keys.clear();window.segments.clear();window.tracked=false;window.resident=false;window.pending_cpu=false;window.superseded.clear();
+    window.watch_aliases.clear();window.watch_keys.clear();window.segments.clear();window.tracked=false;window.resident=false;window.pending_cpu=false;window.sealed=false;window.superseded.clear();
 }
 HRESULT reset_gpu_windows(const std::vector<GpuWindow*>& affected) {
     for(auto* window:affected)if(window->active || window->preparing || window->completing)return E_PENDING;
@@ -1598,16 +1761,50 @@ void forget_tracked_addresses(std::uintptr_t start,SIZE_T size) {
     for(auto entry=watched_virtual.lower_bound(start);entry!=watched_virtual.end() && entry->first-start<size;)
         entry=watched_virtual.erase(entry);
 }
-HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait) {
+HRESULT drain_pending_gpu_range(std::uintptr_t start,SIZE_T size) {
+    if(size>UINTPTR_MAX-start)return E_INVALIDARG;
+    std::unique_lock lock(memory_mutex);
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    for(;;) {
+        bool pending=false,own=false;
+        const auto request=[&](GpuWindow& window) {
+            if(!window.active || !window.batch_request)return;
+            window.request_batch();pending=true;own|=window.active_thread==GetCurrentThreadId();
+        };
+        auto region=title_regions.upper_bound(start);
+        if(region!=title_regions.begin()) {
+            --region;
+            for(auto& [range,window]:region->second.windows)
+                if(start<region->first+range.first+range.second && region->first+range.first<start+size)request(window);
+        }
+        for(auto page=watched_virtual.lower_bound(start&~std::uintptr_t(4095));page!=watched_virtual.end() && page->first<start+size;++page)
+            if(page->second.first)for(auto* window:watched_physical.at(page->second).windows)request(*window);
+        if(!pending)return S_OK;
+        if(own)return HRESULT_FROM_WIN32(ERROR_BUSY);
+        if(memory_changed.wait_until(lock,deadline)==std::cv_status::timeout)return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    }
+}
+HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait,bool drain_batch) {
     if(!size)return S_OK;
     const auto start=reinterpret_cast<std::uintptr_t>(address);if(size>UINTPTR_MAX-start)return E_INVALIDARG;
-    std::lock_guard lock(memory_mutex);
+    if(drain_batch)drain_current_gpu_batch();
+    std::unique_lock lock(memory_mutex);
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    for(;;) {
+    bool retry=false;
     auto current=watched_virtual.lower_bound(start&~std::uintptr_t(4095));
     for(;current!=watched_virtual.end() && current->first<start+size;++current) {
         if(!current->second.first)continue;
-        const auto hr=access_watched(watched_physical.at(current->second),write,wait);if(FAILED(hr))return hr;
+        auto& page=watched_physical.at(current->second);
+        const auto hr=access_watched(page,write,wait);
+        if(hr==E_PENDING && wait && std::any_of(page.windows.begin(),page.windows.end(),[](const auto* w){return w->batch_request && w->active_thread!=GetCurrentThreadId();})) {
+            retry=true;break;
+        }
+        if(FAILED(hr))return hr;
     }
-    return S_OK;
+    if(!retry)return S_OK;
+    if(memory_changed.wait_until(lock,deadline)==std::cv_status::timeout)return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    }
 }
 // Reference 1401ca160/14056ada0: ESRAM storage is keyed by description and ESRAM range, and
 // 140570490 keeps ESRAM GPU-resident, so distinct texture descriptions keep their own native
@@ -1643,8 +1840,8 @@ void publish_pending_gpu_window(GpuWindow& window) {
     window.pending_cpu=true;window.pending_sequence=++sequence;window.superseded.clear();window.htile_neutral=true;
     for(auto* alias:coherent_aliases(window))alias->resident=false;
 }
-HRESULT prepare_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,const TitleGpuClearState& clear,bool discard) {
-    const auto hr=initialize_gpu_tracking(resource,window);if(hr!=S_OK)return hr;
+HRESULT prepare_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,const TitleGpuClearState& clear,bool discard,std::span<const TitleTextureRange> access) {
+    const auto hr=initialize_gpu_tracking(resource,window,access);if(hr!=S_OK)return hr;
     for(auto* alias:coherent_aliases(window)) {
         static const bool timing=[] {wchar_t value[2]{};return GetEnvironmentVariableW(L"XONE_ERA_TIMING",value,2)==1 && value[0]==L'1';}();
         static std::atomic<UINT> observations{0};
@@ -1694,32 +1891,43 @@ void supersede_older_esram_images(GpuWindow& window) {
 }
 }
 
+static bool gpu_read_only(D3D12_RESOURCE_STATES state);
 static HRESULT claim_gpu_window(TitleGpuResource& buffer, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state,
-                                bool texture, GpuBacking*& backing, GpuWindow*& window,ID3D12CommandQueue* ordered_queue=nullptr) {
+                                bool texture, GpuBacking*& backing, GpuWindow*& window,ID3D12CommandQueue* ordered_queue=nullptr,std::span<const TitleTextureRange> access={},bool validate_only=false) {
     if (!list || list->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE) return E_INVALIDARG;
     if (list->GetType() == D3D12_COMMAND_LIST_TYPE_COPY && state != D3D12_RESOURCE_STATE_COMMON &&
         state != D3D12_RESOURCE_STATE_COPY_SOURCE && state != D3D12_RESOURCE_STATE_COPY_DEST) return DXGI_ERROR_UNSUPPORTED;
     backing = gpu_backing(buffer);
     window = gpu_window(buffer, backing);
-    if (!window || static_cast<bool>(window->texture.context) != texture) return E_INVALIDARG;
+    if (!window || static_cast<bool>(window->texture.context) != texture) {
+        std::fprintf(stderr,"xone-era: GPU claim invalid window allocation=%p offset=0x%llX bytes=0x%zX native=%p representation=%p backing=%p window=%p requested_texture=%u\n",
+            buffer.allocation,buffer.canonical_offset,buffer.size,buffer.resource,buffer.representation,backing,window,UINT(texture));
+        return E_INVALIDARG;
+    }
     if (texture && window->texture.resource_desc.SampleDesc.Count > 1 && list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
         return DXGI_ERROR_UNSUPPORTED;
     if(window->queued_fence && (!ordered_queue || window->ordered_queue.Get()!=ordered_queue || (texture && !window->tracked))) {
         const auto retired=wait_gpu_window(*window);if(FAILED(retired))return retired;
     }
-    if (backing->retiring) return E_INVALIDARG;
+    if (backing->retiring) {
+        std::fprintf(stderr,"xone-era: GPU claim retiring backing allocation=%p offset=0x%llX bytes=0x%zX pins=%u\n",
+            buffer.allocation,buffer.canonical_offset,buffer.size,backing->gpu_pins);
+        return E_INVALIDARG;
+    }
     Microsoft::WRL::ComPtr<IUnknown> device;
     HRESULT hr = list->GetDevice(IID_PPV_ARGS(&device));
     if (FAILED(hr)) return hr;
     if (device.Get() != backing->device.Get()) return DXGI_ERROR_INVALID_CALL;
     const auto busy=[&](const char* reason,SIZE_T offset,SIZE_T bytes,const GpuWindow* alias) {
         static std::atomic<UINT> observations{0};
-        if(observations.fetch_add(1)<64)std::fprintf(stderr,"xone-era: GPU claim busy reason=%s request=%p+0x%llX bytes=0x%llX native=%p list=%p owner_offset=0x%llX owner_bytes=0x%llX active=%p cpu=%u owner_native=%p owner_list=%p\n",
+        if(!validate_only && observations.fetch_add(1)<64)std::fprintf(stderr,"xone-era: GPU claim busy reason=%s request=%p+0x%llX bytes=0x%llX native=%p list=%p owner_offset=0x%llX owner_bytes=0x%llX active=%p cpu=%u owner_native=%p owner_list=%p\n",
             reason,buffer.allocation,UINT64(buffer.canonical_offset),UINT64(buffer.size),buffer.resource,list,UINT64(offset),UINT64(bytes),
             alias ? alias->active : nullptr,alias ? UINT(alias->cpu != nullptr) : 0,alias ? alias->resource.Get() : nullptr,alias ? alias->list.Get() : nullptr);
         return HRESULT_FROM_WIN32(ERROR_BUSY);
     };
-    for (const auto& [range, engaged_alias] : backing->engaged_windows()) {
+    const bool resume=window->batch_request && (!texture || window->tracked) &&
+        window->active==&buffer && window->list.Get()==list && window->copied_back;
+    if(!resume)for (const auto& [range, engaged_alias] : backing->engaged_windows()) {
         const auto& alias=*engaged_alias;
         // Tracked textures seal whole 4-KiB pages; independent CPU ranges remain usable.
         const bool tracked_pages=texture && window->texture.demand_coherence && buffer.composite;
@@ -1745,22 +1953,114 @@ static HRESULT claim_gpu_window(TitleGpuResource& buffer, ID3D12GraphicsCommandL
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_RENDER_TARGET |
         D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ |
         D3D12_RESOURCE_STATE_RESOLVE_SOURCE | D3D12_RESOURCE_STATE_RESOLVE_DEST))) return DXGI_ERROR_UNSUPPORTED;
-    hr = physical_pages(buffer, window->physical_pages, true);
-    if (FAILED(hr)) return hr;
+    if(resume) {
+        if(validate_only)return S_OK;
+        window->state=state;window->copied_back=false;window->subresource_states.clear();
+        return S_FALSE;
+    }
+    hr = physical_pages(buffer, window->physical_pages, true,access);
+    if (FAILED(hr)) {
+        std::fprintf(stderr,"xone-era: GPU claim physical pages failed 0x%08lX allocation=%p offset=0x%llX bytes=0x%zX composite=%u\n",
+            hr,buffer.allocation,buffer.canonical_offset,buffer.size,UINT(buffer.composite));
+        return hr;
+    }
+    // Reads of aliased ESRAM pages in one list may overlap: neither publishes bytes back.
+    const auto shared_read=[&](UINT page) {
+        const auto* owner=esram.pages[page].gpu;
+        const auto* other=owner && !esram.pages[page].cpu ? static_cast<const GpuWindow*>(owner->representation) : nullptr;
+        return other && other->active==owner && other->list.Get()==list && gpu_read_only(other->state) && gpu_read_only(state);
+    };
     for (UINT page = 0; page < window->physical_pages.size(); ++page)
-        if (window->physical_pages[page] && (esram.pages[page].gpu || esram.pages[page].cpu)) {
-            std::fprintf(stderr,"xone-era: ESRAM claim busy page=%u request=%p owner=%p cpu=%u\n",page,&buffer,esram.pages[page].gpu,UINT(esram.pages[page].cpu != nullptr));
+        if (window->physical_pages[page] && (esram.pages[page].gpu || esram.pages[page].cpu) && !shared_read(page)) {
+            const auto* owner=esram.pages[page].gpu;const auto* owner_window=owner ? static_cast<const GpuWindow*>(owner->representation) : nullptr;
+            const auto& owner_desc=owner_window ? owner_window->texture.resource_desc : D3D12_RESOURCE_DESC{};
+            if(!validate_only)std::fprintf(stderr,"xone-era: ESRAM claim busy page=%u request=%p state=0x%X bytes=0x%zX owner=%p cpu=%u owner_active=%u same_list=%u owner_state=0x%X owner_bytes=0x%zX owner_format=%u %llux%u request_format=%u %llux%u\n",
+                page,&buffer,UINT(state),buffer.size,owner,UINT(esram.pages[page].cpu != nullptr),UINT(owner_window && owner_window->active==owner),
+                UINT(owner_window && owner_window->list.Get()==list),owner_window ? UINT(owner_window->state) : 0u,owner ? owner->size : 0,
+                UINT(owner_desc.Format),UINT64(owner_desc.Width),owner_desc.Height,UINT(window->texture.resource_desc.Format),UINT64(window->texture.resource_desc.Width),window->texture.resource_desc.Height);
             return busy("ESRAM page",page,esram_page_bytes,nullptr);
         }
+    if(validate_only)return S_OK;
     for (UINT page = 0; page < window->physical_pages.size(); ++page)
-        if (window->physical_pages[page]) {esram.pages[page].gpu = &buffer;esram.pages[page].gpu_thread = GetCurrentThreadId();}
+        if (window->physical_pages[page]) {
+            if (esram.pages[page].gpu) {
+                try { esram.pages[page].readers.push_back(&buffer); }
+                catch (const std::bad_alloc&) { release_physical(*window, &buffer, false); return E_OUTOFMEMORY; }
+            } else {esram.pages[page].gpu = &buffer;esram.pages[page].gpu_thread = GetCurrentThreadId();}
+        }
     window->active = &buffer; window->list = list; window->state = state; window->copied_back = false;
+    window->subresource_states.clear();
     backing->engage(buffer.canonical_offset,buffer.size,window);
     window->active_thread=GetCurrentThreadId();
     return S_OK;
 }
 
-static HRESULT prepare_staged_buffer(GpuWindow& window,const void* canonical,SIZE_T bytes,bool snapshot=false) {
+void drain_title_gpu_batch() {drain_current_gpu_batch();}
+HRESULT set_title_gpu_batch_request(TitleGpuResource& resource,std::atomic<bool>* request,void(*notify)(void*),void* context) {
+    if(!request)return E_POINTER;
+    std::lock_guard lock(memory_mutex);auto* window=gpu_window(resource,gpu_backing(resource));
+    if(!window || window->active!=&resource)return E_INVALIDARG;
+    if(window->texture.context ? (!window->tracked && !window->read_only) : (!window->read_only || !window->upload_snapshot))return DXGI_ERROR_UNSUPPORTED;
+    window->batch_request=request;window->batch_notify=notify;window->batch_notify_context=context;return S_OK;
+}
+static HRESULT map_title_gpu_resource_impl(TitleGpuResource& buffer,void** address,bool wait,bool write,bool drain_batch);
+HRESULT copy_title_gpu_batch_input(TitleGpuResource& resource,std::size_t offset,std::size_t bytes,void* destination) {
+    if(!destination)return E_POINTER;
+    if(offset>resource.size || bytes>resource.size-offset)return E_INVALIDARG;
+    {
+        std::lock_guard lock(memory_mutex);auto* backing=gpu_backing(resource);auto* window=gpu_window(resource,backing);
+        if(!window || backing->retiring)return E_INVALIDARG;
+        if(window->texture.context || window->cpu)return S_FALSE;
+        if(window->active) {
+            if(window->active!=&resource || window->active_thread!=GetCurrentThreadId() ||
+                !window->batch_request || !window->read_only || !window->upload_snapshot)return S_FALSE;
+            // An immutable upload cannot author canonical bytes; a window copies current input.
+            std::memcpy(destination,static_cast<const BYTE*>(resource.allocation)+resource.canonical_offset+offset,bytes);
+            return S_OK;
+        }
+    }
+    // Take the existing CPU ownership path without draining unrelated draws. A conflict
+    // returns to the caller's normal drain/map path before any input is copied.
+    void* source=nullptr;
+    const auto mapped=map_title_gpu_resource_impl(resource,&source,false,false,false);
+    if(mapped==E_PENDING)return S_FALSE;
+    if(FAILED(mapped))return mapped;
+    std::memcpy(destination,static_cast<const BYTE*>(source)+offset,bytes);
+    return unmap_title_gpu_resource(resource);
+}
+static HRESULT validate_texture_batch_resume(const TitleGpuResource& resource,const GpuWindow* window,
+                                             D3D12_RESOURCE_STATES state,UINT first_mip,bool read_only) {
+    if(!window->batch_request || !window->texture.context)return S_OK;
+    if(window->active && window->texture.context && !window->tracked)return E_PENDING;
+    if(window->active && window->texture.context && (first_mip<window->first_mip ||
+        resource.clear.depth!=window->active_clear.depth || resource.clear.stencil!=window->active_clear.stencil ||
+        resource.clear.known!=window->active_clear.known))return E_PENDING;
+    if(window->active && window->texture.context && !window->htile_neutral) {
+        const bool bypass=(window->texture.resource_desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
+            read_only && !(state&D3D12_RESOURCE_STATE_DEPTH_READ);
+        if(bypass!=window->active_clear.bypass_htile)return E_PENDING;
+    }
+    return S_OK;
+}
+HRESULT can_begin_title_gpu_resource(TitleGpuResource& resource,ID3D12GraphicsCommandList* list,
+                                     D3D12_RESOURCE_STATES state,ID3D12CommandQueue* queue,UINT first_mip) {
+    std::lock_guard lock(memory_mutex);auto* window=gpu_window(resource,gpu_backing(resource));
+    if(!window)return E_INVALIDARG;
+    const auto resumed=validate_texture_batch_resume(resource,window,state,first_mip,gpu_read_only(state));
+    if(FAILED(resumed))return resumed;
+    std::vector<TitleTextureRange> access;
+    if(first_mip) {
+        const auto& d=window->texture.resource_desc;
+        if(!window->texture.subresource_range || first_mip>=d.MipLevels)return E_INVALIDARG;
+        for(UINT slice=0;slice<d.DepthOrArraySize;++slice)for(UINT mip=first_mip;mip<d.MipLevels;++mip) {
+            TitleTextureRange range;const auto hr=window->texture.subresource_range(window->texture.context.get(),slice*d.MipLevels+mip,&range);
+            if(FAILED(hr))return hr;access.push_back(range);
+        }
+    }
+    GpuBacking* backing=nullptr;
+    return claim_gpu_window(resource,list,state,window->texture.context!=nullptr,backing,window,queue,access,true);
+}
+static HRESULT prepare_staged_buffer(GpuWindow& window,const void* canonical,SIZE_T bytes,bool snapshot=false,bool cache_input=true) {
     if(!bytes || bytes>(1ull<<30))return DXGI_ERROR_UNSUPPORTED;
     Microsoft::WRL::ComPtr<ID3D12Device> device;
     auto hr=window.resource->GetDevice(IID_PPV_ARGS(&device));if(FAILED(hr))return hr;
@@ -1794,6 +2094,9 @@ static HRESULT prepare_staged_buffer(GpuWindow& window,const void* canonical,SIZ
         if(FAILED(hr))return hr;
     }
     window.staging_bytes=bytes;
+    window.input_proof.reset();
+    const auto proof=cache_input && snapshot ? capture_input_proof(device.Get(),canonical,bytes):nullptr;
+    if(proof) {window.input_proof=proof;canonical=proof->bytes.data();}
     void* mapped=nullptr;const D3D12_RANGE no_read{0,0};
     hr=window.upload->Map(0,&no_read,&mapped);if(FAILED(hr))return hr;
     std::memcpy(mapped,canonical,bytes);
@@ -1803,33 +2106,45 @@ static HRESULT prepare_staged_buffer(GpuWindow& window,const void* canonical,SIZ
 }
 
 static bool gpu_read_only(D3D12_RESOURCE_STATES state);
-HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state,bool read_only,ID3D12CommandQueue* ordered_queue) {
+HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state,bool read_only,ID3D12CommandQueue* ordered_queue,bool cache_input,UINT64* uploaded_bytes) {
+    if(uploaded_bytes)*uploaded_bytes=0;
     if(read_only && !gpu_read_only(state))return E_INVALIDARG;
     std::lock_guard lock(memory_mutex);
     GpuBacking* backing = nullptr; GpuWindow* window = nullptr;
+    if(auto* pending=gpu_window(buffer,gpu_backing(buffer));pending && pending->active && pending->batch_request && (!read_only || !pending->read_only))return E_PENDING;
     if(ordered_queue && !read_only) {
         if(auto* previous=gpu_window(buffer,gpu_backing(buffer))) {const auto retired=wait_gpu_window(*previous);if(FAILED(retired))return retired;}
     }
     const HRESULT hr = claim_gpu_window(buffer, list, state, false, backing, window,ordered_queue);
     if (FAILED(hr)) return hr;
+    const auto proof=window->input_proof.lock();
+    if(cache_input && ordered_queue && read_only && window->read_only && window->upload_snapshot && proof &&
+        (proof->published || hr==S_FALSE) && proof->bytes.size()==buffer.size &&
+        !std::memcmp(proof->bytes.data(),static_cast<BYTE*>(buffer.allocation)+buffer.canonical_offset,buffer.size)) {
+        touch_input_proof(proof);gpu_transition(list,buffer.resource,D3D12_RESOURCE_STATE_COMMON,state);return S_OK;
+    }
+    window->input_proof.reset(); // Writers and abandoned recordings cannot validate an older native image.
+    if(hr==S_FALSE)window->recording_uploads.push_back(std::move(window->upload));
     window->read_only=read_only;
     const bool snapshot=ordered_queue && read_only;
     window->upload_snapshot=false;
     if (window->staged_buffer || snapshot) {
         const auto* canonical = static_cast<unsigned char*>(buffer.allocation) + buffer.canonical_offset;
-        const HRESULT prepared = prepare_staged_buffer(*window, canonical, buffer.size,snapshot);
+        const HRESULT prepared = prepare_staged_buffer(*window, canonical, buffer.size,snapshot,cache_input);
         if (FAILED(prepared)) {
             release_physical(*window, &buffer, false); window->active = nullptr; window->list.Reset();
             return prepared;
         }
         gpu_transition(list, buffer.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
         list->CopyBufferRegion(buffer.resource, 0, window->upload.Get(), 0, buffer.size);
+        if(uploaded_bytes)*uploaded_bytes=buffer.size;
         gpu_transition(list, buffer.resource, D3D12_RESOURCE_STATE_COPY_DEST, state);
         return S_OK;
     }
     gpu_transition(list, backing->buffer.Get(), backing->initial_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
     gpu_transition(list, buffer.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
     list->CopyBufferRegion(buffer.resource, 0, backing->buffer.Get(), buffer.canonical_offset, buffer.size);
+    if(uploaded_bytes)*uploaded_bytes=buffer.size;
     gpu_transition(list, backing->buffer.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, backing->initial_state);
     gpu_transition(list, buffer.resource, D3D12_RESOURCE_STATE_COPY_DEST, state);
     return S_OK;
@@ -1930,6 +2245,22 @@ static HRESULT prepare_sample_array(GpuWindow& window, ID3D12Device* device, D3D
     return S_OK;
 }
 
+// Single-sample D32S8: D3D12 copies depth (R32) and stencil (R8) as plane subresources 0/1;
+// the XG copy uses the interleaved 8-byte image (depth +0, stencil +4) in sample_linear.
+static bool planar_depth_stencil(const D3D12_RESOURCE_DESC& desc) {
+    return desc.Format==DXGI_FORMAT_R32G8X24_TYPELESS && desc.SampleDesc.Count==1;
+}
+static void split_depth_stencil(GpuWindow& window, void* mapped, bool into_planes) {
+    const auto& desc = window.texture.resource_desc;
+    auto* base = static_cast<unsigned char*>(mapped);
+    for (UINT y = 0; y < desc.Height; ++y) for (UINT x = 0; x < desc.Width; ++x) {
+        auto* linear = window.sample_linear.data() + (SIZE_T(y) * desc.Width + x) * 8;
+        auto* depth = base + window.footprints[0].Offset + SIZE_T(y) * window.footprints[0].Footprint.RowPitch + SIZE_T(x) * 4;
+        auto* stencil = base + window.footprints[1].Offset + SIZE_T(y) * window.footprints[1].Footprint.RowPitch + x;
+        if (into_planes) { std::memcpy(depth, linear, 4); *stencil = linear[4]; }
+        else { std::memcpy(linear, depth, 4); linear[4] = *stencil; std::memset(linear + 5, 0, 3); }
+    }
+}
 static void interleave_samples(GpuWindow& window, void* mapped, bool into_array) {
     const auto& desc = window.texture.resource_desc;
     const UINT samples = desc.SampleDesc.Count;
@@ -2096,6 +2427,10 @@ HRESULT flush_gpu_window(GpuWindow& window,const char* reason) {
                 const auto& desc=window.texture.resource_desc;
                 const UINT pitch=UINT(desc.Width)*desc.SampleDesc.Count*sample_pixel_bytes(desc.Format);
                 hr=window.texture.copy(window.texture.context.get(),true,window.sample_linear.data(),commit.data(),0,pitch,pitch*desc.Height,nullptr);
+            } else if(planar_depth_stencil(window.texture.resource_desc)) {
+                split_depth_stencil(window,mapped,false);
+                const UINT row=UINT(window.texture.resource_desc.Width)*8;
+                hr=window.texture.copy(window.texture.context.get(),true,window.sample_linear.data(),commit.data(),0,row,row*window.texture.resource_desc.Height,nullptr);
             } else for(UINT i=0;i<window.footprints.size();++i) {
                 const auto& footprint=window.footprints[i];
                 hr=window.texture.copy(window.texture.context.get(),true,static_cast<unsigned char*>(mapped)+footprint.Offset,commit.data(),i,
@@ -2121,7 +2456,7 @@ HRESULT flush_gpu_window(GpuWindow& window,const char* reason) {
 }
 }
 static HRESULT prepare_texture_upload(GpuWindow& window, void* canonical,const TitleGpuClearState& clear,bool discard_contents,
-                                     const D3D12_SUBRESOURCE_DATA* input,bool gpu_allowed) {
+                                     const D3D12_SUBRESOURCE_DATA* input,bool gpu_allowed,UINT first_mip) {
     try {
         if (!window.upload) {
             Microsoft::WRL::ComPtr<ID3D12Device> device;
@@ -2132,7 +2467,10 @@ static HRESULT prepare_texture_upload(GpuWindow& window, void* canonical,const T
                 hr = prepare_sample_array(window, device.Get(), desc);
                 if (FAILED(hr)) return hr;
             }
-            const UINT count = desc.MipLevels * (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc.DepthOrArraySize);
+            const bool planar = planar_depth_stencil(desc);
+            if (planar && (desc.MipLevels != 1 || desc.DepthOrArraySize != 1)) return DXGI_ERROR_UNSUPPORTED;
+            if (planar) window.sample_linear.resize(SIZE_T(desc.Width) * desc.Height * 8);
+            const UINT count = (planar ? 2 : 1) * desc.MipLevels * (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc.DepthOrArraySize);
             window.footprints.resize(count); window.rows.resize(count);
             device->GetCopyableFootprints(&desc, 0, count, 0, window.footprints.data(), window.rows.data(), nullptr, &window.staging_bytes);
             for (UINT i = 0; i < count; ++i)
@@ -2246,7 +2584,13 @@ static HRESULT prepare_texture_upload(GpuWindow& window, void* canonical,const T
                 if (bits>0x3f800000u || (bits && !(bits&0x7f800000u))) { hr=DXGI_ERROR_UNSUPPORTED; break; }
             }
             if (SUCCEEDED(hr)) interleave_samples(window, mapped, true);
+        } else if (planar_depth_stencil(window.texture.resource_desc)) {
+            const UINT row = UINT(window.texture.resource_desc.Width) * 8;
+            hr = window.texture.copy(window.texture.context.get(), false, window.sample_linear.data(), canonical, 0, row,
+                row * window.texture.resource_desc.Height, &clear);
+            if (SUCCEEDED(hr)) split_depth_stencil(window, mapped, true);
         } else for (UINT i = 0; i < window.footprints.size(); ++i) {
+            if(i%window.texture.resource_desc.MipLevels<first_mip)continue;
             const auto& footprint = window.footprints[i];
             const UINT slice = footprint.Footprint.RowPitch * window.rows[i];
             if(i==0 && input) {
@@ -2263,15 +2607,54 @@ static HRESULT prepare_texture_upload(GpuWindow& window, void* canonical,const T
     } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
 }
 
+HRESULT title_gpu_texture_first_resident_mip(const TitleGpuResource& texture,UINT& first_mip) {
+    return first_resident_mip(texture,first_mip);
+}
 HRESULT begin_title_gpu_texture(TitleGpuResource& texture, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state,bool discard_contents,
-                                const D3D12_SUBRESOURCE_DATA* input,bool read_only,ID3D12CommandQueue* ordered_queue) {
+                                const D3D12_SUBRESOURCE_DATA* input,bool read_only,ID3D12CommandQueue* ordered_queue,UINT first_mip) {
     if(discard_contents && input) return E_INVALIDARG;
     if(read_only && (discard_contents || input || !gpu_read_only(state)))return E_INVALIDARG;
     std::unique_lock lock(memory_mutex);
+    auto* existing=gpu_window(texture,gpu_backing(texture));if(!existing)return E_INVALIDARG;
+    if(existing->active && existing->batch_request && (discard_contents || input))return E_INVALIDARG;
+    const auto resumed=validate_texture_batch_resume(texture,existing,state,first_mip,read_only);
+    if(FAILED(resumed))return resumed;
+    const auto& resource_desc=existing->texture.resource_desc;
+    if(first_mip>=resource_desc.MipLevels || (first_mip && (!read_only || discard_contents || input)))return E_INVALIDARG;
+    if(existing->tracked && first_mip<existing->first_mip) {
+        if(existing->active || existing->preparing || existing->completing)return HRESULT_FROM_WIN32(ERROR_BUSY);
+        auto expanded=wait_gpu_window(*existing);if(FAILED(expanded))return expanded;
+        expanded=flush_gpu_window(*existing);if(FAILED(expanded))return expanded;
+        detach_gpu_tracking(*existing);
+    }
+    if(existing->tracked)first_mip=(std::min)(first_mip,existing->first_mip);
+    std::vector<TitleTextureRange> access;
+    if(first_mip) try {
+        if(!existing->texture.subresource_range || resource_desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || resource_desc.SampleDesc.Count!=1)return DXGI_ERROR_UNSUPPORTED;
+        for(UINT slice=0;slice<resource_desc.DepthOrArraySize;++slice)for(UINT mip=first_mip;mip<resource_desc.MipLevels;++mip) {
+            TitleTextureRange range;const auto span_hr=existing->texture.subresource_range(existing->texture.context.get(),slice*resource_desc.MipLevels+mip,&range);
+            if(FAILED(span_hr))return span_hr;
+            if(!range.size || range.offset>texture.size || range.size>texture.size-range.offset)return E_INVALIDARG;
+            access.push_back(range);
+        }
+        std::sort(access.begin(),access.end(),[](const auto& a,const auto& b){return a.offset<b.offset;});
+        for(SIZE_T i=1;i<access.size();) {
+            auto& previous=access[i-1];const auto& next=access[i];
+            if(next.offset<=previous.offset+previous.size){previous.size=(std::max)(previous.offset+previous.size,next.offset+next.size)-previous.offset;access.erase(access.begin()+i);}
+            else ++i;
+        }
+    } catch(const std::bad_alloc&){return E_OUTOFMEMORY;}
     GpuBacking* backing = nullptr; GpuWindow* window = nullptr;
-    HRESULT hr = claim_gpu_window(texture, list, state, true, backing, window,ordered_queue);
+    HRESULT hr = claim_gpu_window(texture, list, state, true, backing, window,ordered_queue,access);
     if (FAILED(hr)) {std::fprintf(stderr,"xone-era: texture ingress claim failed 0x%08lX\n",hr);return hr;}
+    if(hr==S_FALSE) {
+        if(discard_contents || input || !window->tracked)return E_INVALIDARG;
+        window->read_only=window->read_only && read_only;
+        hr=seal_tracked_window(*window);if(FAILED(hr))return hr;
+        gpu_transition(list,texture.resource,D3D12_RESOURCE_STATE_COMMON,state);return S_OK;
+    }
     window->read_only=read_only;
+    if(!window->tracked)window->first_mip=first_mip;
     if(discard_contents) {
         const auto& desc=window->texture.resource_desc;
         const bool full_copy=state==D3D12_RESOURCE_STATE_COPY_DEST || state==D3D12_RESOURCE_STATE_RESOLVE_DEST;
@@ -2285,7 +2668,7 @@ HRESULT begin_title_gpu_texture(TitleGpuResource& texture, ID3D12GraphicsCommand
     auto clear=texture.clear;
     clear.bypass_htile=(window->texture.resource_desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
         read_only && !(state&D3D12_RESOURCE_STATE_DEPTH_READ);
-    hr=prepare_gpu_tracking(texture,*window,clear,discard_contents && !input);
+    hr=prepare_gpu_tracking(texture,*window,clear,discard_contents && !input,access);
     if(FAILED(hr)){release_physical(*window,&texture,false);window->active=nullptr;window->list.Reset();window->preparing=false;memory_changed.notify_all();return hr;}
     if(window->tracked && input) {
         hr=flush_gpu_window(*window);
@@ -2312,7 +2695,7 @@ HRESULT begin_title_gpu_texture(TitleGpuResource& texture, ID3D12GraphicsCommand
     // The ownership gate keeps this range alive and exclusive while CPU layout
     // conversion runs; original helpers may call allocation hooks themselves.
     lock.unlock();
-    hr = prepare_texture_upload(*window, canonical,clear,discard_contents,input,list->GetType()==D3D12_COMMAND_LIST_TYPE_DIRECT);
+    hr = prepare_texture_upload(*window, canonical,clear,discard_contents,input,list->GetType()==D3D12_COMMAND_LIST_TYPE_DIRECT,first_mip);
     lock.lock();
     window->preparing = false;
     if (FAILED(hr)) { std::fprintf(stderr,"xone-era: texture ingress layout failed 0x%08lX\n",hr);release_physical(*window, &texture, false); window->active = nullptr; window->list.Reset(); return hr; }
@@ -2330,6 +2713,7 @@ HRESULT begin_title_gpu_texture(TitleGpuResource& texture, ID3D12GraphicsCommand
     gpu_transition(list, copy_target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
     if(window->gpu_sample_layout_active)window->sample_layout_transfer->detile_samples(list,copy_target);
     else for (UINT i = 0; i < window->footprints.size(); ++i) {
+        if(i%resource_desc.MipLevels<first_mip)continue;
         D3D12_TEXTURE_COPY_LOCATION source{};
         source.pResource = window->upload.Get(); source.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         source.PlacedFootprint = window->footprints[i];
@@ -2355,12 +2739,32 @@ HRESULT begin_title_gpu_texture(TitleGpuResource& texture, ID3D12GraphicsCommand
     return S_OK;
 }
 
+HRESULT transition_title_gpu_texture_subresource(TitleGpuResource& texture,ID3D12GraphicsCommandList* list,UINT subresource,D3D12_RESOURCE_STATES state) {
+    std::lock_guard lock(memory_mutex);
+    auto* window=gpu_window(texture,gpu_backing(texture));
+    if(!window || !window->texture.context || window->active!=&texture || window->list.Get()!=list || window->copied_back)return E_INVALIDARG;
+    if(window->preparing)return E_PENDING;
+    const auto& desc=window->texture.resource_desc;
+    const UINT count=UINT(desc.MipLevels)*(desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u:UINT(desc.DepthOrArraySize));
+    if(subresource>=count || subresource%desc.MipLevels<window->first_mip)return E_INVALIDARG;
+    if(desc.SampleDesc.Count!=1 || (desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))return DXGI_ERROR_UNSUPPORTED;
+    if(state!=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE && state!=D3D12_RESOURCE_STATE_UNORDERED_ACCESS)return DXGI_ERROR_UNSUPPORTED;
+    if(state==D3D12_RESOURCE_STATE_UNORDERED_ACCESS && (window->read_only || !(desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))return E_INVALIDARG;
+    try {if(window->subresource_states.empty())window->subresource_states.assign(count,window->state);}
+    catch(const std::bad_alloc&){return E_OUTOFMEMORY;}
+    auto& before=window->subresource_states[subresource];
+    gpu_transition(list,texture.resource,before,state,subresource);before=state;
+    return S_OK;
+}
 HRESULT end_title_gpu_texture(TitleGpuResource& texture, ID3D12GraphicsCommandList* list) {
     std::lock_guard lock(memory_mutex);
     auto* window = gpu_window(texture, gpu_backing(texture));
     if (!window || !window->texture.context || window->active != &texture || window->list.Get() != list || window->copied_back)
         return E_INVALIDARG;
     if (window->preparing) return E_PENDING;
+    for(UINT i=0;i<window->subresource_states.size();++i)
+        gpu_transition(list,texture.resource,window->subresource_states[i],window->state,i);
+    window->subresource_states.clear();
     if (window->read_only) {
         gpu_transition(list,texture.resource,window->state,D3D12_RESOURCE_STATE_COMMON);
         window->copied_back=true;return S_OK;
@@ -2393,7 +2797,8 @@ struct QueuedGpuResources {
                 std::fputs("xone-era: queued resource retirement failed; retaining in-flight ownership\n",stderr);
                 RaiseFailFastException(nullptr,nullptr,0);std::abort();
             }
-            for(auto& pin:pins)if(FAILED(release_title_gpu_resource(pin,fence.Get(),value))) {
+            // A retired lease is a logical owner; a later batch may already use this image.
+            for(auto& pin:pins)if(FAILED(release_title_gpu_resource(pin,fence.Get(),value,true))) {
                 std::fputs("xone-era: queued resource release failed\n",stderr);
                 RaiseFailFastException(nullptr,nullptr,0);std::abort();
             }
@@ -2422,7 +2827,10 @@ HRESULT prepare_title_gpu_submission(std::span<TitleGpuResource* const> resource
     for(auto* resource:resources) {
         auto* backing=gpu_backing(*resource);auto* window=gpu_window(*resource,backing);
         retained->pins.push_back(*resource);++window->owners;++backing->gpu_pins;resource->resource->AddRef();
-        if(!window->texture.context)retained->uploads.push_back(window->upload);
+        if(!window->texture.context) {
+            retained->uploads.push_back(window->upload);
+            retained->uploads.insert(retained->uploads.end(),window->recording_uploads.begin(),window->recording_uploads.end());
+        }
     }
     lease=std::move(retained);return S_OK;
 } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
@@ -2452,6 +2860,11 @@ HRESULT publish_title_gpu_submission(const std::shared_ptr<void>& lease,ID3D12Co
             window->resident_clear=window->active_clear;window->resident=true;
         }
         window->queued_fence=fence;window->queued_value=value;window->ordered_queue=queue;
+        for(auto& upload:window->recording_uploads)if(window->spare_uploads.size()<64 &&
+            upload->GetDesc().Width*(window->spare_uploads.size()+1)<=(8u<<20))
+            window->spare_uploads.push_back({std::move(upload),fence,value});
+        window->recording_uploads.clear();window->batch_request=nullptr;
+        if(auto proof=window->input_proof.lock())proof->published=window->read_only && window->upload_snapshot;
         release_physical(*window,window->active,false);window->active=nullptr;window->list.Reset();window->copied_back=false;window->active_thread=0;
         if(window->tracked) {const auto hr=seal_tracked_window(*window);if(FAILED(hr))return hr;}
     }
@@ -2472,6 +2885,8 @@ HRESULT complete_title_gpu_resource(TitleGpuResource& buffer, ID3D12Fence* fence
             publish_pending_gpu_window(*window);
         }
         window->resident_clear=window->active_clear;window->resident=true;
+        window->batch_request=nullptr;window->recording_uploads.clear();
+        if(auto proof=window->input_proof.lock())proof->published=window->read_only && window->upload_snapshot;
         release_physical(*window,&buffer,false);window->active=nullptr;window->list.Reset();window->copied_back=false;window->active_thread=0;
         const auto sealed=seal_tracked_window(*window);if(FAILED(sealed))return sealed;
         memory_changed.notify_all();return S_OK;
@@ -2506,6 +2921,11 @@ HRESULT complete_title_gpu_resource(TitleGpuResource& buffer, ID3D12Fence* fence
                     const UINT row = UINT(desc.Width) * desc.SampleDesc.Count * sample_pixel_bytes(desc.Format);
                     converted = window->texture.copy(window->texture.context.get(), true, window->sample_linear.data(), commit.data(),
                         0, row, row * desc.Height,nullptr);
+                } else if (planar_depth_stencil(window->texture.resource_desc)) {
+                    split_depth_stencil(*window, mapped, false);
+                    const UINT row = UINT(window->texture.resource_desc.Width) * 8;
+                    converted = window->texture.copy(window->texture.context.get(), true, window->sample_linear.data(), commit.data(),
+                        0, row, row * window->texture.resource_desc.Height,nullptr);
                 } else for (UINT i = 0; i < window->footprints.size(); ++i) {
                     const auto& footprint = window->footprints[i];
                     converted = window->texture.copy(window->texture.context.get(), true,
@@ -2522,15 +2942,18 @@ HRESULT complete_title_gpu_resource(TitleGpuResource& buffer, ID3D12Fence* fence
         if (FAILED(converted)) return converted; // Preserve the gate and canonical preimage for a retry.
         std::memcpy(canonical, commit.data(), commit.size());
     }
+    window->batch_request=nullptr;window->recording_uploads.clear();
+        if(auto proof=window->input_proof.lock())proof->published=window->read_only && window->upload_snapshot;
     release_physical(*window, &buffer, false);
     window->active = nullptr; window->list.Reset(); window->copied_back = false;
     window->active_thread=0;memory_changed.notify_all();
     return S_OK;
 }
 
-HRESULT map_title_gpu_resource(TitleGpuResource& buffer, void** address,bool wait) {
+static HRESULT map_title_gpu_resource_impl(TitleGpuResource& buffer,void** address,bool wait,bool write,bool drain_batch) {
     if (!address) return E_INVALIDARG;
     *address = nullptr;
+    if(drain_batch)drain_current_gpu_batch();
     std::unique_lock lock(memory_mutex);
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
     for(;;) {
@@ -2541,11 +2964,11 @@ HRESULT map_title_gpu_resource(TitleGpuResource& buffer, void** address,bool wai
             if(window->texture.context || !window->read_only || !window->upload_snapshot) {
                 const auto retired=wait_gpu_window(*window,wait);if(FAILED(retired))return retired;
             }
-            const auto synchronized=cpu_memory_access(static_cast<unsigned char*>(buffer.allocation)+buffer.canonical_offset,buffer.size,true,wait);
+            const auto synchronized=cpu_memory_access(static_cast<unsigned char*>(buffer.allocation)+buffer.canonical_offset,buffer.size,write,false,drain_batch);
             if(FAILED(synchronized))return synchronized;
             for (const auto& [range, engaged_alias] : backing->engaged_windows()) {
                 const auto& alias=*engaged_alias;
-                if (alias.active) return E_PENDING;
+                if (alias.active) {alias.request_batch();return E_PENDING;}
                 if (alias.cpu && buffer.canonical_offset < range.first + range.second &&
                     range.first < buffer.canonical_offset + buffer.size) return HRESULT_FROM_WIN32(ERROR_BUSY);
             }
@@ -2569,6 +2992,10 @@ HRESULT map_title_gpu_resource(TitleGpuResource& buffer, void** address,bool wai
             if(alias.active && alias.active_thread==GetCurrentThreadId())return E_PENDING;
         if(memory_changed.wait_until(lock,deadline)==std::cv_status::timeout)return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
     }
+}
+
+HRESULT map_title_gpu_resource(TitleGpuResource& buffer,void** address,bool wait,bool write) {
+    return map_title_gpu_resource_impl(buffer,address,wait,write,true);
 }
 
 HRESULT title_gpu_resources_overlap(const TitleGpuResource& first,const TitleGpuResource& second,bool& overlap) {
@@ -2598,6 +3025,7 @@ HRESULT unmap_title_gpu_resource(TitleGpuResource& buffer) {
 HRESULT set_title_gpu_clear(TitleGpuResource& resource,UINT aspects,UINT32 depth,UINT8 stencil,bool native_write) {
     FLOAT value=0;std::memcpy(&value,&depth,sizeof value);
     if(!aspects || (aspects&~3u) || ((aspects&1) && !(value>=0.f && value<=1.f))) return E_INVALIDARG;
+    drain_current_gpu_batch();
     std::lock_guard lock(memory_mutex);
     auto* backing=gpu_backing(resource);auto* window=gpu_window(resource,backing);
     if(!window || !window->texture.context || backing->retiring ||
@@ -2694,6 +3122,7 @@ void unpin_title_audio_memory(void* address) {
 void set_title_module(void* base) { title_module.store(static_cast<HMODULE>(base)); }
 
 [[noreturn]] void WINAPI era_ExitProcess(UINT code) {
+    std::fprintf(stderr,"xone-era: title ExitProcess code=0x%X caller=%p\n",code,_ReturnAddress());std::fflush(stderr);
     const HRESULT result=close_connected_storage();
     if(FAILED(result))std::fprintf(stderr,"xone-era: storage close failed before ExitProcess: 0x%08lX\n",static_cast<unsigned long>(result));
     ::ExitProcess(code);
@@ -2714,7 +3143,79 @@ HRESULT set_title_storage_root(const std::wstring& root) {
 std::wstring title_storage_root() { std::lock_guard lock(storage_mutex); return storage_root; }
 bool title_writable_path(const std::wstring& path) { return writable_path(path.c_str()); }
 
+// Reference 140183bd0: the title's own CRT (FMOD's default file system) opens title paths with the
+// CreateFile translation and storage-only writes; the FILE stays owned by that CRT for fread/fclose.
+HMODULE title_crt() {
+    static const HMODULE module = LoadLibraryExW(L"msvcr110.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return module;
+}
+errno_t open_title_stream(FILE** out, const char* path, const char* mode) {
+    if (!out) return EINVAL;
+    *out = nullptr;
+    if (!path || !*path || !mode || !*mode) return EINVAL;
+    constexpr std::string_view modes[]{"r", "rb", "rt", "r+", "r+b", "rb+", "r+t", "rt+", "w", "wb", "wt", "w+", "w+b", "wb+",
+                                       "w+t", "wt+", "a", "ab", "at", "a+", "a+b", "ab+", "a+t", "at+"};
+    if (std::find(std::begin(modes), std::end(modes), std::string_view(mode)) == std::end(modes)) {
+        std::fprintf(stderr, "xone-era: CRT fopen unsupported mode=%s\n", mode);
+        if (stop_on_missing_service()) ExitProcess(125);
+        RaiseFailFastException(nullptr, nullptr, 0);
+    }
+    const int length = MultiByteToWideChar(CP_ACP, 0, path, -1, nullptr, 0);
+    if (length <= 1) return EINVAL;
+    std::wstring wide(size_t(length), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, path, -1, wide.data(), length);
+    wide.resize(size_t(length) - 1);
+    const auto translated = title_path(wide.c_str());
+    if (translated.empty()) {
+        std::fprintf(stderr, "xone-era: CRT open %s has no title path\n", path);
+        return GetLastError() == ERROR_ACCESS_DENIED ? EACCES : ENOENT;
+    }
+    if ((mode[0] != 'r' || std::strchr(mode, '+')) && !writable_path(translated.c_str())) return EACCES;
+    using Open = errno_t(__cdecl*)(FILE**, const wchar_t*, const wchar_t*);
+    const auto open = title_crt() ? reinterpret_cast<Open>(GetProcAddress(title_crt(), "_wfopen_s")) : nullptr;
+    if (!open) return ENOSYS;
+    const std::wstring wide_mode(mode, mode + std::strlen(mode));
+    const errno_t error = open(out, translated.c_str(), wide_mode.c_str());
+    static std::atomic<unsigned> reported{0};
+    if (reported.fetch_add(1) < 16) std::fprintf(stderr, "xone-era: CRT open %s mode=%s -> errno %d\n", path, mode, error);
+    return error;
+}
+FILE* __cdecl era_fopen(const char* path, const char* mode) {
+    FILE* file = nullptr;
+    if (const errno_t error = open_title_stream(&file, path, mode)) {
+        using Errno = int*(__cdecl*)();
+        if (const auto location = title_crt() ? reinterpret_cast<Errno>(GetProcAddress(title_crt(), "_errno")) : nullptr) *location() = error;
+        return nullptr;
+    }
+    return file;
+}
+errno_t __cdecl era_fopen_s(FILE** file, const char* path, const char* mode) { return open_title_stream(file, path, mode); }
+
+// Reference 1401889c0: title paths are translated before desktop Media Foundation opens them.
+HRESULT WINAPI era_MFCreateSourceReaderFromURL(LPCWSTR url, IUnknown* attributes, void** reader) {
+    if (!reader) return E_POINTER;
+    *reader = nullptr;
+    if (!url || !*url) return E_INVALIDARG;
+    const auto translated = title_path(url);
+    if (translated.empty()) return HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
+    using Create = HRESULT(WINAPI*)(LPCWSTR, IUnknown*, void**);
+    const HMODULE module = LoadLibraryExW(L"mfreadwrite.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto create = module ? reinterpret_cast<Create>(GetProcAddress(module, "MFCreateSourceReaderFromURL")) : nullptr;
+    if (!create) { std::fprintf(stderr, "xone-era: desktop Media Foundation reader unavailable\n"); __fastfail(FAST_FAIL_FATAL_APP_EXIT); }
+    const HRESULT hr = create(translated.c_str(), attributes, reader);
+    static std::atomic<unsigned> reported{0};
+    if (reported.fetch_add(1) < 16) std::fprintf(stderr, "xone-era: Media Foundation reader %ls -> 0x%08lX\n", translated.c_str(), hr);
+    return hr;
+}
+
 void* resolve_kernelx(const ImportRequest& request) {
+    if (same_library(request.library, "msvcr110.dll")) {
+        if (request.name == "fopen") return reinterpret_cast<void*>(&era_fopen);
+        if (request.name == "fopen_s") return reinterpret_cast<void*>(&era_fopen_s);
+        return nullptr;
+    }
+    if (same_library(request.library, "mfreadwrite.dll"))
+        return request.name == "MFCreateSourceReaderFromURL" ? reinterpret_cast<void*>(&era_MFCreateSourceReaderFromURL) : nullptr;
     if (!same_library(request.library, "kernelx.dll") || request.name.empty()) return nullptr;
     if(request.name=="ExitProcess")return reinterpret_cast<void*>(&era_ExitProcess);
     if (request.name == "GetFileAttributesExA") return reinterpret_cast<void*>(&era_GetFileAttributesExA);

@@ -78,14 +78,26 @@ auto import_stops(std::index_sequence<Index...>) {
 }
 const auto stops = import_stops(std::make_index_sequence<256>{});
 
-void diagnose_callers(const CONTEXT& original) {
+void diagnose_callers(const CONTEXT& original,bool inspect_object=false) {
     CONTEXT context=original;
+    bool inspected=false;
     __try {
         for (UINT i=0;i<48 && context.Rip;++i) {
             if (context.Rip>=title_base && context.Rip<title_end) {
                 char line[96];
                 std::snprintf(line,sizeof line,"xone-era:   caller title+0x%llX\n",context.Rip-title_base);
                 report(line);
+                if(inspect_object && !inspected) {
+                    inspected=true;char details[256];
+                    std::snprintf(details,sizeof details,"xone-era:   unwind rbx=%llX rsi=%llX rdi=%llX rbp=%llX r12=%llX r13=%llX r14=%llX r15=%llX\n",
+                        context.Rbx,context.Rsi,context.Rdi,context.Rbp,context.R12,context.R13,context.R14,context.R15);report(details);
+                    std::array<UINT64,64> words{};SIZE_T read=0;
+                    if(ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<const void*>(context.Rdi),words.data(),sizeof words,&read) && read==sizeof words)
+                        for(UINT word=0;word<words.size();word+=8) {
+                            std::snprintf(details,sizeof details,"xone-era:   object +0x%X %llX %llX %llX %llX %llX %llX %llX %llX\n",word*8,
+                                words[word],words[word+1],words[word+2],words[word+3],words[word+4],words[word+5],words[word+6],words[word+7]);report(details);
+                        }
+                }
             }
             DWORD64 base=0;
             auto* entry=RtlLookupFunctionEntry(context.Rip,&base,nullptr);
@@ -142,7 +154,7 @@ LONG CALLBACK on_exception(EXCEPTION_POINTERS* info) {
             std::snprintf(line,sizeof line,"xone-era:   C++ type %.95s metadata image 0x%llX\n",type_name,static_cast<unsigned long long>(data[3]));
             report(line);
         }
-        diagnose_callers(*info->ContextRecord);
+        diagnose_callers(*info->ContextRecord,std::strstr(type_name,"bad_function_call")!=nullptr && exception_limit==128);
     }
     if (code == EXCEPTION_ACCESS_VIOLATION && info->ExceptionRecord->NumberParameters >= 2) {
         std::snprintf(line, sizeof line, "xone-era:   %s 0x%llX\n",
@@ -154,6 +166,35 @@ LONG CALLBACK on_exception(EXCEPTION_POINTERS* info) {
                       c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.R8, c.R9);
         report(line);
         diagnose_callers(c);
+        // Diagnostic only, first title fault: stack slots that point at title objects, named by MSVC RTTI
+        // (vtable[-1] = complete object locator; +12 type descriptor RVA; name at +16).
+        static LONG described=0;
+        if (at >= title_base && at < title_end && !InterlockedExchange(&described,1)) {
+            const auto read=[](std::uintptr_t address,void* out,SIZE_T bytes) {
+                SIZE_T got=0;return address && ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<const void*>(address),out,bytes,&got) && got==bytes;
+            };
+            for (UINT slot=0;slot<48;++slot) {
+                std::uintptr_t value=0,vtable=0,locator=0;DWORD descriptor=0;char name[80]{};
+                if (!read(c.Rsp+slot*8,&value,8) || !read(value,&vtable,8) || vtable<title_base || vtable>=title_end ||
+                    !read(vtable-8,&locator,8) || !read(locator+12,&descriptor,4) ||
+                    !read(title_base+descriptor+16,name,sizeof name-1)) continue;
+                std::uintptr_t fields[8]{};read(value+8,fields,sizeof fields);
+                std::snprintf(line,sizeof line,"xone-era:   [rsp+0x%X]=%llX %.79s +8: %llX %llX %llX %llX %llX %llX\n",slot*8,
+                    static_cast<unsigned long long>(value),name,static_cast<unsigned long long>(fields[0]),static_cast<unsigned long long>(fields[1]),
+                    static_cast<unsigned long long>(fields[2]),static_cast<unsigned long long>(fields[3]),static_cast<unsigned long long>(fields[4]),
+                    static_cast<unsigned long long>(fields[5]));
+                report(line);
+                // Objects in the faulting frame: 0x200 bytes, 8 qwords per line.
+                for (UINT row=0;slot<12 && row<16;++row) {
+                    std::uintptr_t q[8]{};if(!read(value+row*64,q,sizeof q)) break;
+                    std::snprintf(line,sizeof line,"xone-era:     +%03X: %llX %llX %llX %llX %llX %llX %llX %llX\n",row*64,
+                        static_cast<unsigned long long>(q[0]),static_cast<unsigned long long>(q[1]),static_cast<unsigned long long>(q[2]),
+                        static_cast<unsigned long long>(q[3]),static_cast<unsigned long long>(q[4]),static_cast<unsigned long long>(q[5]),
+                        static_cast<unsigned long long>(q[6]),static_cast<unsigned long long>(q[7]));
+                    report(line);
+                }
+            }
+        }
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }

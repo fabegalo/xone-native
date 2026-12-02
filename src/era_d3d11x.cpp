@@ -20,6 +20,7 @@
 #include "sha256.h"
 
 #define WIN32_LEAN_AND_MEAN
+#include <bitset>
 #include <windows.h>
 #include <psapi.h>
 #include <intrin.h>
@@ -41,6 +42,10 @@
 #include <type_traits>
 #include "era_shader_translation.h"
 #include <mutex>
+#include <unordered_map>
+#include <thread>
+#include <timeapi.h>
+#pragma comment(lib,"winmm.lib")
 #include <memory>
 #include <cstring>
 #include <string>
@@ -50,6 +55,7 @@
 #include <cmath>
 
 namespace xboxone::era {
+UINT64 tmp_batch_request(UINT);
 namespace {
 
 constexpr GUID iid_graphics_unknown{0xACEEEA63, 0xE0A9, 0x4A1C, {0xBB, 0xEC, 0x71, 0xB2, 0xF4, 0x85, 0xF7, 0x58}};
@@ -114,51 +120,69 @@ struct GraphicsCommands {
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
 };
-// Shader-visible heaps are recycled: one fresh heap per draw exhausted driver descriptor space (E_OUTOFMEMORY after ~14k draws).
+// Draw tables are power-of-two ranges carved from a few large shader-visible heaps: a heap per
+// in-flight draw reached the driver's per-device heap limit (E_OUTOFMEMORY) once deferred lists ran.
 struct VisibleHeapPool {
+    struct Range {UINT heap=0,offset=0;};
+    struct Kind {
+        std::vector<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>> heaps;
+        UINT used=0,step=0; // Carve cursor in heaps.back().
+        std::array<std::vector<Range>,21> idle{}; // Free ranges per class: 16 << class descriptors.
+    };
     std::mutex lock;
-    std::array<std::vector<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>>,2> idle; // CBV_SRV_UAV, SAMPLER.
+    std::array<Kind,2> kinds; // CBV_SRV_UAV, SAMPLER.
 };
-// Returns its heap to the pool when destroyed, i.e. after the owning submission retired or completed synchronously.
+// Returns its range to the pool when destroyed, i.e. after the owning submission retired or completed synchronously.
 struct VisibleHeap {
-    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+    ID3D12DescriptorHeap* heap=nullptr;
     std::shared_ptr<VisibleHeapPool> pool;
+    UINT index=0,offset=0,size_class=0,step=0;bool sampler=false;
     VisibleHeap()=default;
-    VisibleHeap(VisibleHeap&&)=default;
+    VisibleHeap(VisibleHeap&& other) noexcept {*this=std::move(other);}
     VisibleHeap& operator=(VisibleHeap&& other) noexcept {
-        if(this!=&other) {recycle();heap=std::move(other.heap);pool=std::move(other.pool);}
+        if(this!=&other) {
+            recycle();heap=other.heap;pool=std::move(other.pool);index=other.index;offset=other.offset;
+            size_class=other.size_class;step=other.step;sampler=other.sampler;other.heap=nullptr;
+        }
         return *this;
     }
     ~VisibleHeap() {recycle();}
     void recycle() noexcept {
         if(heap && pool) {
-            const bool sampler=heap->GetDesc().Type==D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
             std::lock_guard guard(pool->lock);
-            try {if(pool->idle[sampler].size()<128) pool->idle[sampler].push_back(std::move(heap));} catch(...) {}
+            try {pool->kinds[sampler].idle[size_class].push_back({index,offset});} catch(...) {}
         }
-        heap.Reset();pool.reset();
+        heap=nullptr;pool.reset();
     }
-    ID3D12DescriptorHeap* operator->() const {return heap.Get();}
-    ID3D12DescriptorHeap* Get() const {return heap.Get();}
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu() const {auto handle=heap->GetCPUDescriptorHandleForHeapStart();handle.ptr+=SIZE_T(offset)*step;return handle;}
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu() const {auto handle=heap->GetGPUDescriptorHandleForHeapStart();handle.ptr+=UINT64(offset)*step;return handle;}
+    ID3D12DescriptorHeap* Get() const {return heap;}
     explicit operator bool() const {return heap!=nullptr;}
 };
-HRESULT acquire_visible_heap(ID3D12Device* d3d12,const std::shared_ptr<VisibleHeapPool>& pool,D3D12_DESCRIPTOR_HEAP_TYPE type,UINT count,VisibleHeap& out) {
+HRESULT acquire_visible_heap(ID3D12Device* d3d12,const std::shared_ptr<VisibleHeapPool>& pool,D3D12_DESCRIPTOR_HEAP_TYPE type,UINT count,VisibleHeap& out) try {
     out=VisibleHeap{};
-    auto& idle=pool->idle[type==D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER];
-    {
-        std::lock_guard guard(pool->lock);
-        for(auto it=idle.begin();it!=idle.end();++it) if((*it)->GetDesc().NumDescriptors>=count) {
-            out.heap=std::move(*it);idle.erase(it);out.pool=pool;return S_OK;
+    const bool sampler=type==D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    const UINT capacity=sampler ? D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE : 1u<<16;
+    UINT size_class=0;while((16u<<size_class)<count && size_class+1<pool->kinds[sampler].idle.size()) ++size_class;
+    const UINT size=16u<<size_class;
+    if(size<count || size>capacity) return E_INVALIDARG;
+    std::lock_guard guard(pool->lock);
+    auto& kind=pool->kinds[sampler];
+    VisibleHeapPool::Range range{};
+    if(!kind.idle[size_class].empty()) {range=kind.idle[size_class].back();kind.idle[size_class].pop_back();}
+    else {
+        if(kind.heaps.empty() || capacity-kind.used<size) {
+            Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+            const D3D12_DESCRIPTOR_HEAP_DESC desc{type,capacity,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+            const HRESULT hr=d3d12->CreateDescriptorHeap(&desc,IID_PPV_ARGS(&heap));if(FAILED(hr))return hr;
+            kind.heaps.push_back(std::move(heap));kind.used=0;kind.step=d3d12->GetDescriptorHandleIncrementSize(type);
         }
+        range={UINT(kind.heaps.size()-1),kind.used};kind.used+=size;
     }
-    UINT capacity=16;while(capacity<count && capacity<(1u<<20)) capacity<<=1;
-    if(type==D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) capacity=(std::min<UINT>)(capacity,D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE);
-    capacity=(std::max)(capacity,count);
-    const D3D12_DESCRIPTOR_HEAP_DESC desc{type,capacity,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
-    const HRESULT hr=d3d12->CreateDescriptorHeap(&desc,IID_PPV_ARGS(&out.heap));
-    if(SUCCEEDED(hr)) out.pool=pool;
-    return hr;
-}
+    out.heap=kind.heaps[range.heap].Get();out.pool=pool;out.index=range.heap;out.offset=range.offset;
+    out.size_class=size_class;out.step=kind.step;out.sampler=sampler;
+    return S_OK;
+} catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
 // Views share large CPU heaps: the NVIDIA 617 driver refuses a device's 4096th descriptor heap with E_OUTOFMEMORY.
 struct CpuDescriptorPool {
     std::mutex lock;
@@ -198,9 +222,13 @@ HRESULT allocate_cpu_descriptor(ID3D12Device* d3d12,const std::shared_ptr<CpuDes
     out.handle=pool->idle.back();pool->idle.pop_back();out.pool=pool;
     return S_OK;
 } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
+// Constant window snapshots are carved from large mapped upload pages; a page is reused once no
+// retained submission references it (a committed resource per window cost ~0.1 ms per draw slot).
+struct ConstantPage {Microsoft::WRL::ComPtr<ID3D12Resource> resource;BYTE* mapped=nullptr;UINT64 used=0;};
+struct ConstantWindow {std::shared_ptr<ConstantPage> page;UINT64 size=0;};
 struct GraphicsSubmission : GraphicsCommands {
     VisibleHeap resources,samplers;
-    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> constant_windows;
+    std::vector<ConstantWindow> constant_windows;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
@@ -233,8 +261,7 @@ struct Device : GraphicsObject {
     std::shared_ptr<ValueWrites> value_writes; // Pending writes keep it alive past the device.
     std::array<GraphicsCommands,64> idle_commands;
     SIZE_T idle_command_count=0;
-    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>,64> idle_constant_windows;
-    SIZE_T idle_constant_count=0; // At most 4 MiB of retired 64-KiB-or-smaller CB windows.
+    std::vector<std::shared_ptr<ConstantPage>> constant_pages; // Back is the carve page.
     bool suspended = false; // One gate for all contexts and presentation on this device.
     std::atomic<UINT64> diagnostic_list_sequence{0};
     ULONG legacy_dependents = 0; // Keeps storage alive without altering the public device count.
@@ -254,6 +281,7 @@ struct Device : GraphicsObject {
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
     };
     std::map<std::vector<BYTE>,GraphicsPipeline> graphics_pipelines; // Immutable state, shared by contexts on this device.
+    std::map<std::vector<UINT>,Microsoft::WRL::ComPtr<ID3DBlob>> graphics_root_layouts; // Serialized by descriptor-table layout.
     struct ComputePipeline {
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
@@ -264,7 +292,7 @@ struct Device : GraphicsObject {
     std::multimap<std::pair<std::uintptr_t,UINT>,Buffer*> constant_buffers; // Weak live aliases, protected by ownership.
     struct TimingWindow {
         UINT64 draws=0;
-        UINT64 replay_draws=0,batch_draws=0,batch_submissions=0,batch_single=0,constant_copies=0,constant_recording_copies=0;
+        UINT64 replay_draws=0,batch_draws=0,batch_submissions=0,batch_single=0,constant_copies=0,constant_recording_copies=0,TMPCB_aligned=0,TMPCB_bytes=0;LONGLONG TMPCB_time=0;
         UINT64 empty_draws=0,batch_scope_draws=0,queueable_draws=0;
         UINT64 input_bytes=0,unused_vertex_bytes=0,oversize_draws=0;
         std::array<UINT64,3> buffer_input{},buffer_uploaded{},buffer_reused{}; // CB / IA / other bind flags.
@@ -316,6 +344,9 @@ struct alignas(64) Context : GraphicsObject {
     Buffer* index_buffer = nullptr;
     DXGI_FORMAT index_format = DXGI_FORMAT_UNKNOWN;
     UINT index_offset = 0;
+    // Binding words (from render_targets) a deferred list set since it began. Native deferred
+    // command buffers replay set calls only, so unset registers keep the executing context's state.
+    std::bitset<2048> deferred_set;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> command_allocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list;
     Microsoft::WRL::ComPtr<ID3D12Fence> submission_fence;
@@ -333,11 +364,22 @@ struct alignas(64) Context : GraphicsObject {
         std::vector<TitleGpuResource*> resources;
         std::vector<Microsoft::WRL::ComPtr<IUnknown>> owners; // Public handles until registry publication owns the native images.
         std::vector<GraphicsSubmission> bindings;
+        // Reference 1401bdb60 transitions only on a state change. Textures keep their state
+        // until a changed use or batch closure; UAV writes still end for their ordering barrier.
+        struct OpenTexture {TitleGpuResource* gpu;D3D12_RESOURCE_STATES state;UINT first_mip;};
+        std::vector<OpenTexture> open_textures;
     };
     std::unique_ptr<DrawBatch> draw_batch;
     ~Context();
 };
 static_assert(offsetof(Context, private_data) == 24 && offsetof(Context, functions) == 0x3d0);
+static_assert((offsetof(Context,index_buffer)-offsetof(Context,render_targets))/sizeof(void*)<2048);
+template<class T> std::size_t binding_word(const Context& self,const T* field) {
+    return std::size_t(reinterpret_cast<const char*>(field)-reinterpret_cast<const char*>(&self.render_targets))/sizeof(void*);
+}
+template<class T> void mark_binding(Context* self,const T* first,std::size_t count=1) {
+    for(std::size_t i=0;i<count;++i)self->deferred_set.set(binding_word(*self,first+i));
+}
 template<class T,std::size_t Offset> T context_state(Context* self);
 template<class T,std::size_t Offset> void context_state(Context* self,T value);
 struct ResourceCopyRegion {
@@ -346,7 +388,7 @@ struct ResourceCopyRegion {
     bool has_box=false;
 };
 struct RecordedCommand {
-    enum Kind { draw, draw_indexed, clear_color, clear_depth, dispatch, gpu_event, cache_flush, update, gpu_wait, clear_uav, generate_mips, copy_structure_count, copy_resource, resolve, min_lod, write_value, query_end } kind;
+    enum Kind { draw, draw_indexed, clear_color, clear_depth, dispatch, gpu_event, cache_flush, update, gpu_wait, clear_uav, generate_mips, copy_structure_count, copy_resource, resolve, min_lod, write_value, query_end, execute_list } kind;
     std::unique_ptr<Context> state;
     BufferView* view = nullptr;
     std::array<FLOAT,4> color{};
@@ -393,6 +435,8 @@ struct Shader : GraphicsObject {
     // D3D12 consumes the validated DXBC after reference compatibility rewrites.
     std::vector<std::uint8_t> code;
     std::vector<D3D11_SHADER_INPUT_BIND_DESC> bindings;
+    // Never reused: names the immutable code in pipeline keys instead of the whole bytecode.
+    UINT64 identity = [] {static std::atomic<UINT64> next{0};return ++next;}();
 };
 static_assert(offsetof(Shader, device) == 16 && offsetof(Shader, private_data) == 24 && offsetof(Shader, native_flags) == 32);
 struct InputLayout : GraphicsObject {
@@ -475,8 +519,12 @@ struct alignas(16) Buffer : GraphicsObject {
     bool borrowed = false;
     std::shared_ptr<void> allocation_owner;
     std::vector<Microsoft::WRL::ComPtr<IUnknown>> constant_aliases;
+    Context* renamed_by = nullptr; // Immediate context whose version table names this buffer (guarded by renamed_buffers).
     ~Buffer();
 };
+// Immediate-context version tables key buffers without owning them (reference 1401ec430); Release may run
+// on any thread, so a dying buffer drops its entry under this lock.
+std::mutex renamed_buffers;
 static_assert(offsetof(Buffer, descriptor) == 32 && offsetof(Buffer, allocation_start) == 48);
 struct alignas(16) Texture : GraphicsObject {
     Device* device = nullptr;
@@ -907,12 +955,6 @@ void retire_graphics_submissions(Device* device,bool wait) {
             auto& idle=device->idle_commands[device->idle_command_count++];
             idle.allocator=std::move(retired.allocator);idle.list=std::move(retired.list);
         }
-        const auto recycle=[&](auto& windows) {
-            for(auto& window:windows)if(device->idle_constant_count<device->idle_constant_windows.size())
-                device->idle_constant_windows[device->idle_constant_count++]=std::move(window);
-        };
-        recycle(retired.constant_windows);
-        for(auto& draw:retired.recorded_draws)recycle(draw.constant_windows);
     }
 }
 void reuse_graphics_commands(Context* self) {
@@ -934,12 +976,17 @@ void publish_graphics_submission(Context* self,GraphicsSubmission&& retained,UIN
     self->device->submissions.push_back(std::move(retained));
     self->command_allocator.Reset();self->command_list.Reset();
 }
+std::array<std::atomic<UINT64>,12> TMPFIN{};
 void finish_draw_batch(Context* self) {
+    if(self->draw_batch && self->draw_batch->draws)++TMPFIN[0];
     if(!self->draw_batch) {set_title_gpu_batch_drain(nullptr,nullptr);return;}
     auto& batch=*self->draw_batch;
     if(batch.flushing)return;
     if(!batch.draws) {set_title_gpu_batch_drain(nullptr,nullptr);return;}
     batch.flushing=true;
+    for(const auto& open:batch.open_textures)
+        if(FAILED(end_title_gpu_texture(*open.gpu,self->command_list.Get())))default_trap("GPU batch texture end",58);
+    batch.open_textures.clear();
     auto hr=self->command_list->Close();GraphicsSubmission retained;
     if(SUCCEEDED(hr))hr=prepare_graphics_submission(self,batch.resources,self->submission_fence.Get(),retained);
     if(hr!=S_OK)default_trap("GPU batch retention",58);
@@ -1789,9 +1836,13 @@ void release_esram_alias(void* reservation) {
     if (!release || !release(reservation,0,MEM_RELEASE)) default_trap("resource ESRAM alias retirement",2);
 }
 Buffer::~Buffer() {
+    if(renamed_by) {
+        std::map<Buffer*,DeferredBuffer>::node_type entry; // Its version is released after the lock.
+        {std::lock_guard lock(renamed_buffers);entry=renamed_by->buffer_versions.extract(this);}
+    }
     constant_aliases.clear();
     // Queued native uses retain both the registry pin and its allocation callback.
-    if (gpu.resource && FAILED(release_title_gpu_resource(gpu, creation_fence.Get(), 0,true)))
+    if ((gpu.resource || gpu.representation) && FAILED(release_title_gpu_resource(gpu, creation_fence.Get(), 0,true)))
         default_trap("buffer allocation retirement", 2);
     if (esram_reservation) release_esram_alias(esram_reservation);
     allocation_owner.reset();
@@ -1886,8 +1937,9 @@ HRESULT create_buffer(Device* self, const LegacyBufferDesc* input, const D3D11_S
         auto buffer = std::make_unique<Buffer>();
         buffer->vtable = buffer_vtable().data(); buffer->flags = self->legacy ? 1 : 0; buffer->refcount = self->legacy ? 0 : 1;
         buffer->device = self; buffer->desc = desc;
-        HRESULT hr = self->d3d12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&buffer->creation_fence));
-        if (FAILED(hr)) return hr;
+        // Buffer initialization is CPU-only; actual queued uses already retain their submission fence.
+        buffer->creation_fence=self->retirement;
+        HRESULT hr=S_OK;
         if (placement) {
             buffer->borrowed=true; buffer->allocation_start=placement;
         } else if (esram) {
@@ -1904,7 +1956,8 @@ HRESULT create_buffer(Device* self, const LegacyBufferDesc* input, const D3D11_S
         if (initial && (!ReadProcessMemory(GetCurrentProcess(), data.pSysMem, buffer->allocation_start, d.ByteWidth, &read) || read != d.ByteWidth))
             return E_INVALIDARG;
         hr = acquire_title_gpu_buffer(buffer->allocation_start, d.ByteWidth, self->d3d12, buffer->gpu,
-            d.BindFlags & D3D11_BIND_UNORDERED_ACCESS ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE, true);
+            d.BindFlags & D3D11_BIND_UNORDERED_ACCESS ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE, true,
+            placement && d.BindFlags==D3D11_BIND_CONSTANT_BUFFER);
         if (FAILED(hr)) return hr;
         buffer->gpu.allocation_owner=buffer->allocation_owner;
         const UINT64 address = reinterpret_cast<std::uintptr_t>(buffer->allocation_start);
@@ -3590,6 +3643,12 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
             const auto& t=self->device->timing;
             std::fprintf(stderr,"xone-era: timing-batches replay=%llu empty=%llu scope=%llu queueable=%llu draws=%llu submissions=%llu single=%llu max=%u constant_copies=%llu recording_copies=%llu\n",
                 t.replay_draws,t.empty_draws,t.batch_scope_draws,t.queueable_draws,t.batch_draws,t.batch_submissions,t.batch_single,t.batch_max,t.constant_copies,t.constant_recording_copies);
+            std::fprintf(stderr,"xone-era: TMPCB aligned=%llu bytes=%llu ms=%.1f\n",t.TMPCB_aligned,t.TMPCB_bytes,timing_ms(t.TMPCB_time));
+            std::fprintf(stderr,"xone-era: TMPFIN total=%llu cbmap=%llu unbatched=%llu size=%llu canbegin=%llu cap=%llu input=%llu requested=%llu command=%llu\n",
+                TMPFIN[0].exchange(0),TMPFIN[1].exchange(0),TMPFIN[2].exchange(0),TMPFIN[3].exchange(0),TMPFIN[4].exchange(0),TMPFIN[5].exchange(0),TMPFIN[6].exchange(0),TMPFIN[7].exchange(0),TMPFIN[8].exchange(0));
+            std::fprintf(stderr,"xone-era: TMPREQ watched-range=%llu esram=%llu cpu-access=%llu fault=%llu drain=%llu cbcopy=%llu map=%llu\n",tmp_batch_request(1),tmp_batch_request(2),tmp_batch_request(3),tmp_batch_request(4),tmp_batch_request(5),tmp_batch_request(6),tmp_batch_request(7));
+            std::fprintf(stderr,"xone-era: TMPING proof=%llu noproof=%llu cmpbytes=%llu hit=%llu full=%llu fullbytes=%llu capture=%llu pages=%llu pagebytes=%llu\n",tmp_batch_request(8),tmp_batch_request(9),tmp_batch_request(10),tmp_batch_request(11),tmp_batch_request(12),tmp_batch_request(13),tmp_batch_request(14),tmp_batch_request(15),tmp_batch_request(16));
+            std::fprintf(stderr,"xone-era: TMPINGMS lock=%.0f claim=%.0f compare=%.0f prepare=%.0f total=%.0f\n",tmp_batch_request(17)/1e6,tmp_batch_request(18)/1e6,tmp_batch_request(19)/1e6,tmp_batch_request(20)/1e6,tmp_batch_request(21)/1e6);
             std::fprintf(stderr,"xone-era: timing-input bytes=%llu unused_vertex_bytes=%llu oversize_draws=%llu\n",t.input_bytes,t.unused_vertex_bytes,t.oversize_draws);
             for(UINT kind=0;kind<3;++kind)std::fprintf(stderr,"xone-era: timing-buffer %s input_bytes=%llu uploaded_bytes=%llu reused=%llu\n",
                 kind==0 ? "constant":kind==1 ? "vertex-index":"other",t.buffer_input[kind],t.buffer_uploaded[kind],t.buffer_reused[kind]);
@@ -3945,6 +4004,7 @@ bool bind_range(Context* self,std::array<T*,N>& current,UINT start,UINT count,T*
     for(UINT i=0;i<count;++i) if(next[i] && !valid(next[i])) return false;
     for(UINT i=0;i<count;++i) if(next[i]) {retain_recorded_binding(self,next[i]);add_ref(next[i]);}
     for(UINT i=0;i<count;++i) {if(current[start+i]) release(current[start+i]);current[start+i]=next[i];}
+    mark_binding(self,current.data()+start,count);
     if constexpr(std::is_same_v<T,BufferView> && N==D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT) {
         // An explicit binding replaces any inheritance of the same slots.
         std::erase_if(self->srv_inheritance,[&](const auto& remap){
@@ -4128,53 +4188,64 @@ template<UINT Stage,UINT Slot> void STDMETHODCALLTYPE context_constants1(Context
     for(UINT i=0;i<count;++i)self->constant_ranges[Stage][start+i]={offsets[i],lengths[i]};
 }
 HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_VIEW_DESC& out,
-                      std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& windows) {
+                      std::vector<ConstantWindow>& windows) {
     out={};auto* buffer=self->constants[stage][slot];if(!buffer)return S_OK;
     const auto range=self->constant_ranges[stage][slot];const UINT64 first=UINT64(range.first)*16;
     const UINT64 width=buffer->desc.standard.ByteWidth;
     if(first>=width)return S_OK; // The window has no overlap: reads zero.
     const UINT64 bytes=(std::min)(width-first,range.count ? UINT64(range.count)*16:UINT64(65536));
     const UINT aligned=UINT((bytes+255)&~UINT64{255});
-    if(!first && bytes==width && !(width&255) && !(buffer->gpu.offset&255)) {
+    if(!buffer->borrowed && !first && bytes==width && !(width&255) && !(buffer->gpu.offset&255)) {
+        const auto hr=realize_title_gpu_buffer(buffer->gpu);if(FAILED(hr))return hr;
         if(buffer->gpu.offset+first+aligned>buffer->gpu.resource->GetDesc().Width)return E_INVALIDARG;
         out={buffer->gpu.resource->GetGPUVirtualAddress()+buffer->gpu.offset+first,aligned};return S_OK;
     }
-    // Xbox windows use individual 16-byte constants (observed 168/7). Snapshot a
-    // partial window even when aligned, avoiding an upload of its entire ring buffer.
+    // Snapshot placement constants and partial windows (e.g. 168/7), so tiny aliases
+    // share upload pages instead of each materializing a 64-KiB native allocation.
     // Zero native CBV padding and retire prior GPU writes before a canonical map.
-    Microsoft::WRL::ComPtr<ID3D12Resource> copy;
-    for(SIZE_T i=0;i<self->device->idle_constant_count;++i)if(self->device->idle_constant_windows[i]->GetDesc().Width==aligned) {
-        copy=std::move(self->device->idle_constant_windows[i]);
-        self->device->idle_constant_windows[i]=std::move(self->device->idle_constant_windows[--self->device->idle_constant_count]);
-        break;
+    // shortcut: pages are never released while the device lives; upgrade if peak window use grows unbounded.
+    constexpr UINT64 page_bytes=4u<<20;
+    auto& pages=self->device->constant_pages;
+    if(pages.empty() || pages.back()->used+aligned>page_bytes) {
+        // Reuse a page no retained submission references; else map a new one.
+        auto idle=std::find_if(pages.begin(),pages.end(),[](const auto& page){return page.use_count()==1;});
+        if(idle!=pages.end()) {(*idle)->used=0;std::rotate(idle,idle+1,pages.end());}
+        else {
+            auto page=std::make_shared<ConstantPage>();
+            D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_UPLOAD;heap.CreationNodeMask=heap.VisibleNodeMask=1;
+            D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=page_bytes;
+            desc.Height=1;desc.DepthOrArraySize=1;desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            HRESULT hr=self->device->d3d12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&page->resource));
+            const D3D12_RANGE empty{};void* mapped=nullptr;
+            if(SUCCEEDED(hr))hr=page->resource->Map(0,&empty,&mapped);
+            if(FAILED(hr))return hr;
+            page->mapped=static_cast<BYTE*>(mapped);pages.push_back(std::move(page));
+        }
     }
-    D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_UPLOAD;heap.CreationNodeMask=heap.VisibleNodeMask=1;
-    D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=aligned;
-    desc.Height=1;desc.DepthOrArraySize=1;desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    HRESULT hr=copy ? S_OK:self->device->d3d12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&copy));
-    if(FAILED(hr))return hr;
-    void* destination=nullptr;const D3D12_RANGE empty{};
-    hr=copy->Map(0,&empty,&destination);if(FAILED(hr))return hr;
+    auto page=pages.back();const UINT64 at=page->used;page->used+=aligned;
+    void* destination=page->mapped+at;HRESULT hr=S_OK;
     std::memset(destination,0,aligned);
     hr=copy_title_gpu_batch_input(buffer->gpu,SIZE_T(first),SIZE_T(bytes),destination);
+    if(FAILED(hr))std::fprintf(stderr,"xone-era: TMPCB batch input failed 0x%08lX bytes=%llu width=%llu\n",hr,bytes,width);
     if(frame_timing()) {++self->device->timing.constant_copies;self->device->timing.constant_recording_copies+=hr==S_OK;}
     if(hr==S_FALSE) {
-        finish_draw_batch(self);
+        if(self->draw_batch && self->draw_batch->draws)++TMPFIN[1];finish_draw_batch(self);
         void* source=nullptr;hr=map_title_gpu_resource(buffer->gpu,&source,true,false);
         if(SUCCEEDED(hr)) {
             std::memcpy(destination,static_cast<const BYTE*>(source)+first,SIZE_T(bytes));
             hr=unmap_title_gpu_resource(buffer->gpu);
         }
+        if(FAILED(hr))std::fprintf(stderr,"xone-era: TMPCB map path failed 0x%08lX source=%p bytes=%llu width=%llu\n",hr,source,bytes,width);
     }
-    const D3D12_RANGE written{0,aligned};copy->Unmap(0,&written);if(FAILED(hr))return hr;
-    out={copy->GetGPUVirtualAddress(),aligned};windows.push_back(std::move(copy));return S_OK;
+    if(FAILED(hr))return hr;
+    out={page->resource->GetGPUVirtualAddress()+at,UINT(aligned)};windows.push_back({std::move(page),aligned});return S_OK;
 }
 template<UINT Stage,UINT Slot> void STDMETHODCALLTYPE context_shader(Context* self,Shader* shader) {
     if(shader && (shader->vtable!=shader_vtable().data() || shader->device!=self->device || shader->stage!=Stage)) {default_trap("ID3D11DeviceContextX",Slot);return;}
     retain_recorded_binding(self,shader);
     if(shader) add_ref(shader);
     if(self->shaders[Stage]) shader_release(self->shaders[Stage]);
-    self->shaders[Stage]=shader;
+    self->shaders[Stage]=shader;mark_binding(self,&self->shaders[Stage]);
     constexpr UINT offset=Stage==0 ? 0x188 : Stage==1 ? 0x180 : 0x1d0;
     if(!self->device->legacy || !(self->inline_state[0x370]&2))
         std::memcpy(self->inline_state.data()+offset-32,&shader,sizeof shader);
@@ -4184,7 +4255,7 @@ void STDMETHODCALLTYPE context_input_layout(Context* self,InputLayout* layout) {
     retain_recorded_binding(self,layout);
     if(layout) add_ref(layout);
     if(self->input_layout) input_layout_release(self->input_layout);
-    self->input_layout=layout;
+    self->input_layout=layout;mark_binding(self,&self->input_layout);
     if(!self->device->legacy || !(self->inline_state[0x370]&2))
         std::memcpy(self->inline_state.data()+0x178-32,&layout,sizeof layout);
 }
@@ -4195,7 +4266,7 @@ void STDMETHODCALLTYPE context_compute_shader(Context* self,Shader* shader) {
     retain_recorded_binding(self,shader);
     if(shader) add_ref(shader);
     if(self->compute_shader) shader_release(self->compute_shader);
-    self->compute_shader=shader;
+    self->compute_shader=shader;mark_binding(self,&self->compute_shader);
     if(self->device->legacy && (self->inline_state[0x370]&2))return;
     auto flags=context_state<UINT8,0x1f8>(self);
     if(!(flags&1) && context_state<Shader*,0x1f0>(self)!=shader) flags|=1;
@@ -4219,11 +4290,35 @@ void STDMETHODCALLTYPE context_vertex_samplers(Context* self,UINT start,UINT cou
         return sampler->vtable==sampler_vtable().data() && sampler->device==self->device;
     },sampler_release)) default_trap("ID3D11DeviceContextX",26);
 }
-void STDMETHODCALLTYPE context_compute_uavs(Context* self,UINT start,UINT count,BufferView* const* input) {
-    // 11295 1800153c0 takes four arguments; there is no desktop initial-counter array.
-    if(!bind_range(self,self->compute_uavs,start,count,input,[&](BufferView* view) {
+HRESULT execute_update(const RecordedCommand& command);
+HRESULT reset_uav_counters(Context* self,std::span<BufferView* const> views,std::span<const UINT> initial) try {
+    if(initial.empty())return S_OK;
+    if(views.size()!=initial.size())return E_INVALIDARG;
+    std::vector<std::shared_ptr<RecordedCommand>> resets;
+    for(SIZE_T i=0;i<views.size();++i)if(auto* view=views[i];view && view->counter_buffer && initial[i]!=UINT_MAX) {
+        auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::update;
+        command->update_resource=reinterpret_cast<IUnknown*>(view->counter_buffer);command->update_bytes.resize(4);
+        std::memcpy(command->update_bytes.data(),&initial[i],4);resets.push_back(std::move(command));
+    }
+    if(self->deferred)self->recording.insert(self->recording.end(),resets.begin(),resets.end());
+    else for(const auto& command:resets) {const auto hr=execute_update(*command);if(FAILED(hr))return hr;}
+    return S_OK;
+} catch(const std::bad_alloc&) {if(self->deferred)self->recording_error=E_OUTOFMEMORY;return E_OUTOFMEMORY;}
+void STDMETHODCALLTYPE context_compute_uavs(Context* self,UINT start,UINT count,BufferView* const* input,const UINT* initial) {
+    // Reference 14057b490/1401e9dd0 records the public fifth argument; 11295's four-argument UMD bind is internal.
+    std::array<BufferView*,64> next{};std::array<UINT,64> counters{};SIZE_T read=0;
+    bool valid=start<=next.size() && count<=next.size()-start &&
+        (!input || !count || (ReadProcessMemory(GetCurrentProcess(),input,next.data(),count*sizeof(void*),&read) && read==count*sizeof(void*))) &&
+        (!initial || !count || (ReadProcessMemory(GetCurrentProcess(),initial,counters.data(),count*sizeof(UINT),&read) && read==count*sizeof(UINT)));
+    for(UINT i=0;valid && i<count;++i)if(auto* view=next[i])
+        valid=view->vtable==uav_vtable().data() && view->device==self->device && view->view_type==3 && view->heap;
+    if(valid) {
+        const auto hr=reset_uav_counters(self,{next.data(),count},{counters.data(),initial ? count:0});
+        if(FAILED(hr)){std::fprintf(stderr,"xone-era: CS UAV counter reset failed 0x%08lX\n",hr);valid=false;}
+    }
+    if(!valid || !bind_range(self,self->compute_uavs,start,count,next.data(),[&](BufferView* view) {
         return view->vtable==uav_vtable().data() && view->device==self->device && view->view_type==3 && view->heap;
-    },view_release)) default_trap("ID3D11DeviceContextX",68);
+    },view_release)) (void)trap_slot<kind_context,68>(self,start,count,reinterpret_cast<std::uintptr_t>(input));
 }
 void STDMETHODCALLTYPE context_vertices(Context* self,UINT start,UINT count,Buffer* const* input,const UINT* strides,const UINT* offsets) {
     decltype(self->vertex_strides) next_strides{},next_offsets{}; SIZE_T read=0;
@@ -4251,21 +4346,21 @@ void STDMETHODCALLTYPE context_indices(Context* self,UINT format,Buffer* buffer,
     retain_recorded_binding(self,buffer);
     if(buffer) add_ref(buffer);
     if(self->index_buffer) buffer_release(self->index_buffer);
-    self->index_buffer=buffer;self->index_offset=offset;self->index_format=format ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
+    self->index_buffer=buffer;self->index_offset=offset;mark_binding(self,&self->index_buffer);self->index_format=format ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
 }
 void STDMETHODCALLTYPE context_set_raster(Context* self,RasterState* state) {
     if(state && (state->vtable!=raster_state_vtable().data() || state->device!=self->device)) {default_trap("ID3D11DeviceContextX",self->device->legacy ? 43 : 44);return;}
     retain_recorded_binding(self,state);
     if(state) add_ref(state);
     if(self->raster_state) raster_state_release(self->raster_state);
-    self->raster_state=state;
+    self->raster_state=state;mark_binding(self,&self->raster_state);
 }
 void STDMETHODCALLTYPE context_set_depth_state(Context* self,DepthState* state,UINT reference) {
     if(state && (state->vtable!=depth_state_vtable().data() || state->device!=self->device)) {default_trap("ID3D11DeviceContextX",self->device->legacy ? 36 : 37);return;}
     retain_recorded_binding(self,state);
     if(state) add_ref(state);
     if(self->depth_state) depth_state_release(self->depth_state);
-    self->depth_state=state; self->stencil_reference=reference;
+    self->depth_state=state; self->stencil_reference=reference;mark_binding(self,&self->depth_state);
 }
 void STDMETHODCALLTYPE context_set_blend(Context* self,BlendState* state,const FLOAT* factor,UINT mask) {
     const UINT slot=self->device->legacy ? 35 : 36;
@@ -4275,7 +4370,7 @@ void STDMETHODCALLTYPE context_set_blend(Context* self,BlendState* state,const F
     retain_recorded_binding(self,state);
     if(state) add_ref(state);
     if(self->blend_state) blend_state_release(self->blend_state);
-    self->blend_state=state; self->blend_factor=next; self->sample_mask=mask;
+    self->blend_state=state; self->blend_factor=next; self->sample_mask=mask;mark_binding(self,&self->blend_state);
 }
 void STDMETHODCALLTYPE context_set_render_targets(Context* self, UINT count, BufferView* const* views, BufferView* depth) {
     std::array<BufferView*,D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> next{};
@@ -4295,10 +4390,13 @@ void STDMETHODCALLTYPE context_set_render_targets(Context* self, UINT count, Buf
     for (auto* view : self->render_targets) if (view) view_release(view);
     if (self->depth_target) view_release(self->depth_target);
     self->render_targets = next; self->depth_target = depth;
+    // Reference 1401e9910: a draw bundle (deferred flag 0x20000) keeps the binding locally but records no
+    // target command, so replay draws into the executing context's targets.
+    if(self->deferred && (self->creation_flags&0x20000))return;
+    mark_binding(self,self->render_targets.data(),self->render_targets.size());mark_binding(self,&self->depth_target);
 }
 // Reference 1401e9910: each half is skipped by its KEEP count (UINT_MAX); the UAV half
 // rebinds all pixel slots, clearing those outside [start, start+count).
-HRESULT execute_update(const RecordedCommand& command);
 void STDMETHODCALLTYPE context_set_targets_and_uavs(Context* self,UINT count,BufferView* const* views,BufferView* depth,
                                                     UINT uav_start,UINT uav_count,BufferView* const* uavs,const UINT* initial) {
     if(uav_count!=UINT_MAX) {
@@ -4310,19 +4408,10 @@ void STDMETHODCALLTYPE context_set_targets_and_uavs(Context* self,UINT count,Buf
             valid=view->vtable==uav_vtable().data() && view->device==self->device && view->view_type==3 && view->heap;
         // Reference 1401e9910/14057b0b0: UINT_MAX preserves the shared hidden counter;
         // other values update it in context order, using the existing canonical ownership gate.
-        if(valid && initial)try {
-            std::vector<std::shared_ptr<RecordedCommand>> resets;
-            for(UINT i=0;i<uav_count;++i)if(auto* view=next[uav_start+i];view && view->counter_buffer && counters[i]!=UINT_MAX) {
-                auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::update;
-                command->update_resource=reinterpret_cast<IUnknown*>(view->counter_buffer);command->update_bytes.resize(4);
-                std::memcpy(command->update_bytes.data(),&counters[i],4);resets.push_back(std::move(command));
-            }
-            if(self->deferred)self->recording.insert(self->recording.end(),resets.begin(),resets.end());
-            else for(const auto& command:resets) {
-                const auto hr=execute_update(*command);
-                if(FAILED(hr)){std::fprintf(stderr,"xone-era: OM UAV counter reset failed 0x%08lX\n",hr);valid=false;break;}
-            }
-        }catch(const std::bad_alloc&){if(self->deferred)self->recording_error=E_OUTOFMEMORY;valid=false;}
+        if(valid) {
+            const auto hr=reset_uav_counters(self,{next.data()+uav_start,uav_count},{counters.data(),initial ? uav_count:0});
+            if(FAILED(hr)){std::fprintf(stderr,"xone-era: OM UAV counter reset failed 0x%08lX\n",hr);valid=false;}
+        }
         if(!valid || !bind_range(self,self->pixel_uavs,0,UINT(next.size()),next.data(),[&](BufferView* view) {
             return view->vtable==uav_vtable().data() && view->device==self->device && view->view_type==3 && view->heap;
         },view_release)) {
@@ -4380,7 +4469,7 @@ void STDMETHODCALLTYPE context_set_viewports(Context* self, UINT count, const D3
     if (!valid) {
         (void)trap_slot<kind_context,45>(self,count,reinterpret_cast<std::uintptr_t>(input)); return;
     }
-    self->viewports = next; self->viewport_count = count;
+    self->viewports = next; self->viewport_count = count; mark_binding(self,self->viewports.data());
 }
 void STDMETHODCALLTYPE context_get_viewports(Context* self, UINT* count, D3D11_VIEWPORT* out) {
     if (!count) return;
@@ -4414,7 +4503,7 @@ void STDMETHODCALLTYPE context_set_scissors(Context* self,UINT count,const D3D11
     if(count>next.size() || (count && (!input || !ReadProcessMemory(GetCurrentProcess(),input,next.data(),count*sizeof(*input),&read) || read!=count*sizeof(*input)))) {
         default_trap("ID3D11DeviceContextX",45);return;
     }
-    self->scissors=next;self->scissor_count=count;
+    self->scissors=next;self->scissor_count=count;mark_binding(self,self->scissors.data());
 }
 void STDMETHODCALLTYPE context_get_scissors(Context* self,UINT* count,D3D11_RECT* out) {
     if(!count)return;
@@ -4431,6 +4520,7 @@ std::unique_ptr<Context> capture_draw_state(Context* self) {
     const auto range=[&](auto& out,const auto& in) {
         for(SIZE_T i=0;i<out.size();++i) out[i]=retain(in[i]);
     };
+    std::unique_lock versions(renamed_buffers,std::defer_lock);if(!self->deferred)versions.lock();
     const auto retain_buffer=[&](Buffer* buffer) {
         const auto version=self->buffer_versions.find(buffer);
         if(version!=self->buffer_versions.end()) buffer=reinterpret_cast<Buffer*>(version->second.version.Get());
@@ -4439,7 +4529,7 @@ std::unique_ptr<Context> capture_draw_state(Context* self) {
     range(state->render_targets,self->render_targets);
     state->depth_target=retain(self->depth_target);
     state->viewports=self->viewports;state->viewport_count=self->viewport_count;
-    state->scissors=self->scissors;state->scissor_count=self->scissor_count;
+    state->scissors=self->scissors;state->scissor_count=self->scissor_count;state->deferred_set=self->deferred_set;
     state->raster_state=retain(self->raster_state);state->depth_state=retain(self->depth_state);
     state->blend_state=retain(self->blend_state);
     state->stencil_reference=self->stencil_reference;state->sample_mask=self->sample_mask;state->blend_factor=self->blend_factor;
@@ -4460,6 +4550,36 @@ std::unique_ptr<Context> capture_draw_state(Context* self) {
     state->vertex_strides=self->vertex_strides;state->vertex_offsets=self->vertex_offsets;
     state->index_buffer=retain_buffer(self->index_buffer);state->index_format=self->index_format;state->index_offset=self->index_offset;
     return state;
+}
+// Binding words a deferred list never set take the executing context's value at execution time.
+void inherit_unset_bindings(Context& to,const Context& from) {
+    const auto unset=[&](const auto* field){return !to.deferred_set.test(binding_word(to,field));};
+    const auto take=[](auto*& bound,auto* value,auto release){if(value!=bound){if(value)add_ref(value);if(bound)release(bound);bound=value;}};
+    const auto slots=[&](auto& bound,const auto& value,auto release){for(SIZE_T i=0;i<bound.size();++i)if(unset(&bound[i]))take(bound[i],value[i],release);};
+    if(unset(to.viewports.data())){to.viewports=from.viewports;to.viewport_count=from.viewport_count;}
+    if(unset(to.scissors.data())){to.scissors=from.scissors;to.scissor_count=from.scissor_count;}
+    slots(to.render_targets,from.render_targets,view_release);
+    if(unset(&to.depth_target))take(to.depth_target,from.depth_target,view_release);
+    if(unset(&to.raster_state))take(to.raster_state,from.raster_state,raster_state_release);
+    if(unset(&to.depth_state)){take(to.depth_state,from.depth_state,depth_state_release);to.stencil_reference=from.stencil_reference;}
+    if(unset(&to.blend_state)){take(to.blend_state,from.blend_state,blend_state_release);to.blend_factor=from.blend_factor;to.sample_mask=from.sample_mask;}
+    slots(to.shaders,from.shaders,shader_release);
+    if(unset(&to.compute_shader))take(to.compute_shader,from.compute_shader,shader_release);
+    if(unset(&to.input_layout))take(to.input_layout,from.input_layout,input_layout_release);
+    slots(to.compute_samplers,from.compute_samplers,sampler_release);
+    slots(to.pixel_samplers,from.pixel_samplers,sampler_release);
+    slots(to.vertex_samplers,from.vertex_samplers,sampler_release);
+    slots(to.geometry_samplers,from.geometry_samplers,sampler_release);
+    slots(to.compute_uavs,from.compute_uavs,view_release);
+    slots(to.pixel_uavs,from.pixel_uavs,view_release);
+    for(SIZE_T stage=0;stage<to.shader_resources.size();++stage)slots(to.shader_resources[stage],from.shader_resources[stage],view_release);
+    for(SIZE_T stage=0;stage<to.constants.size();++stage)for(SIZE_T i=0;i<to.constants[stage].size();++i)if(unset(&to.constants[stage][i])) {
+        take(to.constants[stage][i],from.constants[stage][i],buffer_release);to.constant_ranges[stage][i]=from.constant_ranges[stage][i];
+    }
+    for(SIZE_T i=0;i<to.vertex_buffers.size();++i)if(unset(&to.vertex_buffers[i])) {
+        take(to.vertex_buffers[i],from.vertex_buffers[i],buffer_release);to.vertex_strides[i]=from.vertex_strides[i];to.vertex_offsets[i]=from.vertex_offsets[i];
+    }
+    if(unset(&to.index_buffer)){take(to.index_buffer,from.index_buffer,buffer_release);to.index_format=from.index_format;to.index_offset=from.index_offset;}
 }
 HRESULT clear_view(Context* self,BufferView* view,const FLOAT* color,FLOAT depth,UINT clear_flags=D3D11_CLEAR_DEPTH,UINT8 stencil=0) {
     if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return clear_view(self,view,color,depth,clear_flags,stencil);});
@@ -4496,7 +4616,9 @@ HRESULT clear_view(Context* self,BufferView* view,const FLOAT* color,FLOAT depth
     const auto& desc=texture->desc.standard;
     const bool all_aspects=color || view->dsv_desc.Format==DXGI_FORMAT_D32_FLOAT || view->dsv_desc.Format==DXGI_FORMAT_D16_UNORM || (clear_flags&3)==3;
     const bool discard=all_aspects && !texture->volume && desc.MipLevels==1 && desc.ArraySize==1;
+    const auto TMPC0=timing_tick();
     if(SUCCEEDED(hr)) hr=begin_title_gpu_texture(texture->gpu,self->command_list.Get(),color ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_DEPTH_WRITE,discard,nullptr,false,self->device->queue);
+    const auto TMPC1=timing_tick();
     if(FAILED(hr)) return hr;
     if(color) self->command_list->ClearRenderTargetView(view->host,color,0,nullptr);
     else self->command_list->ClearDepthStencilView(view->host,static_cast<D3D12_CLEAR_FLAGS>(clear_flags),depth,stencil,0,nullptr);
@@ -4518,8 +4640,15 @@ HRESULT clear_view(Context* self,BufferView* view,const FLOAT* color,FLOAT depth
     if(!asynchronous && SUCCEEDED(hr)) hr=texture->creation_fence->SetEventOnCompletion(value,completed.Get());
     if(!asynchronous && SUCCEEDED(hr) && WaitForSingleObject(completed.Get(),5000)!=WAIT_OBJECT_0) hr=HRESULT_FROM_WIN32(ERROR_TIMEOUT);
     if(FAILED(hr)) default_trap("clear submission retirement",50);
+    const auto TMPC2=timing_tick();
     if(asynchronous)publish_graphics_submission(self,std::move(retained),value);
     else if(SUCCEEDED(hr))hr=complete_title_gpu_resource(texture->gpu,texture->creation_fence.Get(),value);
+    if(frame_timing() && timing_ms(timing_tick()-TMPC0)>=5) {
+        static std::atomic<UINT> TMPCLEAR{0};
+        if(TMPCLEAR.fetch_add(1)<120) std::fprintf(stderr,"xone-era: TMPCLEAR color=%u format=%u %ux%u mips=%u array=%u discard=%u async=%u begin=%.3f wait=%.3f complete=%.3f\n",
+            UINT(color!=nullptr),desc.Format,desc.Width,desc.Height,desc.MipLevels,desc.ArraySize,UINT(discard),UINT(asynchronous),
+            timing_ms(TMPC1-TMPC0),timing_ms(TMPC2-TMPC1),timing_ms(timing_tick()-TMPC2));
+    }
     if(SUCCEEDED(hr) && !color) hr=set_title_gpu_clear(texture->gpu,clear_flags,std::bit_cast<UINT32>(depth),stencil,true);
     return hr;
 }
@@ -4563,7 +4692,7 @@ HRESULT generate_mips(Context* self,BufferView* view) try {
     hr=self->device->d3d12->CreateDescriptorHeap(&heap,IID_PPV_ARGS(&targets));if(FAILED(hr))return hr;
     const UINT source_step=self->device->d3d12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     const UINT target_step=self->device->d3d12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    auto source_cpu=sources->GetCPUDescriptorHandleForHeapStart();auto target_cpu=targets->GetCPUDescriptorHandleForHeapStart();
+    auto source_cpu=sources.cpu();auto target_cpu=targets->GetCPUDescriptorHandleForHeapStart();
     for(UINT face=first_slice;face<first_slice+slices;++face)for(UINT mip=base+1;mip<base+levels;++mip) {
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};srv.Format=view->srv_desc.Format;srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
         srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Texture2DArray.MostDetailedMip=mip-1;
@@ -4581,7 +4710,7 @@ HRESULT generate_mips(Context* self,BufferView* view) try {
     }
     if(SUCCEEDED(hr))hr=begin_title_gpu_texture(texture->gpu,self->command_list.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET);
     if(FAILED(hr))return hr;
-    auto source=sources->GetGPUDescriptorHandleForHeapStart();auto target=targets->GetCPUDescriptorHandleForHeapStart();
+    auto source=sources.gpu();auto target=targets->GetCPUDescriptorHandleForHeapStart();
     // Reference 1405869a0: each array slice, then each next mip, preserving the guest context bindings.
     for(UINT face=first_slice;face<first_slice+slices;++face)for(UINT mip=base+1;mip<base+levels;++mip) {
         D3D12_RESOURCE_BARRIER barrier{};barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -4723,7 +4852,7 @@ HRESULT clear_uav(Context* self,BufferView* view,const std::array<UINT,4>* input
             self->device->d3d12->CreateUnorderedAccessView(gpu.resource,nullptr,&native,host);
         }
         hr=acquire_visible_heap(self->device->d3d12,self->device->visible_heaps,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,1,heap);
-        if(SUCCEEDED(hr)) self->device->d3d12->CopyDescriptorsSimple(1,heap->GetCPUDescriptorHandleForHeapStart(),host,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        if(SUCCEEDED(hr)) self->device->d3d12->CopyDescriptorsSimple(1,heap.cpu(),host,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     }
     if(SUCCEEDED(hr) && !self->submission_fence) hr=self->device->d3d12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&self->submission_fence));
     if(SUCCEEDED(hr) && !self->command_allocator) hr=self->device->d3d12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&self->command_allocator));
@@ -4741,10 +4870,10 @@ HRESULT clear_uav(Context* self,BufferView* view,const std::array<UINT,4>* input
     {
         ID3D12DescriptorHeap* heaps[]{heap.Get()};self->command_list->SetDescriptorHeaps(1,heaps);
         const auto host=buffer_heap ? buffer_heap.handle:view->host;
-        if(!float_clear) self->command_list->ClearUnorderedAccessViewUint(heap->GetGPUDescriptorHandleForHeapStart(),host,gpu.resource,values.data(),0,nullptr);
+        if(!float_clear) self->command_list->ClearUnorderedAccessViewUint(heap.gpu(),host,gpu.resource,values.data(),0,nullptr);
         else {
             const auto color=std::bit_cast<std::array<FLOAT,4>>(values);
-            self->command_list->ClearUnorderedAccessViewFloat(heap->GetGPUDescriptorHandleForHeapStart(),host,gpu.resource,color.data(),0,nullptr);
+            self->command_list->ClearUnorderedAccessViewFloat(heap.gpu(),host,gpu.resource,color.data(),0,nullptr);
         }
     }
     hr=buffer ? end_title_gpu_buffer(gpu,self->command_list.Get()) : end_title_gpu_texture(gpu,self->command_list.Get());
@@ -4875,8 +5004,51 @@ HRESULT indirect_signature(Device* self,UINT kind,ID3D12CommandSignature** out) 
     }
     *out=signature.Get();return S_OK;
 }
+// Recorded state executes with the immediate submission objects; every operation retires before reuse.
+struct ReplaySubmission {
+    Context* immediate;Context* recorded;
+    void swap() {
+        immediate->command_allocator.Swap(recorded->command_allocator);
+        immediate->command_list.Swap(recorded->command_list);
+        immediate->submission_fence.Swap(recorded->submission_fence);
+        std::swap(immediate->submission_value,recorded->submission_value);
+        std::swap(immediate->completed_draws,recorded->completed_draws);
+        std::swap(immediate->draw_batch,recorded->draw_batch);
+    }
+    ReplaySubmission(Context* a,Context* b):immediate(a),recorded(b) {
+        swap();recorded->replaying=true;
+        set_title_gpu_batch_drain([](void* p){finish_draw_batch(static_cast<Context*>(p));},recorded);
+    }
+    ~ReplaySubmission() {
+        recorded->replaying=false;swap();
+        set_title_gpu_batch_drain([](void* p){finish_draw_batch(static_cast<Context*>(p));},immediate);
+    }
+};
+// Capture the producer's bindings, then register the operation on the existing ordered worker.
+template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run run,bool preserve_batch) {
+    std::shared_ptr<Context> state;
+    try {state=capture_draw_state(self);} catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
+    if(indirect)add_ref(indirect);
+    // Register GPU ownership before returning, so canonical CPU reads cannot race an unstarted call.
+    return graphics_call(self->device,[self,state,indirect,run] {
+        HRESULT hr=S_OK;
+        {
+            std::lock_guard lock(self->device->list_execution);
+            if(self->device->legacy) {
+                if(!self->draw_batch)self->draw_batch=std::make_unique<Context::DrawBatch>();
+                self->draw_batch->enabled=true;
+            }
+            ReplaySubmission submission(self,state.get());
+            try {hr=run(state.get());} catch(const std::bad_alloc&) {hr=E_OUTOFMEMORY;}
+        }
+        if(indirect)buffer_release(indirect);
+        return hr;
+    },preserve_batch);
+}
+#define TMPFAIL(value) ([&](HRESULT TMPV,int TMPL){if(FAILED(TMPV))std::fprintf(stderr,"xone-era: TMPFAIL line=%d hr=0x%08lX\n",TMPL,TMPV);return TMPV;}((value),__LINE__))
 HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,UINT instances=1,UINT first_instance=0,Buffer* indirect=nullptr,UINT argument_offset=0) {
-    if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_draw(self,count,first,base,indexed,instances,first_instance,indirect,argument_offset);},true);
+    if(indirect){const auto hr=validate_indirect(self,indirect,argument_offset,indexed ? 20:16);if(FAILED(hr))return hr;}
+    if(!self->deferred && !graphics_worker(self->device))return queue_immediate(self,indirect,[=](Context* state) {return execute_draw(state,count,first,base,indexed,instances,first_instance,indirect,argument_offset);},true);
     if(self->device->legacy && !self->deferred && !self->replaying) {
         if(!self->draw_batch)self->draw_batch=std::make_unique<Context::DrawBatch>();
         self->draw_batch->enabled=true;
@@ -4888,14 +5060,14 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     if(!self->deferred)retire_graphics_submissions(self->device,self->device->submissions.size()>=64);
     if(!self->deferred)reuse_graphics_commands(self);
     const bool measure=frame_timing() && !self->deferred;
+
     if(measure && self->replaying)++self->device->timing.replay_draws;
     DrawTiming timing{measure ? &self->device->timing:nullptr,measure ? timing_tick():0};
     if(!self->deferred && self->device->suspended) return DXGI_ERROR_INVALID_CALL;
-    if(indirect){const auto hr=validate_indirect(self,indirect,argument_offset,indexed ? 20:16);if(FAILED(hr))return hr;}
     const auto failed=[&](HRESULT hr,UINT line) {
         std::fprintf(stderr,"xone-era: draw failure at era_d3d11x.cpp:%u HRESULT=0x%08lX submissions=%zu\n",line,hr,self->device->submissions.size());
         if(hr==E_OUTOFMEMORY) log_memory_pressure(self->device);
-        return hr;
+        return TMPFAIL(hr);
     };
     const auto unsupported=[&](UINT line) {
         std::fprintf(stderr,"xone-era: draw unsupported at era_d3d11x.cpp:%u\n",line);
@@ -4912,7 +5084,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         command->kind=indexed ? RecordedCommand::draw_indexed : RecordedCommand::draw;
         command->state=capture_draw_state(self);command->count=count;command->first=first;command->base=base;
         command->instances=instances;command->first_instance=first_instance;
-        const auto recorded=record_indirect(self,*command,indirect,argument_offset);if(FAILED(recorded))return recorded;
+        const auto recorded=record_indirect(self,*command,indirect,argument_offset);if(FAILED(recorded))return TMPFAIL(recorded);
         self->recording.push_back(std::move(command));
         return S_OK;
     }
@@ -4925,7 +5097,13 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         topology == 0x000003ffc0009e00ull ? D3D_PRIMITIVE_TOPOLOGY_POINTLIST : D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     // An empty D3D11 draw has no effect; without a viewport nothing is rasterized, so no
     // pixel or UAV output exists (FL11 vertex stages have no side effects, no SO is bound).
-    if((!indirect && (!count || !instances)) || !self->viewport_count) {if(measure)++self->device->timing.empty_draws;return S_OK;}
+    if((!indirect && (!count || !instances)) || !self->viewport_count) {
+        if(measure)++self->device->timing.empty_draws;
+        static std::atomic<UINT> TMPEMPTY{0};
+        if(const auto TMPN=TMPEMPTY.fetch_add(1);frame_timing() && TMPN%2000==0 && TMPN<120000)std::fprintf(stderr,"xone-era: TMPEMPTY replay=%u count=%u instances=%u viewports=%u indexed=%u indirect=%u rt0=%p\n",
+            UINT(self->replaying),count,instances,self->viewport_count,UINT(indexed),UINT(indirect!=nullptr),self->render_targets[0]);
+        return S_OK;
+    }
     if((indexed && !self->index_buffer) ||
         !self->viewport_count || primitive == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED) {
         std::fprintf(stderr,"xone-era: draw incomplete indexed=%u count=%u index=%p target=%p viewports=%u topology=0x%llX\n",
@@ -4988,10 +5166,16 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         ++table_count;
     }
     const D3D12_ROOT_SIGNATURE_DESC root_desc{table_count,parameters.data(),0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
-    Microsoft::WRL::ComPtr<ID3DBlob> serialized;
-    HRESULT hr=D3D12SerializeRootSignature(&root_desc,D3D_ROOT_SIGNATURE_VERSION_1,&serialized,nullptr);
+    std::vector<UINT> root_layout; // The tables and ranges fully determine root_desc.
+    for(UINT i=0;i<table_count;++i) {
+        root_layout.insert(root_layout.end(),{tables[i].stage,tables[i].kind,UINT(ranges[i].size())});
+        for(const auto& range:ranges[i])root_layout.insert(root_layout.end(),{range.BaseShaderRegister,range.NumDescriptors,range.OffsetInDescriptorsFromTableStart});
+    }
+    HRESULT hr=S_OK;
+    auto& serialized=self->device->graphics_root_layouts[root_layout];
+    if(!serialized)hr=D3D12SerializeRootSignature(&root_desc,D3D_ROOT_SIGNATURE_VERSION_1,&serialized,nullptr);
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
-    if(FAILED(hr)) return failed(hr,__LINE__);
+    if(FAILED(hr)){serialized.Reset();return failed(hr,__LINE__);}
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{};
     pipeline.pRootSignature=root.Get();
     pipeline.VS={self->shaders[1]->code.data(),self->shaders[1]->code.size()};
@@ -5050,7 +5234,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     if(self->depth_target) {
         auto* texture=static_cast<Texture*>(self->depth_target->resource);
         const UINT dsv_flags=self->depth_target->dsv_desc.Flags;
-        if(!same_samples(texture) || (self->depth_target->dsv_desc.Format!=DXGI_FORMAT_D32_FLOAT && !stencil_target) ||
+        if(!same_samples(texture) || (self->depth_target->dsv_desc.Format!=DXGI_FORMAT_D32_FLOAT && self->depth_target->dsv_desc.Format!=DXGI_FORMAT_D16_UNORM && !stencil_target) ||
             (dsv_flags&~(D3D11_DSV_READ_ONLY_DEPTH|D3D11_DSV_READ_ONLY_STENCIL))) {
             static std::atomic<UINT> observations{0};
             if(observations.fetch_add(1)<8) std::fprintf(stderr,"xone-era: draw unsupported depth samples=%u/%u format=%u flags=0x%X\n",texture->desc.standard.SampleDesc.Count,samples.Count,self->depth_target->dsv_desc.Format,self->depth_target->dsv_desc.Flags);
@@ -5078,7 +5262,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     fixed.VS={};fixed.PS={};fixed.DS={};fixed.HS={};fixed.GS={};fixed.CachedPSO={};
     append(&fixed,sizeof fixed);
     block(serialized->GetBufferPointer(),serialized->GetBufferSize());
-    for(const auto& shader:{pipeline.VS,pipeline.PS,pipeline.DS,pipeline.HS,pipeline.GS})block(shader.pShaderBytecode,shader.BytecodeLength);
+    for(UINT stage=0;stage<3;++stage){const UINT64 identity=self->shaders[stage] ? self->shaders[stage]->identity:0;append(&identity,sizeof identity);}
     append(&pipeline.InputLayout.NumElements,sizeof pipeline.InputLayout.NumElements);
     for(UINT i=0;i<pipeline.InputLayout.NumElements;++i) {
         auto element=pipeline.InputLayout.pInputElementDescs[i];const auto* name=element.SemanticName;element.SemanticName=nullptr;
@@ -5117,14 +5301,14 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     const auto pipeline_ready=measure ? timing_tick() : 0;
     if(FAILED(hr)) return failed(hr,__LINE__);
     VisibleHeap resource_heap,sampler_heap;
-    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> constant_windows;
+    std::vector<ConstantWindow> constant_windows;
     if(resources) hr=acquire_visible_heap(self->device->d3d12,self->device->visible_heaps,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,resources,resource_heap);
     if(SUCCEEDED(hr) && samplers) hr=acquire_visible_heap(self->device->d3d12,self->device->visible_heaps,D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,samplers,sampler_heap);
     if(FAILED(hr)) return failed(hr,__LINE__);
     for(UINT t=0;t<table_count;++t) {
         const auto& table=tables[t];const auto type=table.kind==2 ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         const UINT step=self->device->d3d12->GetDescriptorHandleIncrementSize(type);
-        auto handle=(table.kind==2 ? sampler_heap : resource_heap)->GetCPUDescriptorHandleForHeapStart();handle.ptr+=SIZE_T(table.offset)*step;
+        auto handle=(table.kind==2 ? sampler_heap : resource_heap).cpu();handle.ptr+=SIZE_T(table.offset)*step;
         for(UINT at=0;at<table.slots.size();++at,handle.ptr+=step) {
             const UINT i=table.slots[at];
             if(table.kind==0) {
@@ -5133,7 +5317,10 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
                     const D3D12_CONSTANT_BUFFER_VIEW_DESC none{};self->device->d3d12->CreateConstantBufferView(&none,handle);continue;
                 }
                 const auto copied=constant_windows.size();D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};
+                const auto TMPT0=measure ? timing_tick():0;
                 hr=constant_view(self,table.stage,i,desc,constant_windows);if(FAILED(hr))return failed(hr,__LINE__);
+                if(measure && copied!=constant_windows.size()) {auto& t=self->device->timing;t.TMPCB_time+=timing_tick()-TMPT0;
+                    t.TMPCB_aligned+=!(UINT64(self->constant_ranges[table.stage][i].first)*16%256);t.TMPCB_bytes+=desc.SizeInBytes;}
                 // A private window owns the GPU input; its canonical parent was synchronized during the copy.
                 if(copied==constant_windows.size() && desc.BufferLocation && !use(buffer,false,D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))return unsupported(__LINE__);
                 self->device->d3d12->CreateConstantBufferView(&desc,handle);
@@ -5279,8 +5466,11 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     });
     constexpr UINT64 batch_input_limit=8u<<20;
     UINT64 input_bytes=0;for(const auto& entry:uses)if(!entry.texture)input_bytes+=(entry.gpu->size+65535)&~UINT64{65535};
-    for(const auto& window:constant_windows)input_bytes+=(window->GetDesc().Width+65535)&~UINT64{65535};
-    const bool batched=self->draw_batch && self->draw_batch->enabled && queued && input_bytes<=batch_input_limit;
+    // Only new snapshots occupy a batch: constant windows now, buffer uploads after ingress. A current
+    // buffer is reused without a copy, so its size alone does not end the batch.
+    UINT64 snapshot_bytes=0;for(const auto& window:constant_windows)snapshot_bytes+=window.size; // Page-carved, 256-byte aligned.
+    input_bytes+=snapshot_bytes;
+    const bool batched=self->draw_batch && self->draw_batch->enabled && queued && snapshot_bytes<=batch_input_limit;
     if(measure) {
         auto& t=self->device->timing;t.queueable_draws+=queued;t.batch_scope_draws+=self->draw_batch && self->draw_batch->enabled;
         t.input_bytes+=input_bytes;t.oversize_draws+=input_bytes>batch_input_limit;
@@ -5298,10 +5488,17 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         }
     }
     if(self->draw_batch && self->draw_batch->draws) {
-        if(!batched || input_bytes>batch_input_limit-self->draw_batch->input_bytes)finish_draw_batch(self);
+        if(!batched || snapshot_bytes>batch_input_limit-self->draw_batch->input_bytes){++TMPFIN[batched ? 3:2];finish_draw_batch(self);}
         else for(const auto& entry:uses) {
+            const auto open=std::find_if(self->draw_batch->open_textures.begin(),self->draw_batch->open_textures.end(),[&](const auto& o){return o.gpu==entry.gpu;});
+            if(open!=self->draw_batch->open_textures.end()) {
+                if(entry.texture && open->state==entry.state && open->first_mip==entry.first_mip)continue;
+                // A changed use ends only this texture; its next begin resumes in the same list.
+                if(FAILED(end_title_gpu_texture(*open->gpu,self->command_list.Get()))) {finish_draw_batch(self);break;}
+                self->draw_batch->open_textures.erase(open);
+            }
             const auto allowed=can_begin_title_gpu_resource(*entry.gpu,self->command_list.Get(),entry.state,self->device->queue,entry.first_mip);
-            if(FAILED(allowed)) {finish_draw_batch(self);break;}
+            if(FAILED(allowed)) {++TMPFIN[4];finish_draw_batch(self);break;}
         }
     }
     if(!self->submission_fence) hr=self->device->d3d12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&self->submission_fence));
@@ -5314,16 +5511,28 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     }
     if(FAILED(hr)) return failed(hr,__LINE__);
     const auto ingress_started=measure ? timing_tick() : 0;
+    const auto open_texture=[&](const auto& entry) {
+        if(!batched || !entry.texture)return false;
+        const auto& open=self->draw_batch->open_textures;
+        return std::any_of(open.begin(),open.end(),[&](const auto& o){return o.gpu==entry.gpu;});
+    };
     for(auto& entry : uses) {
         const bool read_only=!(entry.state&(D3D12_RESOURCE_STATE_RENDER_TARGET|D3D12_RESOURCE_STATE_DEPTH_WRITE|D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        if(open_texture(entry))continue; // Already in this state in the batch's list.
         const auto entry_started=measure ? timing_tick() : 0;
         UINT64 uploaded_bytes=0;
-        hr=entry.texture ? begin_title_gpu_texture(*entry.gpu,self->command_list.Get(),entry.state,false,nullptr,read_only,queued || read_only ? self->device->queue:nullptr,entry.first_mip) : begin_title_gpu_buffer(*entry.gpu,self->command_list.Get(),entry.state,read_only,queued || read_only ? self->device->queue:nullptr,true,measure ? &uploaded_bytes:nullptr);
+        hr=entry.texture ? begin_title_gpu_texture(*entry.gpu,self->command_list.Get(),entry.state,false,nullptr,read_only,queued || read_only ? self->device->queue:nullptr,entry.first_mip) : begin_title_gpu_buffer(*entry.gpu,self->command_list.Get(),entry.state,read_only,queued || read_only ? self->device->queue:nullptr,true,&uploaded_bytes);
+        snapshot_bytes+=(uploaded_bytes+65535)&~UINT64{65535};
         if(measure && !entry.texture && SUCCEEDED(hr)) {
             const auto flags=static_cast<Buffer*>(entry.owner)->desc.standard.BindFlags;
             const UINT category=flags&D3D11_BIND_CONSTANT_BUFFER ? 0:flags&(D3D11_BIND_VERTEX_BUFFER|D3D11_BIND_INDEX_BUFFER) ? 1:2;
             auto& t=self->device->timing;t.buffer_input[category]+=entry.gpu->size;
             t.buffer_uploaded[category]+=uploaded_bytes;t.buffer_reused[category]+=!uploaded_bytes;
+            static std::atomic<UINT> TMPBIG{0};
+            if(entry.gpu->size>=(1u<<20) && timing_ms(timing_tick()-entry_started)>=5 && TMPBIG.fetch_add(1)<300) std::fprintf(stderr,"xone-era: TMPBIG size=%zu flags=0x%X misc=0x%X usage=%u cpu=0x%X uploaded=%llu ms=%.3f base=%p state=0x%X\n",
+                SIZE_T(entry.gpu->size),flags,static_cast<Buffer*>(entry.owner)->desc.standard.MiscFlags,static_cast<Buffer*>(entry.owner)->desc.standard.Usage,
+                static_cast<Buffer*>(entry.owner)->desc.standard.CPUAccessFlags,uploaded_bytes,timing_ms(timing_tick()-entry_started),
+                static_cast<std::uint8_t*>(entry.gpu->allocation)+entry.gpu->canonical_offset,entry.state);
         }
         if(measure) {
             const auto spent=timing_tick()-entry_started;const double ms=timing_ms(spent);
@@ -5369,7 +5578,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     if(heap_count) self->command_list->SetDescriptorHeaps(heap_count,heaps);
     for(UINT t=0;t<table_count;++t) {
         const auto& table=tables[t];const auto type=table.kind==2 ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        auto handle=(table.kind==2 ? sampler_heap : resource_heap)->GetGPUDescriptorHandleForHeapStart();
+        auto handle=(table.kind==2 ? sampler_heap : resource_heap).gpu();
         handle.ptr+=UINT64(table.offset)*self->device->d3d12->GetDescriptorHandleIncrementSize(type);
         self->command_list->SetGraphicsRootDescriptorTable(t,handle);
     }
@@ -5431,6 +5640,10 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         self->command_list->ResolveQueryData(probe_occlusion.Get(),D3D12_QUERY_TYPE_OCCLUSION,0,1,probe_output.Get(),sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
     }
     for(auto& entry : uses) {
+        if(open_texture(entry))continue;
+        if(batched && entry.texture && !(entry.state&D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) {
+            self->draw_batch->open_textures.push_back({entry.gpu,entry.state,entry.first_mip});continue;
+        }
         hr=entry.texture ? end_title_gpu_texture(*entry.gpu,self->command_list.Get()) : end_title_gpu_buffer(*entry.gpu,self->command_list.Get());
         if(FAILED(hr)) return failed(hr,__LINE__);
     }
@@ -5445,11 +5658,11 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
             batch.resources.push_back(entry.gpu);
         GraphicsSubmission bindings;bindings.resources=std::move(resource_heap);bindings.samplers=std::move(sampler_heap);
         bindings.root=root;bindings.pipeline=compiled;bindings.constant_windows=std::move(constant_windows);
-        batch.bindings.push_back(std::move(bindings));++batch.draws;batch.input_bytes+=input_bytes;
+        batch.bindings.push_back(std::move(bindings));++batch.draws;batch.input_bytes+=snapshot_bytes;
         set_title_gpu_batch_drain([](void* p){finish_draw_batch(static_cast<Context*>(p));},self);
         // Reference 1401bc880/1401bfe90 retains a bounded command stream; native batches
         // additionally cap draw count so a concurrent CPU observer can request prompt submission.
-        if(batch.draws>=32 || batch.requested.load())finish_draw_batch(self);
+        if(batch.draws>=32 || batch.input_bytes>=batch_input_limit || batch.requested.load()){++TMPFIN[batch.draws>=32 ? 5:batch.input_bytes>=batch_input_limit ? 6:7];finish_draw_batch(self);}
         submitted=retired=measure ? timing_tick():0;
     } else {
         hr=self->command_list->Close();if(FAILED(hr)) return failed(hr,__LINE__);
@@ -5528,11 +5741,12 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     return S_OK;
 }
 HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=nullptr,UINT argument_offset=0) {
+    if(indirect){const auto hr=validate_indirect(self,indirect,argument_offset,12);if(FAILED(hr))return hr;}
     const auto unsupported=[](UINT line) {
         std::fprintf(stderr,"xone-era: compute unsupported at era_d3d11x.cpp:%u\n",line);
         return DXGI_ERROR_UNSUPPORTED;
     };
-    if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_compute(self,x,y,z,indirect,argument_offset);});
+    if(!self->deferred && !graphics_worker(self->device))return queue_immediate(self,indirect,[=](Context* state) {return execute_compute(state,x,y,z,indirect,argument_offset);},false);
     std::unique_lock submission(self->device->list_execution,std::defer_lock);
     if(!self->deferred)submission.lock();
     if(!self->deferred)retire_graphics_submissions(self->device,self->device->submissions.size()>=64);
@@ -5540,7 +5754,6 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
     OperationTiming timing(frame_timing() && !self->deferred ? &self->device->timing.compute:nullptr);
     if(!self->deferred && self->device->suspended) return DXGI_ERROR_INVALID_CALL;
     if(x>65535 || y>65535 || z>65535) return E_INVALIDARG;
-    if(indirect){const auto hr=validate_indirect(self,indirect,argument_offset,12);if(FAILED(hr))return hr;}
     auto* shader=self->device->legacy && (self->inline_state[0x370]&2) ? self->compute_shader : context_state<Shader*,0x1f0>(self);
     struct Prefix {const void* table;UINT refs,flags;Device* device;void* data;UINT native_flags,stage;} prefix{};
     SIZE_T read=0;
@@ -5554,7 +5767,7 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
         }
         auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::dispatch;
         command->state=capture_draw_state(self);command->count=x;command->first=y;command->base=INT(z);
-        const auto recorded=record_indirect(self,*command,indirect,argument_offset);if(FAILED(recorded))return recorded;
+        const auto recorded=record_indirect(self,*command,indirect,argument_offset);if(FAILED(recorded))return TMPFAIL(recorded);
         self->recording.push_back(std::move(command));return S_OK;
     }
     const bool timed=frame_timing();const auto started=timed ? timing_tick():0;
@@ -5570,7 +5783,7 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
         hr=validated.load(shader->code.data(),shader->code.size(),5);
         if(SUCCEEDED(hr))hr=validate_native_compute(self->device,validated,&root,&pipeline,&counts);
     }
-    if(FAILED(hr)) return hr;
+    if(FAILED(hr)) return TMPFAIL(hr);
     if(counts[0]>self->shader_resources[5].size() || counts[1]>self->compute_uavs.size() ||
         counts[2]>self->constants[3].size() || counts[3]>self->compute_samplers.size()) return unsupported(__LINE__);
     // Reference 1402067e0: keep a successful compute pipeline in the device, independent of guest shader lifetime.
@@ -5597,25 +5810,25 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
     };
     if(indirect && !use(indirect->gpu,false,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT))return DXGI_ERROR_INVALID_CALL;
     ID3D12CommandSignature* signature=nullptr;
-    if(indirect){hr=indirect_signature(self->device,2,&signature);if(FAILED(hr))return hr;}
+    if(indirect){hr=indirect_signature(self->device,2,&signature);if(FAILED(hr))return TMPFAIL(hr);}
     const UINT resources=counts[0]+counts[1]+counts[2];
     VisibleHeap resource_heap,sampler_heap;
-    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> constant_windows;
+    std::vector<ConstantWindow> constant_windows;
     if(resources) hr=acquire_visible_heap(self->device->d3d12,self->device->visible_heaps,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,resources,resource_heap);
     if(SUCCEEDED(hr) && counts[3]) {
         hr=acquire_visible_heap(self->device->d3d12,self->device->visible_heaps,D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,counts[3],sampler_heap);
     }
-    if(FAILED(hr)) return hr;
+    if(FAILED(hr)) return TMPFAIL(hr);
     const UINT resource_stride=self->device->d3d12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     const UINT sampler_stride=self->device->d3d12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     UINT offset=0;
     for(UINT kind=0;kind<3;++kind) for(UINT i=0;i<counts[kind];++i,++offset) {
-        auto destination=resource_heap->GetCPUDescriptorHandleForHeapStart();destination.ptr+=SIZE_T(offset)*resource_stride;
+        auto destination=resource_heap.cpu();destination.ptr+=SIZE_T(offset)*resource_stride;
         if(kind==2) {
             auto* buffer=self->constants[3][i];
             if(!buffer){const D3D12_CONSTANT_BUFFER_VIEW_DESC none{};self->device->d3d12->CreateConstantBufferView(&none,destination);continue;} // Reads zero.
             const auto copied=constant_windows.size();D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};
-            hr=constant_view(self,3,i,desc,constant_windows);if(FAILED(hr))return hr;
+            hr=constant_view(self,3,i,desc,constant_windows);if(FAILED(hr))return TMPFAIL(hr);
             if(copied==constant_windows.size() && desc.BufferLocation && !use(buffer->gpu,false,D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))return unsupported(__LINE__);
             self->device->d3d12->CreateConstantBufferView(&desc,destination);
         } else {
@@ -5634,7 +5847,7 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
             const auto state=kind ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             if(view->resource->vtable==texture_vtable().data()) {
                 auto* texture=view->metadata_texture ? view->metadata_texture : static_cast<Texture*>(view->resource);
-                UINT first=0;if(!kind){hr=prepare_srv_residency(self->device,*view,first);if(FAILED(hr))return hr;}
+                UINT first=0;if(!kind){hr=prepare_srv_residency(self->device,*view,first);if(FAILED(hr))return TMPFAIL(hr);}
                 if(!use(texture->gpu,true,state,first)) return unsupported(__LINE__);
             } else if(view->resource->vtable==buffer_vtable().data()) {
                 if(!use(static_cast<Buffer*>(view->resource)->gpu,false,state)) return unsupported(__LINE__);
@@ -5645,7 +5858,7 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
     }
     for(UINT i=0;i<counts[3];++i) {
         auto* sampler=self->compute_samplers[i];if(!sampler) return unsupported(__LINE__);
-        auto destination=sampler_heap->GetCPUDescriptorHandleForHeapStart();destination.ptr+=SIZE_T(i)*sampler_stride;
+        auto destination=sampler_heap.cpu();destination.ptr+=SIZE_T(i)*sampler_stride;
         self->device->d3d12->CopyDescriptorsSimple(1,destination,sampler->host,D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     }
     if(!self->submission_fence) hr=self->device->d3d12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&self->submission_fence));
@@ -5656,13 +5869,13 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
         if(!self->command_list) hr=self->device->d3d12->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,self->command_allocator.Get(),pipeline.Get(),IID_PPV_ARGS(&self->command_list));
         else {hr=self->command_allocator->Reset();if(SUCCEEDED(hr)) hr=self->command_list->Reset(self->command_allocator.Get(),pipeline.Get());}
     }
-    if(FAILED(hr)) return hr;
+    if(FAILED(hr)) return TMPFAIL(hr);
     // Unsupported writeback batches retire synchronously and can reuse their existing uploads.
     const bool queued=std::all_of(uses.begin(),uses.end(),[](const auto& entry) {return !entry.writable || (entry.texture && entry.gpu->composite);});
     for(auto& entry:uses) {
         const bool read_only=!entry.writable;
         hr=entry.texture ? begin_title_gpu_texture(*entry.gpu,self->command_list.Get(),entry.state,false,nullptr,read_only,queued || read_only ? self->device->queue:nullptr,entry.first_mip) : begin_title_gpu_buffer(*entry.gpu,self->command_list.Get(),entry.state,read_only,queued || read_only ? self->device->queue:nullptr);
-        if(FAILED(hr)) return hr;
+        if(FAILED(hr)) return TMPFAIL(hr);
     }
     // Reference 1401f89d0 -> 1401bdea0 applies UAV states after SRVs, to the view's mip/slices only.
     for(UINT i=0;i<counts[1];++i)if(auto* view=self->compute_uavs[i];view && view->resource->vtable==texture_vtable().data()) {
@@ -5673,7 +5886,7 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
         const UINT mips=texture->volume ? texture->volume_desc.standard.MipLevels:texture->desc.standard.MipLevels;
         for(UINT slice=first;slice<first+slices;++slice) {
             hr=transition_title_gpu_texture_subresource(texture->gpu,self->command_list.Get(),slice*mips+view->desc.Texture2D.MipSlice,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            if(FAILED(hr))return hr;
+            if(FAILED(hr))return TMPFAIL(hr);
         }
     }
     self->command_list->SetPipelineState(pipeline.Get());
@@ -5683,7 +5896,7 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
     if(heap_count) self->command_list->SetDescriptorHeaps(heap_count,heaps);
     UINT parameter=0;offset=0;
     for(UINT kind=0;kind<4;++kind) if(counts[kind]) {
-        auto handle=kind==3 ? sampler_heap->GetGPUDescriptorHandleForHeapStart() : resource_heap->GetGPUDescriptorHandleForHeapStart();
+        auto handle=kind==3 ? sampler_heap.gpu() : resource_heap.gpu();
         if(kind!=3) {handle.ptr+=UINT64(offset)*resource_stride;offset+=counts[kind];}
         self->command_list->SetComputeRootDescriptorTable(parameter++,handle);
     }
@@ -5691,13 +5904,13 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
     else self->command_list->Dispatch(x,y,z);
     for(auto& entry:uses) {
         hr=entry.texture ? end_title_gpu_texture(*entry.gpu,self->command_list.Get()) : end_title_gpu_buffer(*entry.gpu,self->command_list.Get());
-        if(FAILED(hr)) return hr;
+        if(FAILED(hr)) return TMPFAIL(hr);
     }
-    hr=self->command_list->Close();if(FAILED(hr)) return hr;
+    hr=self->command_list->Close();if(FAILED(hr)) return TMPFAIL(hr);
     std::vector<TitleGpuResource*> submission_resources;submission_resources.reserve(uses.size());
     for(auto& entry:uses)submission_resources.push_back(entry.gpu);
     GraphicsSubmission retained;
-    hr=prepare_graphics_submission(self,submission_resources,self->submission_fence.Get(),retained);if(FAILED(hr))return hr;
+    hr=prepare_graphics_submission(self,submission_resources,self->submission_fence.Get(),retained);if(FAILED(hr))return TMPFAIL(hr);
     const bool asynchronous=hr==S_OK;
     if(asynchronous) {retained.resources=std::move(resource_heap);retained.samplers=std::move(sampler_heap);retained.root=root;retained.pipeline=pipeline;
         retained.constant_windows=std::move(constant_windows);}
@@ -5708,7 +5921,7 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
     if(!asynchronous && SUCCEEDED(hr) && WaitForSingleObject(completed.Get(),5000)!=WAIT_OBJECT_0) hr=HRESULT_FROM_WIN32(ERROR_TIMEOUT);
     if(FAILED(hr)) default_trap("compute submission retirement",41);
     if(asynchronous)publish_graphics_submission(self,std::move(retained),value);
-    else for(auto& entry:uses) {hr=complete_title_gpu_resource(*entry.gpu,self->submission_fence.Get(),value);if(FAILED(hr))return hr;}
+    else for(auto& entry:uses) {hr=complete_title_gpu_resource(*entry.gpu,self->submission_fence.Get(),value);if(FAILED(hr))return TMPFAIL(hr);}
     if(graphics_diagnostics.load()) {
         static std::atomic<UINT> observations{0};
         if(observations.fetch_add(1)<8) {
@@ -5843,7 +6056,7 @@ void STDMETHODCALLTYPE context_clear_state(Context* self) {
     // 11295 18000d060 preserves the public input-layout cache at +0x178.
     clear_context_bindings(self,self->device->legacy);
     self->viewports={}; self->viewport_count=0;
-    self->scissors={};self->scissor_count=0;
+    self->scissors={};self->scissor_count=0;self->deferred_set.set();
     self->vertex_strides={}; self->vertex_offsets={};
     self->index_format=DXGI_FORMAT_UNKNOWN; self->index_offset=0;
     self->stencil_reference=0; self->sample_mask=UINT_MAX; self->blend_factor={1,1,1,1};
@@ -5917,6 +6130,7 @@ HRESULT STDMETHODCALLTYPE context_finish_list(Context* self,BOOL,void** out) {
         static std::atomic<UINT> observations{0};
         if(observations.fetch_add(1)<8) std::fprintf(stderr,"xone-era: FinishCommandList commands=%zu flags=0x%X\n",list->commands.size(),list->context_flags);
     }
+    self->deferred_set.reset();
     if(out) {retain_device(self->device);*out=list.release();}
     return S_OK;
 }
@@ -6127,7 +6341,9 @@ HRESULT copy_resource(Context* self,GraphicsObject* destination,GraphicsObject* 
         }
     }
     bool overlap=false;
-    HRESULT hr=title_gpu_resources_overlap(target,input,overlap);if(FAILED(hr))return hr;
+    HRESULT hr=S_OK;
+    if(buffer)for(auto* gpu:{&target,&input})if(gpu->deferred_native){hr=realize_title_gpu_buffer(*gpu);if(FAILED(hr))return hr;}
+    hr=title_gpu_resources_overlap(target,input,overlap);if(FAILED(hr))return hr;
     const bool split=!same && (overlap || target.resource==input.resource);
     Microsoft::WRL::ComPtr<ID3D12Resource> scratch;
     if((buffer && same) || split) {
@@ -6346,6 +6562,7 @@ HRESULT copy_structure_count(Context* self,Buffer* destination,UINT offset,Buffe
     }
     // Reference 140560f70 leaves out-of-range copies unchanged; it permits byte offsets.
     if(offset>destination->desc.standard.ByteWidth || destination->desc.standard.ByteWidth-offset<4)return S_OK;
+    if(destination->gpu.deferred_native){const auto hr=realize_title_gpu_buffer(destination->gpu);if(FAILED(hr))return hr;}
     auto& target=destination->gpu;auto& counter=source->counter_buffer->gpu;
     if(target.resource==counter.resource)return DXGI_ERROR_UNSUPPORTED;
     HRESULT hr=S_OK;
@@ -6386,24 +6603,55 @@ void STDMETHODCALLTYPE context_copy_structure_count(Context* self,Buffer* destin
         (void)trap_slot<kind_context,49>(self,reinterpret_cast<std::uintptr_t>(destination),offset,reinterpret_cast<std::uintptr_t>(source));
     }
 }
+// Immediate-context versions current when a list was appended (reference op 0x14 precedes op 0x28 in the stream).
+using CurrentVersions=std::unordered_map<Buffer*,Microsoft::WRL::ComPtr<IUnknown>>;
+HRESULT execute_command_list(Context* self,CommandList* list,const Context& inherited,const CurrentVersions& versions);
+// 18000b510 ignores RestoreContextState: normal lists call 1800466e0(...,0),
+// clearing tracked state; Draw Bundles preserve bindings and invalidate GPU caches.
+void finish_command_list_state(Context* self,const CommandList* list) {
+    if(!(list->context_flags&0x20000)) context_clear_state(self);
+    context_state<UINT,0x168>(self,context_state<UINT,0x168>(self)|0x3f7fc0);
+    context_state<UINT,0x198>(self,UINT_MAX);
+    context_state<UINT8,0x1f8>(self,context_state<UINT8,0x1f8>(self)|1);
+}
 void STDMETHODCALLTYPE context_execute_list(Context* self,CommandList* list,BOOL) {
-    if(!self->deferred && !graphics_worker(self->device)) {graphics_call(self->device,[=] {context_execute_list(self,list,FALSE);});return;}
     struct Prefix {const void* table;ULONG flags,refs;Device* device;} prefix{};
     SIZE_T read=0;
     if(!list || !ReadProcessMemory(GetCurrentProcess(),list,&prefix,sizeof prefix,&read) || read!=sizeof prefix ||
         prefix.table!=command_list_vtable().data() || prefix.device!=self->device) {
         (void)trap_slot<kind_context,58>(self,reinterpret_cast<std::uintptr_t>(list));return;
     }
-    if(self->deferred) {
+    if(!self->deferred) {
+        // Reference 1401ebf10 appends command 0x28. Capture inherited bindings and renamed buffers here;
+        // native CPU aliases require resource ownership to be registered before this call returns.
+        std::shared_ptr<Context> inherited;auto versions=std::make_shared<CurrentVersions>();
         try {
-            self->recording.insert(self->recording.end(),list->commands.begin(),list->commands.end());
-            self->recorded_references.insert(self->recorded_references.end(),list->references.begin(),list->references.end());
+            inherited=capture_draw_state(self);
+            std::lock_guard lock(renamed_buffers);
+            for(const auto& [buffer,entry]:self->buffer_versions)versions->emplace(buffer,entry.version);
+        } catch(const std::bad_alloc&) {default_trap("command list submission",58);return;}
+        if(graphics_worker(self->device))execute_command_list(self,list,*inherited,*versions);
+        else {
+            add_ref(list);
+            graphics_call(self->device,[self,list,inherited,versions] {execute_command_list(self,list,*inherited,*versions);command_list_release(list);},self->device->legacy);
+        }
+        finish_command_list_state(self,list);
+        return;
+    }
+    {
+        try {
+            // Reference 1401ebf10 records op 0x28 with the parent's state at this boundary.
+            auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::execute_list;
+            command->state=capture_draw_state(self);command->update_resource=reinterpret_cast<IUnknown*>(list);
+            self->recording.push_back(std::move(command));
         }
         catch(const std::bad_alloc&) {self->recording_error=E_OUTOFMEMORY;default_trap("command list recording",58);}
         return;
     }
+}
+HRESULT execute_command_list(Context* self,CommandList* list,const Context& inherited,const CurrentVersions& versions) {
     std::lock_guard lock(self->device->list_execution);
-    if(self->device->suspended) { (void)trap_slot<kind_context,58>(self); return; }
+    if(self->device->suspended) { (void)trap_slot<kind_context,58>(self); return DXGI_ERROR_INVALID_CALL; }
     if(!self->draw_batch)self->draw_batch=std::make_unique<Context::DrawBatch>();
     struct BatchScope {
         Context* context;
@@ -6411,49 +6659,54 @@ void STDMETHODCALLTYPE context_execute_list(Context* self,CommandList* list,BOOL
             context->draw_batch->enabled=true;
             set_title_gpu_batch_drain([](void* p){finish_draw_batch(static_cast<Context*>(p));},context);
         }
-        ~BatchScope() {finish_draw_batch(context);context->draw_batch->enabled=false;set_title_gpu_batch_drain(nullptr,nullptr);}
+        // Legacy immediate draws keep their batch open with its drain registered (execute_draw); list
+        // boundaries do the same, so many small bundles share one submission until a CPU/fence/present drain.
+        ~BatchScope() {if(context->device->legacy)return;finish_draw_batch(context);context->draw_batch->enabled=false;set_title_gpu_batch_drain(nullptr,nullptr);}
     } batch_scope(self);
     for(SIZE_T i=0;i<list->commands.size();++i) {
         auto& command=*list->commands[i];
-        if(command.kind!=RecordedCommand::draw && command.kind!=RecordedCommand::draw_indexed)finish_draw_batch(self);
+        if(command.kind!=RecordedCommand::draw && command.kind!=RecordedCommand::draw_indexed && command.kind!=RecordedCommand::execute_list){if(self->draw_batch && self->draw_batch->draws)++TMPFIN[8];finish_draw_batch(self);}
         HRESULT hr=E_OUTOFMEMORY;
         try {
-            if(command.kind==RecordedCommand::draw || command.kind==RecordedCommand::draw_indexed || command.kind==RecordedCommand::dispatch) {
+            if(command.kind==RecordedCommand::draw || command.kind==RecordedCommand::draw_indexed || command.kind==RecordedCommand::dispatch || command.kind==RecordedCommand::execute_list) {
+                inherit_unset_bindings(*command.state,inherited);
                 // Reference 14057d340: inherited slots take the executing context's view at execution time.
                 for(const auto& [stage,slot,source_stage,source_slot]:command.state->srv_inheritance) {
-                    auto* view=self->shader_resources[source_stage][source_slot];
+                    auto* view=inherited.shader_resources[source_stage][source_slot];
                     auto*& bound=command.state->shader_resources[stage][slot];
                     if(view!=bound) {if(view)view_add_ref(view);if(bound)view_release(bound);bound=view;}
                 }
                 for(const auto& [stage,slot,source_stage,source_slot]:command.state->constant_inheritance) {
-                    auto* buffer=self->constants[source_stage][source_slot];
+                    auto* buffer=inherited.constants[source_stage][source_slot];
                     auto*& bound=command.state->constants[stage][slot];
                     if(buffer!=bound) {if(buffer)add_ref(buffer);if(bound)buffer_release(bound);bound=buffer;}
-                    command.state->constant_ranges[stage][slot]=self->constant_ranges[source_stage][source_slot];
+                    command.state->constant_ranges[stage][slot]=inherited.constant_ranges[source_stage][source_slot];
                 }
-                // Reuse the immediate submission objects; every operation retires before reuse.
-                struct Submission {
-                    Context* immediate;Context* recorded;
-                    void swap() {
-                        immediate->command_allocator.Swap(recorded->command_allocator);
-                        immediate->command_list.Swap(recorded->command_list);
-                        immediate->submission_fence.Swap(recorded->submission_fence);
-                        std::swap(immediate->submission_value,recorded->submission_value);
-                        std::swap(immediate->completed_draws,recorded->completed_draws);
-                        std::swap(immediate->draw_batch,recorded->draw_batch);
+                if(command.kind==RecordedCommand::execute_list)
+                    hr=execute_command_list(self,reinterpret_cast<CommandList*>(command.update_resource.Get()),*command.state,versions);
+                else {
+                    // Buffers the immediate context renamed read their current version for this execution only;
+                    // the recorded state keeps its own references for later executions.
+                    struct Versioned {
+                        std::vector<std::pair<Buffer**,Buffer*>> replaced;
+                        void use(Buffer*& slot,const CurrentVersions& current) {
+                            if(!slot)return;
+                            const auto found=current.find(slot);if(found==current.end())return;
+                            replaced.emplace_back(&slot,slot);slot=reinterpret_cast<Buffer*>(found->second.Get());
+                        }
+                        ~Versioned() {for(const auto& [slot,original]:replaced)*slot=original;}
+                    } versioned;
+                    if(!versions.empty()) {
+                        auto& state=*command.state;
+                        for(auto& stage:state.constants)for(auto& slot:stage)versioned.use(slot,versions);
+                        for(auto& slot:state.vertex_buffers)versioned.use(slot,versions);
+                        versioned.use(state.index_buffer,versions);
                     }
-                    Submission(Context* a,Context* b):immediate(a),recorded(b) {
-                        swap();recorded->replaying=true;
-                        set_title_gpu_batch_drain([](void* p){finish_draw_batch(static_cast<Context*>(p));},recorded);
-                    }
-                    ~Submission() {
-                        recorded->replaying=false;swap();
-                        set_title_gpu_batch_drain([](void* p){finish_draw_batch(static_cast<Context*>(p));},immediate);
-                    }
-                } submission(self,command.state.get());
-                auto* indirect=reinterpret_cast<Buffer*>(command.indirect_buffer.Get());
-                hr=command.kind==RecordedCommand::dispatch ? execute_compute(command.state.get(),command.count,command.first,UINT(command.base),indirect,command.indirect_offset) :
-                    execute_draw(command.state.get(),command.count,command.first,command.base,command.kind==RecordedCommand::draw_indexed,command.instances,command.first_instance,indirect,command.indirect_offset);
+                    ReplaySubmission submission(self,command.state.get());
+                    auto* indirect=reinterpret_cast<Buffer*>(command.indirect_buffer.Get());
+                    hr=command.kind==RecordedCommand::dispatch ? execute_compute(command.state.get(),command.count,command.first,UINT(command.base),indirect,command.indirect_offset) :
+                        execute_draw(command.state.get(),command.count,command.first,command.base,command.kind==RecordedCommand::draw_indexed,command.instances,command.first_instance,indirect,command.indirect_offset);
+                }
             } else if(command.kind==RecordedCommand::clear_uav)
                 hr=clear_uav(self,command.view,&command.clear_values,command.uav_float);
             else if(command.kind==RecordedCommand::update) hr=execute_update(command);
@@ -6471,21 +6724,16 @@ void STDMETHODCALLTYPE context_execute_list(Context* self,CommandList* list,BOOL
         } catch(const std::bad_alloc&) {}
         if(FAILED(hr)) {
             std::fprintf(stderr,"xone-era: ExecuteCommandList command=%zu kind=%u failed 0x%08lX\n",i,command.kind,hr);
-            default_trap("command list submission",58);return;
+            default_trap("command list submission",58);return hr;
         }
     }
-    finish_draw_batch(self);
-    // 18000b510 ignores RestoreContextState: normal lists call 1800466e0(...,0),
-    // clearing tracked state; Draw Bundles preserve bindings and invalidate GPU caches.
-    if(!(list->context_flags&0x20000)) context_clear_state(self);
-    context_state<UINT,0x168>(self,context_state<UINT,0x168>(self)|0x3f7fc0);
-    context_state<UINT,0x198>(self,UINT_MAX);
-    context_state<UINT8,0x1f8>(self,context_state<UINT8,0x1f8>(self)|1);
+    if(!self->device->legacy)finish_draw_batch(self);
     if(graphics_diagnostics.load()) {
         if(!list->commands.empty()) ++self->device->diagnostic_list_sequence;
         static std::atomic<UINT> observations{0};
         if(observations.fetch_add(1)<8) std::fprintf(stderr,"xone-era: ExecuteCommandList commands=%zu flags=0x%X completed after fences\n",list->commands.size(),list->context_flags);
     }
+    return S_OK;
 }
 void STDMETHODCALLTYPE context_flush(Context* self) {
     if(!self->deferred && !graphics_worker(self->device)) {graphics_call(self->device,[=] {context_flush(self);});return;}
@@ -6844,16 +7092,26 @@ HRESULT map_buffer(Context* self, Buffer* resource, UINT subresource,
     if (mode == D3D11_MAP_WRITE_NO_OVERWRITE &&
         (!(resource->desc.standard.BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER)) ||
          (resource->desc.standard.BindFlags & D3D11_BIND_SHADER_RESOURCE))) return unsupported();
-    if(self->deferred) {
-        const UINT supported=D3D11_BIND_VERTEX_BUFFER|D3D11_BIND_INDEX_BUFFER|D3D11_BIND_CONSTANT_BUFFER;
-        if(resource->desc.standard.BindFlags&~supported || resource->desc.standard.MiscFlags || resource->borrowed || resource->esram_reservation)
-            return unsupported();
-        auto previous=self->buffer_versions.find(resource);
-        if(previous!=self->buffer_versions.end() && previous->second.mapped) return HRESULT_FROM_WIN32(ERROR_BUSY);
+    const UINT renamable=D3D11_BIND_VERTEX_BUFFER|D3D11_BIND_INDEX_BUFFER|D3D11_BIND_CONSTANT_BUFFER;
+    const bool rename=!(resource->desc.standard.BindFlags&~renamable) && !resource->desc.standard.MiscFlags && !resource->borrowed && !resource->esram_reservation;
+    // Reference 1401ec430 renames WRITE_DISCARD on the immediate context too: queued draws keep the version
+    // they captured, and NO_OVERWRITE continues the current version.
+    // Immediate tables change only on this thread, but a dying buffer may erase its entry from any thread.
+    const auto versions=[&] {return std::unique_lock(renamed_buffers,std::defer_lock_t{});};
+    Microsoft::WRL::ComPtr<IUnknown> current;bool current_mapped=false;
+    {
+        auto lock=versions();if(!self->deferred)lock.lock();
+        if(const auto found=self->buffer_versions.find(resource);found!=self->buffer_versions.end()){current=found->second.version;current_mapped=found->second.mapped;}
+    }
+    if(self->deferred || (rename && (mode==D3D11_MAP_WRITE_DISCARD || current))) {
+        if(!rename)return unsupported();
+        if(current_mapped) return HRESULT_FROM_WIN32(ERROR_BUSY);
         Microsoft::WRL::ComPtr<IUnknown> version;
         if(mode==D3D11_MAP_WRITE_NO_OVERWRITE) {
-            if(previous==self->buffer_versions.end()) return DXGI_ERROR_INVALID_CALL;
-            version=previous->second.version;
+            if(!current) return DXGI_ERROR_INVALID_CALL;
+            version=current;
+            // Queued draws may still read this version; their ranges stay valid, but the CPU gate needs them retired.
+            if(!self->deferred)graphics_call(self->device,[] {});
         } else {
             // 11295 18000ff10 renames WRITE_DISCARD per context, never overwriting immediate storage.
             void* buffer=nullptr;
@@ -6866,8 +7124,13 @@ HRESULT map_buffer(Context* self, Buffer* resource, UINT subresource,
         const HRESULT hr=map_title_gpu_resource(renamed->gpu,&address,true);
         if(FAILED(hr)) return hr;
         try {
-            DeferredBuffer entry;entry.original=reinterpret_cast<IUnknown*>(resource);entry.version=version;entry.mapped=true;
-            self->buffer_versions.insert_or_assign(resource,std::move(entry));
+            DeferredBuffer entry;entry.version=version;entry.mapped=true;
+            std::map<Buffer*,DeferredBuffer>::node_type replaced; // Released after the lock.
+            auto lock=versions();
+            if(self->deferred)entry.original=reinterpret_cast<IUnknown*>(resource);
+            else {lock.lock();resource->renamed_by=self;}
+            replaced=self->buffer_versions.extract(resource);
+            self->buffer_versions.emplace(resource,std::move(entry));
         } catch(const std::bad_alloc&) {
             if(FAILED(unmap_title_gpu_resource(renamed->gpu))) default_trap("deferred map rollback",15);
             return E_OUTOFMEMORY;
@@ -6876,6 +7139,7 @@ HRESULT map_buffer(Context* self, Buffer* resource, UINT subresource,
         out->pData=address;out->RowPitch=out->DepthPitch=resource->desc.standard.ByteWidth;
         return S_OK;
     }
+    graphics_call(self->device,[] {}); // In-place storage: queued draws reading it retire first.
     void* address = nullptr;
     const HRESULT hr = map_title_gpu_resource(resource->gpu, &address,true);
     if (hr == E_PENDING) {
@@ -6950,16 +7214,17 @@ void STDMETHODCALLTYPE context_unmap_buffer(Context* self, Buffer* resource) {
         return;
     }
     if(resource && resource->vtable==buffer_vtable().data() && resource->device==self->device) {
-        if(self->deferred) {
+        std::unique_lock versions(renamed_buffers,std::defer_lock);if(!self->deferred)versions.lock();
+        auto version=self->buffer_versions.find(resource);
+        if(self->deferred || version!=self->buffer_versions.end()) {
             // UMD 11295 1800104f0 returns immediately for dynamic resources; reference 140560710 is RET.
             // Retire a real CPU mapping when present, but a redundant Unmap owns no work.
             if(self->device->legacy && resource->desc.standard.Usage==D3D11_USAGE_DYNAMIC) hr=S_OK;
-            auto version=self->buffer_versions.find(resource);
             if(version!=self->buffer_versions.end() && version->second.mapped) {
                 hr=unmap_title_gpu_resource(reinterpret_cast<Buffer*>(version->second.version.Get())->gpu);
                 if(SUCCEEDED(hr)) version->second.mapped=false;
             }
-        } else hr=unmap_title_gpu_resource(resource->gpu);
+        } else {versions.unlock();hr=unmap_title_gpu_resource(resource->gpu);}
     }
     if(FAILED(hr)) {
         if(graphics_diagnostics.load()) std::fprintf(stderr,"xone-era: Unmap buffer caller=%p deferred=%u resource=%p failed 0x%08lX\n",_ReturnAddress(),self->deferred,resource,hr);
@@ -7627,8 +7892,10 @@ HRESULT copy_xg_texture(void* opaque, bool into_tiled, void* linear, void* tiled
         auto* metadata = static_cast<unsigned char*>(tiled) + context->htile.offset;
         if(!into_tiled) {
             UINT32 first=0;std::memcpy(&first,metadata,4);
-            if(first!=expanded && !context->stencil.bytes && context->bytes_per_block==4 && clear && (clear->known&1) &&
-                ((clear->depth==0 && first==0) || (clear->depth==0x3f800000u && first==0xfffffff0u))) {
+            // With stencil, word 0 is ZMask 0 and SMem 0 with a zero HiZ range: both planes hold the known clear.
+            const bool stencil_cleared=context->stencil.bytes && context->bytes_per_block==8 && clear && (clear->known&3)==3 && clear->depth==0 && first==0;
+            if(stencil_cleared || (first!=expanded && !context->stencil.bytes && context->bytes_per_block==4 && clear && (clear->known&1) &&
+                ((clear->depth==0 && first==0) || (clear->depth==0x3f800000u && first==0xfffffff0u)))) {
                 // GCN ZMask=0 uses DB_DEPTH_CLEAR. Only proven exact 0/1 clears are decoded.
                 bool uniform=true;
                 for(SIZE_T at=0;uniform && at<context->htile.bytes;at+=4) {
@@ -7641,8 +7908,9 @@ HRESULT copy_xg_texture(void* opaque, bool into_tiled, void* linear, void* tiled
                     }
                 }
                 if(uniform) {
+                    const UINT64 element=stencil_cleared ? UINT64(clear->stencil)<<32 | clear->depth : clear->depth;
                     for(UINT y=0;y<height;++y) for(UINT x=0;x<width*context->samples;++x)
-                        std::memcpy(static_cast<unsigned char*>(linear)+SIZE_T(y)*row_pitch+SIZE_T(x)*4,&clear->depth,4);
+                        std::memcpy(static_cast<unsigned char*>(linear)+SIZE_T(y)*row_pitch+SIZE_T(x)*context->bytes_per_block,&element,context->bytes_per_block);
                     return S_OK; // The compressed clear is authoritative; base-plane bytes may be stale.
                 }
             }
@@ -7661,7 +7929,7 @@ HRESULT copy_xg_texture(void* opaque, bool into_tiled, void* linear, void* tiled
             // low four ZMask bits as compression; the remaining depth-only bits are HiZ bounds.
             const bool expanded_depth=!context->stencil.bytes && (word&15u)==15u;
             if (word!=expanded && !expanded_depth) {
-                if(graphics_diagnostics.load()) std::fprintf(stderr,"xone-era: unsupported HTILE word=0x%08X expected expanded=0x%08X offset=%llu\n",word,expanded,UINT64(at));
+                {static std::atomic<UINT> TMPH{0};if(TMPH.fetch_add(1)<20)std::fprintf(stderr,"xone-era: TMPHTILE word=0x%08X expanded=0x%08X offset=%llu samples=%u stencil=%zu bpb=%u %ux%u clear=%u depth=0x%08X bypass=%u pitch_tiles=%u\n",word,expanded,UINT64(at),context->samples,SIZE_T(context->stencil.bytes),context->bytes_per_block,width,height,clear?clear->known:99u,clear?clear->depth:0u,clear?UINT(clear->bypass_htile):9u,UINT(context->htile_pitch_tiles));}
                 return DXGI_ERROR_UNSUPPORTED;
             }
         }

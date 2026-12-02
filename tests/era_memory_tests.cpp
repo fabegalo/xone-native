@@ -301,6 +301,15 @@ HRESULT linear_texture_copy(void* opaque, bool into_tiled, void* linear, void* c
     for (UINT mip = 0; mip < subresource; ++mip) offset += (std::max)(1u, fixture->width >> mip) * (std::max)(1u, fixture->height >> mip) * 4;
     const UINT row_bytes = (std::max)(1u, fixture->width >> subresource) * 4, rows = (std::max)(1u, fixture->height >> subresource);
     if (pitch < row_bytes || UINT64(pitch) * rows > slice) return E_INVALIDARG;
+    if(!subresource && !fixture->offsets.empty()) {
+        if(fixture->offsets.size()!=SIZE_T(fixture->width)*rows)return E_INVALIDARG;
+        for(UINT y=0;y<rows;++y)for(UINT x=0;x<fixture->width;++x) {
+            auto* a=static_cast<BYTE*>(canonical)+fixture->offsets[y*fixture->width+x];
+            auto* b=static_cast<BYTE*>(linear)+y*pitch+x*4;
+            std::memcpy(into_tiled ? a:b,into_tiled ? b:a,4);
+        }
+        return S_OK;
+    }
     for (UINT row = 0; row < rows; ++row) {
         auto* a = static_cast<unsigned char*>(canonical) + offset + row * row_bytes;
         auto* b = static_cast<unsigned char*>(linear) + row * pitch;
@@ -903,6 +912,68 @@ int main(int argc, char** argv) {
         check(info.State == MEM_FREE, "last aligned owner frees canonical and GPU representations together");
     }
     {
+        // Placement constants use CPU snapshots until an operation needs their native buffer.
+        auto* canonical=static_cast<BYTE*>(allocate(65536,attributes));if(!canonical)return 1;
+        std::memset(canonical,0x37,65536);std::array<TitleGpuResource,64> logical;
+        bool deferred=true;
+        for(SIZE_T i=0;i<logical.size();++i) {
+            if(acquire_title_gpu_buffer(canonical+i*128,128,device.Get(),logical[i],D3D12_RESOURCE_FLAG_NONE,true,true)!=S_OK)return 1;
+            deferred=deferred && !logical[i].resource && logical[i].representation && logical[i].deferred_native;
+        }
+        check(deferred,"placement constant windows retain validated ownership without 64-KiB native allocations");
+        std::array<BYTE,16> copied{};
+        check(copy_title_gpu_batch_input(logical[0],16,copied.size(),copied.data())==S_OK &&
+            std::all_of(copied.begin(),copied.end(),[](BYTE value){return value==0x37;}) && !logical[0].resource,
+            "constant snapshots copy canonical bytes without realizing a native buffer");
+        TitleGpuResource invalid,native;
+        check(FAILED(acquire_title_gpu_buffer(canonical+65520,128,device.Get(),invalid,D3D12_RESOURCE_FLAG_NONE,true,true)) && !invalid.representation,
+            "deferred native allocation still rejects an invalid canonical range at creation");
+        check(acquire_title_gpu_buffer(canonical,128,device.Get(),native,D3D12_RESOURCE_FLAG_NONE,true)==S_OK && native.resource &&
+            !logical[0].resource && copy_title_gpu_batch_input(logical[0],0,copied.size(),copied.data())==S_OK,
+            "another owner can realize the shared native image while older logical owners remain valid");
+        void* mapped=nullptr;
+        if(map_title_gpu_resource(logical[1],&mapped)!=S_OK || mapped!=canonical+128)return 1;
+        std::memset(mapped,0x91,128);
+        if(unmap_title_gpu_resource(logical[1])!=S_OK || FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)))return 1;
+        if(begin_title_gpu_buffer(logical[1],list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true)!=S_OK)return 1;
+        check(logical[1].resource && !logical[1].deferred_native,"first native GPU use realizes the existing logical buffer");
+        list->CopyBufferRegion(readback.Get(),0,logical[1].resource,0,128);
+        if(end_title_gpu_buffer(logical[1],list.Get())!=S_OK || FAILED(list->Close()))return 1;
+        ComPtr<ID3D12Fence> done;if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&done))))return 1;
+        queue->ExecuteCommandLists(1,lists);HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!event)return 1;
+        const bool complete=SUCCEEDED(queue->Signal(done.Get(),1)) && SUCCEEDED(done->SetEventOnCompletion(1,event)) && WaitForSingleObject(event,3000)==WAIT_OBJECT_0;
+        CloseHandle(event);if(!complete || complete_title_gpu_resource(logical[1],done.Get(),1)!=S_OK || FAILED(readback->Map(0,nullptr,&mapped)))return 1;
+        check(std::all_of(static_cast<BYTE*>(mapped),static_cast<BYTE*>(mapped)+128,[](BYTE value){return value==0x91;}),
+            "realized GPU storage receives the latest canonical bytes after CPU-only mapping");
+        readback->Unmap(0,nullptr);release(canonical,attributes);
+        MEMORY_BASIC_INFORMATION info{};VirtualQuery(canonical,&info,sizeof info);
+        check(info.State==MEM_COMMIT,"logical constant ownership preserves a retiring canonical allocation");
+        if(release_title_gpu_resource(native,done.Get(),1)!=S_OK)return 1;
+        for(auto& resource:logical)if(release_title_gpu_resource(resource,done.Get(),1)!=S_OK)return 1;
+        VirtualQuery(canonical,&info,sizeof info);
+        check(info.State==MEM_FREE,"logical and realized owners retire through one registry and release the original allocation once");
+    }
+    {
+        // A committed 256-byte buffer occupies at least one 64-KiB allocation.
+        constexpr SIZE_T count=1056,capacity=(64u<<20)/D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        forget_title_gpu_pools(device.Get());
+        auto* canonical=static_cast<BYTE*>(allocate(count*128,attributes));if(!canonical)return 1;
+        std::vector<TitleGpuResource> resources(count);std::vector<ComPtr<ID3D12Resource>> original(count);
+        for(SIZE_T i=0;i<count;++i) {
+            if(acquire_title_gpu_buffer(canonical+i*128,128,device.Get(),resources[i],D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+            original[i]=resources[i].resource;
+        }
+        for(auto& resource:resources)if(release_title_gpu_resource(resource,fence.Get(),fence->GetCompletedValue())!=S_OK)return 1;
+        SIZE_T reused=0;
+        for(SIZE_T i=0;i<count;++i) {
+            if(acquire_title_gpu_buffer(canonical+i*128,128,device.Get(),resources[i],D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+            reused+=std::any_of(original.begin(),original.end(),[&](const auto& previous){return previous.Get()==resources[i].resource;});
+        }
+        check(reused==capacity,"the 64-MiB native buffer cache charges committed allocation bytes instead of tiny logical widths");
+        for(auto& resource:resources)if(release_title_gpu_resource(resource,fence.Get(),fence->GetCompletedValue())!=S_OK)return 1;
+        original.clear();forget_title_gpu_pools(device.Get());release(canonical,attributes);
+    }
+    {
         // One real command list reads 43 changing canonical snapshots before its single fence.
         auto* source=static_cast<UINT*>(allocate(256,attributes));if(!source)return 1;
         TitleGpuResource input;ComPtr<ID3D12CommandAllocator> batch_allocator;ComPtr<ID3D12GraphicsCommandList> batch_list;
@@ -930,7 +1001,9 @@ int main(int argc, char** argv) {
         for(UINT epoch=0;epoch<4;++epoch) {
             if(epoch && (FAILED(batch_allocator->Reset()) || FAILED(batch_list->Reset(batch_allocator.Get(),nullptr))))return 1;
             for(UINT i=0;i<43;++i) {
-                source[0]=100*(epoch/2)+(epoch&1 ? 21-i/2:i/2);source[1]=0x12345678;
+                const UINT desired=100*(epoch/2)+(epoch&1 ? 21-i/2:i/2);
+                if(source[0]!=desired)source[0]=desired;
+                if(source[1]!=0x12345678)source[1]=0x12345678;
                 const bool cache_input=!(epoch==1 && i<2);UINT64 uploaded=UINT64_MAX;
                 if(FAILED(begin_title_gpu_buffer(input,batch_list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true,queue.Get(),cache_input,&uploaded)) ||
                     set_title_gpu_batch_request(input,&requested,[](void* p){++*static_cast<std::atomic<UINT>*>(p);},&notifications)!=S_OK)return 1;
@@ -1003,6 +1076,117 @@ int main(int argc, char** argv) {
         output->Unmap(0,nullptr);
         check(release_title_gpu_resource(input,batch_fence.Get(),6)==S_OK,"batch lease and original buffer retire without leaking ownership");
         release(source,attributes);
+    }
+    for(const SIZE_T bytes:{SIZE_T(16),SIZE_T(127),SIZE_T(4096),SIZE_T(4113),SIZE_T(65543),SIZE_T(4u<<20)}) {
+        constexpr UINT64 graphics_attributes=0x64804000;
+        auto* owned=static_cast<BYTE*>(allocate(2*bytes+65536,graphics_attributes));if(!owned)return 1;
+        auto* first=reinterpret_cast<BYTE*>(((reinterpret_cast<std::uintptr_t>(owned)+65535)&~std::uintptr_t(65535))+13);
+        auto* shared=first+(bytes>4096 ? bytes-4096:bytes/2);
+        std::memset(first,0x31,2*bytes);
+        TitleGpuResource left,right;
+        ComPtr<ID3D12Fence> tracking_fence;
+        if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&tracking_fence))))return 1;
+        if(acquire_title_gpu_buffer(first,bytes,device.Get(),left,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK ||
+            acquire_title_gpu_buffer(shared,bytes,device.Get(),right,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+        const auto read=[&](TitleGpuResource& resource,BYTE expected,UINT64 expected_upload) {
+            UINT64 uploaded=UINT64_MAX;
+            if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
+                begin_title_gpu_buffer(resource,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true,queue.Get(),true,&uploaded)!=S_OK)return false;
+            list->CopyBufferRegion(readback.Get(),0,resource.resource,0,4);
+            if(end_title_gpu_buffer(resource,list.Get())!=S_OK || FAILED(list->Close()))return false;
+            queue->ExecuteCommandLists(1,lists);const UINT64 value=tracking_fence->GetCompletedValue()+1;
+            HANDLE done=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!done)return false;
+            HRESULT result=queue->Signal(tracking_fence.Get(),value);
+            if(SUCCEEDED(result))result=tracking_fence->SetEventOnCompletion(value,done);
+            const bool completed=SUCCEEDED(result) && WaitForSingleObject(done,5000)==WAIT_OBJECT_0;CloseHandle(done);
+            if(!completed || complete_title_gpu_resource(resource,tracking_fence.Get(),value)!=S_OK)return false;
+            void* mapped=nullptr;const D3D12_RANGE range{0,4};if(FAILED(readback->Map(0,&range,&mapped)))return false;
+            const bool exact=*static_cast<BYTE*>(mapped)==expected;const D3D12_RANGE no_write{0,0};readback->Unmap(0,&no_write);
+            return exact && (expected_upload==UINT64_MAX || uploaded==expected_upload);
+        };
+        if(!read(left,0x31,bytes) || !read(right,0x31,bytes)){check(false,"buffer size matrix initializes both GPU snapshots");return 1;}
+        MEMORY_BASIC_INFORMATION protection{};
+        check(VirtualQuery(shared,&protection,sizeof protection) && protection.Protect==PAGE_READONLY,
+            "overlapping buffer inputs actually arm write tracking on their shared physical page");
+        if(release_title_gpu_resource(left,tracking_fence.Get(),tracking_fence->GetCompletedValue())!=S_OK)return 1;
+        shared[0]=0x69;
+        const auto shared_end=(std::min)((reinterpret_cast<std::uintptr_t>(first+bytes)+4095)&~std::uintptr_t(4095),reinterpret_cast<std::uintptr_t>(shared+bytes));
+        check(read(right,0x69,shared_end-reinterpret_cast<std::uintptr_t>(shared)),
+            "retiring one buffer preserves CPU write invalidation for another buffer sharing its page");
+        if(release_title_gpu_resource(right,tracking_fence.Get(),tracking_fence->GetCompletedValue())!=S_OK)return 1;
+        TitleGpuResource buffered,watched;
+        if(acquire_title_gpu_buffer(first,bytes,device.Get(),buffered,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK ||
+            !read(buffered,0x31,bytes))return 1;
+        TitleTextureLayout image;image.bytes=128;image.alignment=16;image.demand_coherence=true;
+        image.context=std::make_shared<LinearTextureFixture>();image.copy=linear_texture_copy;
+        auto& desc=image.resource_desc;desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width=8;desc.Height=4;desc.DepthOrArraySize=desc.MipLevels=1;
+        desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.SampleDesc.Count=1;
+        if(acquire_title_gpu_texture(first-13,image,device.Get(),watched)!=S_OK || FAILED(allocator->Reset()) ||
+            FAILED(list->Reset(allocator.Get(),nullptr)) || begin_title_gpu_texture(watched,list.Get(),
+                D3D12_RESOURCE_STATE_COPY_SOURCE,false,nullptr,true,queue.Get())!=S_OK ||
+            end_title_gpu_texture(watched,list.Get())!=S_OK || FAILED(list->Close())){check(false,"buffer size matrix initializes an overlapping texture watch");return 1;}
+        queue->ExecuteCommandLists(1,lists);const UINT64 value=tracking_fence->GetCompletedValue()+1;
+        if(FAILED(queue->Signal(tracking_fence.Get(),value)) || FAILED(tracking_fence->SetEventOnCompletion(value,nullptr)) ||
+            complete_title_gpu_resource(watched,tracking_fence.Get(),value)!=S_OK || !read(buffered,0x31,UINT64_MAX))return 1;
+        first[0]=0x73;
+        check(read(buffered,0x73,UINT64_MAX),"texture coherence faults cannot hide a CPU write from an overlapping buffer input");
+        if(release_title_gpu_resource(watched,tracking_fence.Get(),tracking_fence->GetCompletedValue())!=S_OK)return 1;
+        if(bytes>8192) {
+            first[8192]=0x7a;
+            check(first[8192]==0x7a,"suspending a buffer tracker restores access outside the overlapping texture page too");
+        }
+        check(read(buffered,0x73,bytes) && VirtualQuery(first,&protection,sizeof protection) && protection.Protect==PAGE_READONLY,
+            "retired texture watches do not prevent rearming a buffer input on the same pages");
+        if(bytes==127) {
+            wchar_t temporary[MAX_PATH]{},name[MAX_PATH]{};
+            if(!GetTempPathW(MAX_PATH,temporary) || !GetTempFileNameW(temporary,L"xbp",0,name))return 1;
+            HANDLE file=CreateFileW(name,GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,
+                FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
+            if(file==INVALID_HANDLE_VALUE){DeleteFileW(name);return 1;}
+            BYTE byte=0x8c;DWORD transferred=0;
+            const auto kernel_read=reinterpret_cast<decltype(&ReadFile)>(resolve_kernelx({"kernelx.dll","ReadFile",0}));
+            const bool written=WriteFile(file,&byte,1,&transferred,nullptr) && SetFilePointer(file,0,nullptr,FILE_BEGIN)==0;
+            const bool read_into_input=written && kernel_read && kernel_read(file,first,1,&transferred,nullptr) && transferred==1;
+            CloseHandle(file);
+            check(read_into_input && read(buffered,0x8c,bytes),"kernel I/O invalidates a page-tracked buffer before writing through its protected CPU mapping");
+            *static_cast<volatile BYTE*>(first)=0x8c;
+            check(read(buffered,0x8c,bytes),"same-value CPU writes still advance shared page generations");
+        }
+        if(release_title_gpu_resource(buffered,tracking_fence.Get(),tracking_fence->GetCompletedValue())!=S_OK)return 1;
+        release(owned,graphics_attributes);
+        if(bytes==127) {
+            auto* remapped=static_cast<BYTE*>(virtual_allocate(nullptr,65536,0x30002000,PAGE_READWRITE));
+            if(!remapped || virtual_allocate(remapped,65536,0x30001000,PAGE_READWRITE)!=remapped)return 1;
+            remapped[13]=0x41;TitleGpuResource span;
+            if(acquire_title_gpu_buffer(remapped+13,bytes,device.Get(),span,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK ||
+                !read(span,0x41,bytes))return 1;
+            check(virtual_free(remapped,65536,MEM_DECOMMIT)!=FALSE,"an idle cached buffer permits decommitting its graphics span");
+            check(FAILED(can_begin_title_gpu_resource(span,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,queue.Get())),
+                "a cached input never makes an uncommitted buffer usable");
+            if(virtual_allocate(remapped,65536,0x30001000,PAGE_READWRITE)!=remapped)return 1;
+            remapped[13]=0x92;
+            check(read(span,0x92,bytes),"recommitting buffer pages invalidates their old native image and write-watch generations");
+            if(release_title_gpu_resource(span,tracking_fence.Get(),tracking_fence->GetCompletedValue())!=S_OK ||
+                !virtual_free(remapped,0,MEM_RELEASE))return 1;
+            auto* mixed=static_cast<BYTE*>(virtual_allocate(nullptr,131072,0x30002000,PAGE_READWRITE));
+            auto* alias=static_cast<BYTE*>(virtual_allocate(nullptr,65536,0x30002000,PAGE_READWRITE));
+            const UINT physical_page=511;
+            if(!mixed || !alias || map_title_esram(1,mixed,1,&physical_page)!=S_OK ||
+                map_title_esram(1,alias,1,&physical_page)!=S_OK ||
+                virtual_allocate(mixed+65536,65536,0x30001000,PAGE_READWRITE)!=mixed+65536)return 1;
+            auto* boundary=mixed+65536-16;std::array<BYTE,16> saved{};
+            std::memcpy(saved.data(),boundary,saved.size());std::memset(boundary,0x31,32);
+            if(acquire_title_gpu_buffer(boundary,32,device.Get(),span,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK ||
+                !read(span,0x31,32))return 1;
+            check(VirtualQuery(boundary,&protection,sizeof protection) && protection.Protect==PAGE_READWRITE,
+                "mixed ESRAM and DDR inputs retain the physical-alias-safe path");
+            alias[65536-16]=0x69;
+            check(read(span,0x69,32),"a CPU edit through an ESRAM alias refreshes a mixed buffer's native input");
+            if(release_title_gpu_resource(span,tracking_fence.Get(),tracking_fence->GetCompletedValue())!=S_OK)return 1;
+            std::memcpy(boundary,saved.data(),saved.size());
+            if(!virtual_free(mixed,0,MEM_RELEASE) || !virtual_free(alias,0,MEM_RELEASE))return 1;
+        }
     }
     // Independent reverse-order map, padded rows, raw float payloads, CPU edits
     // and a GPU-authored replacement check both directions without XG reuse.
@@ -2412,6 +2596,55 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         release(canonical,attributes);
     }
     {
+        // Reclaim idle staging while two independent texture uploads are still queued.
+        auto* canonical=static_cast<BYTE*>(allocate(2*65536,attributes));
+        if(!canonical)return 1;
+        ComPtr<ID3D12Fence> gate,queued;
+        ComPtr<ID3D12CommandAllocator> allocators[2];
+        ComPtr<ID3D12GraphicsCommandList> commands[2];
+        if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&gate))) ||
+            FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&queued))))return 1;
+        TitleTextureLayout layout;layout.bytes=128;layout.alignment=16;
+        layout.context=std::make_shared<LinearTextureFixture>();layout.copy=linear_texture_copy;layout.demand_coherence=true;
+        auto& image=layout.resource_desc;image.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        image.Width=8;image.Height=4;image.DepthOrArraySize=image.MipLevels=1;
+        image.Format=DXGI_FORMAT_R8G8B8A8_UNORM;image.SampleDesc.Count=1;
+        TitleGpuResource textures[2];std::shared_ptr<void> leases[2];
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+        device->GetCopyableFootprints(&image,0,1,0,&footprint,nullptr,nullptr,nullptr);
+        if(FAILED(queue->Wait(gate.Get(),1)))return 1;
+        for(UINT i=0;i<2;++i) {
+            std::memset(canonical+i*65536,i ? 0xd4:0x3b,128);
+            if(FAILED(device->CreateCommandAllocator(q.Type,IID_PPV_ARGS(&allocators[i]))) ||
+                FAILED(device->CreateCommandList(0,q.Type,allocators[i].Get(),nullptr,IID_PPV_ARGS(&commands[i]))) ||
+                acquire_title_gpu_texture(canonical+i*65536,layout,device.Get(),textures[i])!=S_OK ||
+                begin_title_gpu_texture(textures[i],commands[i].Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false,nullptr,true,queue.Get())!=S_OK)return 1;
+            D3D12_TEXTURE_COPY_LOCATION from{},to{};from.pResource=textures[i].resource;from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            to.pResource=readback.Get();to.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;to.PlacedFootprint=footprint;
+            to.PlacedFootprint.Offset=i*4096;commands[i]->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+            TitleGpuResource* resources[]{&textures[i]};
+            if(end_title_gpu_texture(textures[i],commands[i].Get())!=S_OK || FAILED(commands[i]->Close()) ||
+                prepare_title_gpu_submission(resources,leases[i])!=S_OK)return 1;
+            ID3D12CommandList* pending[]{commands[i].Get()};queue->ExecuteCommandLists(1,pending);
+            if(FAILED(queue->Signal(queued.Get(),i+1)) || publish_title_gpu_submission(leases[i],queue.Get(),queued.Get(),i+1)!=S_OK)return 1;
+        }
+        forget_title_gpu_pools(device.Get());
+        check(queued->GetCompletedValue()==0,"texture upload staging remains in flight after bounded pool eviction");
+        if(FAILED(gate->Signal(1)))return 1;
+        HANDLE done=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!done)return 1;
+        const bool completed=SUCCEEDED(queued->SetEventOnCompletion(2,done)) && WaitForSingleObject(done,3000)==WAIT_OBJECT_0;
+        CloseHandle(done);if(!completed)return 1;
+        void* pixels=nullptr;if(FAILED(readback->Map(0,nullptr,&pixels)))return 1;
+        bool exact=true;
+        for(UINT i=0;i<2;++i)for(UINT y=0;y<4;++y)for(UINT x=0;x<32;++x)
+            exact=exact && static_cast<BYTE*>(pixels)[i*4096+y*footprint.Footprint.RowPitch+x]==(i ? 0xd4:0x3b);
+        readback->Unmap(0,nullptr);
+        check(exact,"submission leases preserve both immutable texture uploads after staging pool eviction");
+        leases[0].reset();leases[1].reset();
+        for(auto& texture:textures)if(release_title_gpu_resource(texture,queued.Get(),2)!=S_OK)return 1;
+        release(canonical,attributes);
+    }
+    {
         auto* canonical=static_cast<BYTE*>(allocate(65536,attributes));
         if(!canonical)return 1;
         std::memset(canonical,0xa7,64);
@@ -2499,6 +2732,114 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         release(first_bytes,attributes);release(second_bytes,attributes);
     }
     {
+        auto writer=std::make_shared<LinearTextureFixture>();writer->width=8;writer->height=4;
+        writer->offsets.resize(32);for(UINT i=0;i<32;++i)writer->offsets[i]=16+i*4;
+        auto reader=std::make_shared<LinearTextureFixture>();reader->width=4;reader->height=8;
+        reader->offsets.resize(32);for(UINT i=0;i<32;++i)reader->offsets[i]=(31-i)*4;
+        TitleTextureLayout layout;layout.bytes=160;layout.alignment=16;layout.context=writer;
+        layout.copy=linear_texture_copy;layout.offsets=linear_texture_offsets;layout.demand_coherence=true;
+        auto& desc=layout.resource_desc;desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width=8;desc.Height=4;desc.DepthOrArraySize=desc.MipLevels=1;
+        desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.SampleDesc.Count=1;desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        auto alternate=layout;alternate.context=reader;alternate.resource_desc.Width=4;alternate.resource_desc.Height=8;
+        alternate.resource_desc.Format=DXGI_FORMAT_R32_UINT;
+        auto* canonical=pool_memory+3*65536+4096;
+        std::memset(canonical-16,0x5a,layout.bytes+32);
+        TitleGpuResource source,target;
+        if(acquire_title_gpu_texture(canonical,layout,device.Get(),source)!=S_OK ||
+            acquire_title_gpu_texture(canonical,alternate,device.Get(),target)!=S_OK)return 1;
+        HANDLE begin_returned=nullptr;
+        const auto transfer=[&](TitleGpuResource& resource,bool write,std::span<const UINT> pixels) {
+            const auto native=resource.resource->GetDesc();
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};UINT rows=0;UINT64 row_bytes=0,total=0;
+            device->GetCopyableFootprints(&native,0,1,0,&footprint,&rows,&row_bytes,&total);
+            if(write) {
+                void* mapped=nullptr;if(FAILED(upload->Map(0,nullptr,&mapped)))return false;
+                for(UINT y=0;y<rows;++y)std::memcpy(static_cast<BYTE*>(mapped)+y*footprint.Footprint.RowPitch,
+                    pixels.data()+y*native.Width,SIZE_T(row_bytes));
+                upload->Unmap(0,nullptr);
+            }
+            if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
+                begin_title_gpu_texture(resource,list.Get(),write ? D3D12_RESOURCE_STATE_COPY_DEST:D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    false,nullptr,!write,queue.Get())!=S_OK)return false;
+            if(begin_returned)SetEvent(begin_returned);
+            D3D12_TEXTURE_COPY_LOCATION buffer{},image{};buffer.pResource=write ? upload.Get():readback.Get();
+            buffer.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;buffer.PlacedFootprint=footprint;
+            image.pResource=resource.resource;image.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            list->CopyTextureRegion(write ? &image:&buffer,0,0,0,write ? &buffer:&image,nullptr);
+            if(end_title_gpu_texture(resource,list.Get())!=S_OK || FAILED(list->Close()))return false;
+            queue->ExecuteCommandLists(1,lists);const UINT64 value=fence->GetCompletedValue()+1;
+            if(FAILED(queue->Signal(fence.Get(),value)) || FAILED(fence->SetEventOnCompletion(value,nullptr)) ||
+                complete_title_gpu_resource(resource,fence.Get(),value)!=S_OK)return false;
+            if(!write && !pixels.empty()) {
+                void* mapped=nullptr;if(FAILED(readback->Map(0,nullptr,&mapped)))return false;
+                bool exact=true;
+                for(UINT y=0;y<rows;++y)exact=exact && !std::memcmp(static_cast<BYTE*>(mapped)+y*footprint.Footprint.RowPitch,
+                    pixels.data()+y*native.Width,SIZE_T(row_bytes));
+                readback->Unmap(0,nullptr);return exact;
+            }
+            return true;
+        };
+        // Initialize both layout helpers before the first pending GPU writer.
+        if(!transfer(target,false,{})){check(false,"GPU alias reader initializes");return 1;}
+        std::array<UINT,32> pixels{},reversed{};
+        std::array<BYTE,160> expected_memory;expected_memory.fill(0x5a);
+        const auto expected_reader=[&] {
+            for(UINT i=0;i<32;++i)std::memcpy(&reversed[i],expected_memory.data()+reader->offsets[i],4);
+        };
+        for(UINT iteration=0;iteration<2;++iteration) {
+            for(UINT i=0;i<32;++i)pixels[i]=i==0 ? 0x80000000u : i==1 ? 0x7fc01234u : 0x12340000u+iteration*256+i;
+            for(UINT i=0;i<32;++i)std::memcpy(expected_memory.data()+writer->offsets[i],&pixels[i],4);
+            expected_reader();
+            if(!transfer(source,true,pixels)){check(false,"GPU alias source writes");return 1;}
+            if(!transfer(target,false,reversed)){check(false,"GPU alias reader receives exact payload");return 1;}
+            if(!transfer(target,false,reversed)){check(false,"GPU alias reader reuses its imported image");return 1;}
+            MEMORY_BASIC_INFORMATION state{};
+            check(VirtualQuery(canonical,&state,sizeof state) && state.Protect==PAGE_NOACCESS,
+                "GPU alias transport preserves pending CPU publication while carrying exact XG bytes across formats and dimensions");
+        }
+        ComPtr<ID3D12CommandAllocator> producer_allocator;ComPtr<ID3D12GraphicsCommandList> producer_list;
+        ComPtr<ID3D12Fence> gate,producer_fence;
+        if(FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&producer_allocator))) ||
+            FAILED(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,producer_allocator.Get(),nullptr,IID_PPV_ARGS(&producer_list))) ||
+            FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&gate))) ||
+            FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&producer_fence))) ||
+            begin_title_gpu_texture(source,producer_list.Get(),D3D12_RESOURCE_STATE_COPY_DEST,false,nullptr,false,queue.Get())!=S_OK)return 1;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT producer_footprint{};
+        device->GetCopyableFootprints(&desc,0,1,0,&producer_footprint,nullptr,nullptr,nullptr);
+        D3D12_TEXTURE_COPY_LOCATION from{},to{};from.pResource=upload.Get();from.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;from.PlacedFootprint=producer_footprint;
+        to.pResource=source.resource;to.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        producer_list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+        if(end_title_gpu_texture(source,producer_list.Get())!=S_OK || FAILED(producer_list->Close()))return 1;
+        std::shared_ptr<void> producer_lease;TitleGpuResource* produced[]{&source};
+        if(prepare_title_gpu_submission(produced,producer_lease)!=S_OK || FAILED(queue->Wait(gate.Get(),1)))return 1;
+        ID3D12CommandList* producer_lists[]{producer_list.Get()};queue->ExecuteCommandLists(1,producer_lists);
+        if(FAILED(queue->Signal(producer_fence.Get(),1)) ||
+            publish_title_gpu_submission(producer_lease,queue.Get(),producer_fence.Get(),1)!=S_OK ||
+            release_title_gpu_resource(source,producer_fence.Get(),1,true)!=S_OK)return 1;
+        begin_returned=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!begin_returned)return 1;
+        bool registered_without_cpu_wait=false;
+        std::thread release_gate([&] {
+            registered_without_cpu_wait=WaitForSingleObject(begin_returned,1500)==WAIT_OBJECT_0;
+            gate->Signal(1);
+        });
+        const bool queued_pixels=transfer(target,false,reversed);
+        release_gate.join();CloseHandle(begin_returned);begin_returned=nullptr;
+        check(registered_without_cpu_wait && queued_pixels,"GPU alias transport queues its dependency without a CPU wait and retains a released producer");
+        producer_lease.reset();
+        // A reader becoming the next writer must retain imported canonical padding.
+        if(!transfer(target,true,pixels))return 1;
+        for(UINT i=0;i<32;++i)std::memcpy(expected_memory.data()+reader->offsets[i],&pixels[i],4);
+        check(!std::memcmp(canonical,expected_memory.data(),expected_memory.size()) &&
+            std::all_of(canonical-16,canonical,[](BYTE b){return b==0x5a;}) &&
+            std::all_of(canonical+160,canonical+176,[](BYTE b){return b==0x5a;}),
+            "CPU publication after an imported alias becomes a writer preserves payload bits, padding and guards");
+        canonical[16]=0x69;expected_memory[16]=0x69;expected_reader();
+        check(transfer(target,false,reversed),"CPU writes invalidate a GPU-imported alias before its next read");
+        check(release_title_gpu_resource(target,fence.Get(),fence->GetCompletedValue())==S_OK,
+            "GPU alias transport retires both images through their real fences");
+    }
+    {
         auto context=std::make_shared<LinearTextureFixture>();context->width=32;context->height=96;
         context->offsets.resize(32*96);for(UINT i=0;i<context->offsets.size();++i)context->offsets[i]=i*4;
         TitleTextureLayout layout;layout.bytes=32*96*4;layout.alignment=16;layout.context=context;
@@ -2520,6 +2861,10 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         upload->Unmap(0,nullptr);
         if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
             begin_title_gpu_texture(texture,list.Get(),D3D12_RESOURCE_STATE_COPY_DEST)!=S_OK)return 1;
+        bool initially_sealed=true;MEMORY_BASIC_INFORMATION initial_state{};
+        for(auto* address:{canonical,canonical+4096,canonical+8192,alias,alias+4096})
+            initially_sealed=initially_sealed && VirtualQuery(address,&initial_state,sizeof initial_state) && initial_state.Protect==PAGE_NOACCESS;
+        check(initially_sealed,"initial registration seals every mixed-view page and physical alias before GPU recording");
         D3D12_TEXTURE_COPY_LOCATION from{},to{};from.pResource=upload.Get();from.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;from.PlacedFootprint=footprint;
         to.pResource=texture.resource;to.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         list->CopyTextureRegion(&to,0,0,0,&from,nullptr);

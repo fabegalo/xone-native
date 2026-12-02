@@ -1536,6 +1536,7 @@ int main(int argc, char** argv) {
                 const auto verify=[&](UINT bits,BYTE stencil) {
                     bool exact=planes.copy && planes.copy(planes.context.get(),false,linear.data(),clear_base,0,1024,16384,nullptr)==S_OK;
                     for(SIZE_T at=0;exact && at<linear.size();at+=8) {UINT actual=0;std::memcpy(&actual,linear.data()+at,4);exact=actual==bits && linear[at+4]==stencil;}
+                    if(!exact) {UINT actual=0;std::memcpy(&actual,linear.data(),4);std::fprintf(stderr,"depth clear expected=%08X/%02X first=%08X/%02X\n",bits,UINT(stencil),actual,UINT(linear[4]));}
                     check(exact,"native depth/stencil clear preserves exact depth bits and stencil in all four samples");
                 };
                 using ClearDepth=void(STDMETHODCALLTYPE*)(void*,void*,UINT,FLOAT,UINT8);
@@ -2605,7 +2606,7 @@ int main(int argc, char** argv) {
                                         }
                                         const auto bind=[&](void* target) {
                                             reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(target)[69])(target,objects[2]);
-                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(target)[68])(target,0,1,&objects[1]);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(target)[68])(target,0,1,&objects[1],nullptr);
                                         };
                                         bind(context);reinterpret_cast<Dispatch>(vt(context)[41])(context,4,1,1);verify(true);
                                         reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);std::memcpy(canonical,guards.data(),guards.size());
@@ -2741,6 +2742,9 @@ int main(int argc, char** argv) {
                                             check(SUCCEEDED(copied) && [&]{for(SIZE_T i=0;i<linear.size();++i)if(linear[i]!=((i%32)&1 ? 191:64))return false;return true;}(),
                                                 "tracked target preserves 43 aligned and unaligned constant windows, out-of-window zero reads and immutable snapshots across batch boundaries and list reuse");
                                         }
+                                        std::fill(linear.begin(),linear.end(),0);
+                                        check(pixels.copy(pixels.context.get(),true,linear.data(),queued_base,0,32,512,nullptr)==S_OK,
+                                            "CPU overwrite invalidates the previously batched target before an immediate sequence");
                                         bind_targets(context,1,&queued_view,nullptr);
                                         static_cast<BYTE*>(context)[0x390]=1;
                                         std::memcpy(static_cast<char*>(context)+0x170,&topology,sizeof topology);
@@ -2753,6 +2757,12 @@ int main(int argc, char** argv) {
                                             reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*,const UINT*)>(vt(context)[123])(
                                                 context,0,1,&batch_constants,&first_constant,&constant_count);
                                             draw(context,3,0);
+                                            if(i==12) {
+                                                const auto observed=pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr);
+                                                check(observed==S_OK && [&]{for(SIZE_T at=0;at<linear.size();++at)
+                                                    if(linear[at]!=(at%32<=12 ? ((at%32)&1 ? 191:64):0))return false;return true;}(),
+                                                    "CPU observation closes an open writable target mid-batch and publishes exactly the draws issued so far");
+                                            }
                                         }
                                         reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);
                                         reinterpret_cast<Count>(vt(batch_list)[2])(batch_list);
@@ -3144,7 +3154,7 @@ int main(int argc, char** argv) {
                                                     const auto dispatch_indirect=reinterpret_cast<Indirect>(vt(context)[42]);
                                                     const auto set_compute=[&](UINT shader,UINT uav) {
                                                         reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(context)[69])(context,indirect_objects[shader]);
-                                                        reinterpret_cast<ComputeBind>(vt(context)[68])(context,0,1,&indirect_objects[uav]);
+                                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(context)[68])(context,0,1,&indirect_objects[uav],nullptr);
                                                     };
                                                     set_compute(3,4);
                                                     static UINT refused=0;
@@ -3183,7 +3193,7 @@ int main(int argc, char** argv) {
                                                         check(reinterpret_cast<Finish>(vt(indirect_producer)[114])(indirect_producer,FALSE,&argument_list)==S_OK && argument_list && exact(32),
                                                             "indirect recording retains the buffer without executing or capturing its current argument values");
                                                         reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(indirect_producer)[69])(indirect_producer,indirect_objects[3]);
-                                                        reinterpret_cast<ComputeBind>(vt(indirect_producer)[68])(indirect_producer,0,1,&indirect_objects[4]);
+                                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(indirect_producer)[68])(indirect_producer,0,1,&indirect_objects[4],nullptr);
                                                         reinterpret_cast<Indirect>(vt(indirect_producer)[42])(indirect_producer,indirect_objects[0],80);
                                                         check(reinterpret_cast<Finish>(vt(indirect_producer)[114])(indirect_producer,FALSE,&dispatch_list)==S_OK && dispatch_list && exact(32),
                                                             "indirect dispatch recording retains bindings without executing its nonzero groups");
@@ -3276,7 +3286,7 @@ int main(int argc, char** argv) {
                                                     check(matches(0,0),"new reference UAV counter starts at zero without synthetic shader initialization");
                                                     std::memcpy(target,guards.data(),guards.size());
                                                     reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(context)[69])(context,counter_objects[3]);
-                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(context)[68])(context,0,1,&counter_objects[1]);
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(context)[68])(context,0,1,&counter_objects[1],nullptr);
                                                     reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT)>(vt(context)[41])(context,3,1,1);
                                                     copy_count(context,counter_objects[2],5,counter_objects[1]);
                                                     check(matches(5,3),"structure count copies four GPU-written bytes at an unaligned offset and preserves every surrounding byte");
@@ -3343,7 +3353,7 @@ int main(int argc, char** argv) {
                                                         if(reinterpret_cast<Deferred>(vt(device)[27])(device,0,&recorder)!=S_OK || !recorder)return 1;
                                                         value=11;reinterpret_cast<OmUavs>(vt(recorder)[34])(recorder,UINT_MAX,nullptr,nullptr,1,1,&counter_objects[1],&value);
                                                         reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(recorder)[69])(recorder,counter_objects[3]);
-                                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(recorder)[68])(recorder,0,1,&counter_objects[1]);
+                                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(recorder)[68])(recorder,0,1,&counter_objects[1],nullptr);
                                                         reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT)>(vt(recorder)[41])(recorder,2,1,1);
                                                         reinterpret_cast<CopyCount>(vt(recorder)[49])(recorder,counter_objects[2],0,counter_objects[1]);
                                                         using FinishCounter=HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**);
@@ -3356,9 +3366,44 @@ int main(int argc, char** argv) {
                                                             check(matches(0,13),"replayed OM reset retains its counter and precedes GPU increments and count copies");
                                                         }
                                                         reinterpret_cast<Count>(vt(commands)[2])(commands);
+                                                        {
+                                                            using CsUavs=void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*);
+                                                            const auto cs=reinterpret_cast<CsUavs>(vt(context)[68]);
+                                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(context)[69])(context,counter_objects[3]);
+                                                            UINT initial_count=0;
+                                                            cs(context,0,1,&counter_objects[1],&initial_count);
+                                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT)>(vt(context)[41])(context,2,1,1);
+                                                            std::memcpy(target,guards.data(),guards.size());copy_count(context,counter_objects[2],0,counter_objects[1]);
+                                                            check(matches(0,2),"CS initial count resets an existing GPU counter before dispatch");
+                                                            initial_count=UINT_MAX;cs(context,0,1,&counter_objects[1],&initial_count);
+                                                            cs(context,0,1,&counter_objects[1],nullptr);
+                                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT)>(vt(context)[41])(context,1,1,1);
+                                                            std::memcpy(target,guards.data(),guards.size());copy_count(context,counter_objects[2],0,counter_objects[1]);
+                                                            check(matches(0,3),"CS UINT_MAX and absent counts preserve GPU increments");
+                                                            void* invalid_views[]{counter_objects[1],counter_objects[0]};const UINT reset_counts[]{0,0};
+                                                            refused_count=0;set_d3d11x_trap_handler([](const char*,UINT slot)->std::uintptr_t{refused_count=slot;return 0;});
+                                                            cs(context,0,2,invalid_views,reset_counts);set_d3d11x_trap_handler(nullptr);
+                                                            std::memcpy(target,guards.data(),guards.size());copy_count(context,counter_objects[2],0,counter_objects[1]);
+                                                            check(refused_count==68 && matches(0,3),"invalid CS UAV range cannot partially reset an earlier valid counter");
+                                                            void* cs_recorder=nullptr;void* cs_commands=nullptr;
+                                                            if(reinterpret_cast<Deferred>(vt(device)[27])(device,0,&cs_recorder)!=S_OK || !cs_recorder)return 1;
+                                                            initial_count=0;reinterpret_cast<CsUavs>(vt(cs_recorder)[68])(cs_recorder,0,1,&counter_objects[1],&initial_count);
+                                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(cs_recorder)[69])(cs_recorder,counter_objects[3]);
+                                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT)>(vt(cs_recorder)[41])(cs_recorder,1,1,1);
+                                                            reinterpret_cast<CopyCount>(vt(cs_recorder)[49])(cs_recorder,counter_objects[2],0,counter_objects[1]);
+                                                            if(reinterpret_cast<FinishCounter>(vt(cs_recorder)[114])(cs_recorder,FALSE,&cs_commands)!=S_OK || !cs_commands)return 1;
+                                                            reinterpret_cast<Count>(vt(cs_recorder)[2])(cs_recorder);
+                                                            check(matches(0,3),"deferred CS reset leaves the current GPU counter unchanged before replay");
+                                                            for(UINT pass=0;pass<2;++pass) {
+                                                                std::memcpy(target,guards.data(),guards.size());
+                                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,cs_commands,FALSE);
+                                                                check(matches(0,1),"replayed CS reset precedes dispatch and never retains a prior frame count");
+                                                            }
+                                                            reinterpret_cast<Count>(vt(cs_commands)[2])(cs_commands);
+                                                        }
                                                         value=3;om(context,UINT_MAX,nullptr,nullptr,1,1,&counter_objects[1],&value);
                                                         reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(context)[69])(context,counter_objects[3]);
-                                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(context)[68])(context,0,1,&counter_objects[1]);
+                                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(context)[68])(context,0,1,&counter_objects[1],nullptr);
                                                         std::memcpy(target,guards.data(),guards.size());copy_count(context,counter_objects[2],5,counter_objects[1]);
                                                     }
                                                     void* producer=nullptr;void* list=nullptr;
@@ -3685,6 +3730,58 @@ int main(int argc, char** argv) {
                                             if(list) reinterpret_cast<Count>(vt(list)[2])(list);
                                         }
                                     }
+                                    void* inheriting=nullptr;
+                                    check(reinterpret_cast<Deferred>(vt(device)[27])(device,0x60000,&inheriting)==S_OK && inheriting,"inheriting list has its own deferred producer");
+                                    if(inheriting) {
+                                        // Native deferred buffers replay set calls only: targets and viewport come from the executing context.
+                                        auto* data=static_cast<char*>(inheriting);data[0x390]=1;
+                                        std::memcpy(data+0x170,&topology,sizeof topology);std::memcpy(data+0x178,&empty_layout,sizeof empty_layout);
+                                        std::memcpy(data+0x180,&shaders[0],sizeof(void*));std::memcpy(data+0x188,&shaders[1],sizeof(void*));
+                                        // A draw bundle (0x20000) records no target binding (reference 1401e9910).
+                                        void* const no_targets[1]{};
+                                        reinterpret_cast<SetTargets>(vt(inheriting)[33])(inheriting,1,no_targets,nullptr);
+                                        draw(inheriting,3,0);
+                                        void* list=nullptr;
+                                        check(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**)>(vt(inheriting)[114])(inheriting,FALSE,&list)==S_OK && list,"draw without targets or viewport records");
+                                        reinterpret_cast<Count>(vt(inheriting)[2])(inheriting);
+                                        if(list) {
+                                            bind_targets(context,1,targets,nullptr);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(context)[44])(context,1,&viewport);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,view,black);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,list,FALSE);
+                                            check(pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr)==S_OK &&
+                                                std::all_of(linear.begin(),linear.end(),[](auto value){return value==64;}),
+                                                "deferred draw inherits unset render targets and viewport from the executing context");
+                                            for(const UINT outer_flags:{0u,0x60000u}) {
+                                                void* outer=nullptr;void* nested=nullptr;
+                                                check(reinterpret_cast<Deferred>(vt(device)[27])(device,outer_flags,&outer)==S_OK && outer,"nested bundle has a normal deferred parent");
+                                                if(outer) {
+                                                    const D3D11_VIEWPORT left{0,0,16,16,0,1},right{16,0,16,16,0,1};
+                                                    bind_targets(outer,1,targets,nullptr);
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(outer)[44])(outer,1,&left);
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(outer)[58])(outer,list,FALSE);
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(outer)[44])(outer,1,&right);
+                                                    check(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**)>(vt(outer)[114])(outer,FALSE,&nested)==S_OK && nested,"parent records bundle before later binding changes");
+                                                    reinterpret_cast<Count>(vt(outer)[2])(outer);
+                                                }
+                                                if(nested) {
+                                                    for(UINT pass=0;pass<2;++pass) {
+                                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,view,black);
+                                                        bind_targets(context,outer_flags&0x20000 ? 1:0,outer_flags&0x20000 ? targets:nullptr,nullptr);
+                                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(context)[44])(context,1,&viewport);
+                                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,nested,FALSE);
+                                                        check(pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr)==S_OK &&
+                                                            [&]{for(SIZE_T i=0;i<linear.size();++i)if(linear[i]!=(i%32<16 ? 64:0))return false;return true;}(),
+                                                            "nested bundle inherits its deferred parent at the execute boundary on reuse after producer release");
+                                                    }
+                                                    reinterpret_cast<Count>(vt(nested)[2])(nested);
+                                                }
+                                            }
+                                            bind_targets(context,1,targets,nullptr);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(context)[44])(context,1,&viewport);
+                                            reinterpret_cast<Count>(vt(list)[2])(list);
+                                        }
+                                    }
                                     struct DynamicDesc {D3D11_BUFFER_DESC standard;UINT64 extension;} dynamic_desc{{sizeof vertices,D3D11_USAGE_DYNAMIC,D3D11_BIND_VERTEX_BUFFER,D3D11_CPU_ACCESS_WRITE,0,0},0};
                                     const D3D11_SUBRESOURCE_DATA dynamic_data{vertices,0,0};
                                     using CreateDynamic=HRESULT(STDMETHODCALLTYPE*)(void*,const DynamicDesc*,const D3D11_SUBRESOURCE_DATA*,void**);
@@ -3793,7 +3890,7 @@ int main(int argc, char** argv) {
                                                 if(deferred) {
                                                     reinterpret_cast<SetCs>(vt(recorder)[69])(recorder,programs[pass]);
                                                     reinterpret_cast<Bind>(vt(recorder)[67])(recorder,0,1,&source);
-                                                    reinterpret_cast<Bind>(vt(recorder)[68])(recorder,0,1,&destinations[pass]);
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(recorder)[68])(recorder,0,1,&destinations[pass],nullptr);
                                                     reinterpret_cast<Run>(vt(recorder)[41])(recorder,4>>pass,4>>pass,4);
                                                 }
                                             }
@@ -3814,7 +3911,7 @@ int main(int argc, char** argv) {
                                                 else for(UINT pass=0;pass<2;++pass) {
                                                     reinterpret_cast<SetCs>(vt(context)[69])(context,programs[pass]);
                                                     reinterpret_cast<Bind>(vt(context)[67])(context,0,1,&source);
-                                                    reinterpret_cast<Bind>(vt(context)[68])(context,0,1,&destinations[pass]);
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(context)[68])(context,0,1,&destinations[pass],nullptr);
                                                     reinterpret_cast<Run>(vt(context)[41])(context,4>>pass,4>>pass,4);
                                                 }
                                                 bool exact=true;
@@ -3830,7 +3927,7 @@ int main(int argc, char** argv) {
                                                 check(exact,"immediate/deferred adjacent-mip dispatches preserve exact pixels, untouched faces and CPU invalidation on replay");
                                             }
                                             void* none=nullptr;reinterpret_cast<Bind>(vt(context)[67])(context,0,1,&none);
-                                            reinterpret_cast<Bind>(vt(context)[68])(context,0,1,&none);reinterpret_cast<SetCs>(vt(context)[69])(context,nullptr);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(context)[68])(context,0,1,&none,nullptr);reinterpret_cast<SetCs>(vt(context)[69])(context,nullptr);
                                             if(list)reinterpret_cast<Count>(vt(list)[2])(list);
                                             for(auto* object:programs)reinterpret_cast<Count>(vt(object)[2])(object);
                                             for(auto* object:destinations)reinterpret_cast<Count>(vt(object)[2])(object);
@@ -3911,7 +4008,7 @@ int main(int argc, char** argv) {
                                                 "reference out-of-line compute binding preserves caller cache and flags while retaining the shader");
                                             void* resources[]{compute_objects[2],compute_objects[7],compute_objects[9],compute_objects[11]};
                                             reinterpret_cast<BindCompute>(vt(ctx)[67])(ctx,0,4,resources);
-                                            reinterpret_cast<BindCompute>(vt(ctx)[68])(ctx,0,1,&compute_objects[3]);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(ctx)[68])(ctx,0,1,&compute_objects[3],nullptr);
                                             reinterpret_cast<BindCompute>(vt(ctx)[70])(ctx,0,1,&compute_objects[4]);
                                             reinterpret_cast<BindCompute>(vt(ctx)[71])(ctx,0,1,&compute_objects[5]);
                                         };
@@ -4076,6 +4173,8 @@ int main(int argc, char** argv) {
                                             if(sample_texture) {reinterpret_cast<Count>(vt(sample_texture)[2])(sample_texture);sample_texture=nullptr;}
                                             if(cached_view) {reinterpret_cast<Count>(vt(cached_view)[2])(cached_view);cached_view=nullptr;}
                                             if(cached_texture) {reinterpret_cast<Count>(vt(cached_texture)[2])(cached_texture);cached_texture=nullptr;}
+                                            // Reference 1401e9910: draw bundles inherit targets from the executor after ClearState.
+                                            bind_targets(context,1,targets,nullptr);
                                             for(UINT pass=0;pass<2 && vertex_list;++pass) {
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,view,black);
                                                 reinterpret_cast<ExecuteDeferred>(vt(context)[58])(context,vertex_list,FALSE);
@@ -5218,13 +5317,13 @@ int main(int argc, char** argv) {
                             if(SUCCEEDED(sample_hr)) {
                                 using Bind=void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*);
                                 const auto set_shader=reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(context)[69]);
-                                set_shader(context,shader);reinterpret_cast<Bind>(vt(context)[67])(context,0,1,&srv);reinterpret_cast<Bind>(vt(context)[68])(context,0,1,&uav);
+                                set_shader(context,shader);reinterpret_cast<Bind>(vt(context)[67])(context,0,1,&srv);reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(context)[68])(context,0,1,&uav,nullptr);
                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT)>(vt(context)[41])(context,1,1,1);
                                 void* result=nullptr;std::memcpy(&result,static_cast<BYTE*>(output)+48,sizeof result);
                                 UINT sampled=0;SIZE_T read=0;
                                 check(result && ReadProcessMemory(GetCurrentProcess(),result,&sampled,sizeof sampled,&read) && read==sizeof sampled && sampled==identity,
                                       "native compute samples the FMASK view's actual GPU texture, not only its canonical CPU bytes");
-                                void* empty=nullptr;reinterpret_cast<Bind>(vt(context)[67])(context,0,1,&empty);reinterpret_cast<Bind>(vt(context)[68])(context,0,1,&empty);set_shader(context,nullptr);
+                                void* empty=nullptr;reinterpret_cast<Bind>(vt(context)[67])(context,0,1,&empty);reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(context)[68])(context,0,1,&empty,nullptr);set_shader(context,nullptr);
                             }
                             check(SUCCEEDED(sample_hr),"owned FMASK GPU sampling fixture creates real shader and UAV resources");
                             if(FAILED(sample_hr))std::cerr<<"FMASK fixture HRESULT 0x"<<std::hex<<sample_hr<<std::dec<<'\n';
@@ -6077,16 +6176,18 @@ int main(int argc, char** argv) {
                               "native context slot fifteen maps real dynamic storage");
                         void* allocation = nullptr;
                         std::memcpy(&allocation, static_cast<char*>(buffer) + 48, sizeof allocation);
-                        check(result.mapped.pData == allocation && result.guard == 0xabcdef && refs(buffer) == 1,
-                              "map preserves original buffer identity, address and output extent");
+                        // Reference 1401ec430 renames WRITE_DISCARD on the immediate context: queued draws keep their version.
+                        check(result.mapped.pData && result.mapped.pData != allocation && result.guard == 0xabcdef && refs(buffer) == 1,
+                              "discard map renames storage while preserving buffer identity and output extent");
                         if (result.mapped.pData) {
                             auto* words = static_cast<UINT32*>(result.mapped.pData);
+                            allocation = result.mapped.pData;
                             for (UINT i = 0; i < 20; ++i) words[i] = 0xabc00000 + i;
                             D3D11_MAPPED_SUBRESOURCE duplicate{};
                             check(map(context, buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &duplicate) == HRESULT_FROM_WIN32(ERROR_BUSY) && !duplicate.pData,
                                   "a second map cannot alias active CPU writes");
                             unmap(context, buffer);
-                            check(static_cast<UINT32*>(allocation)[19] == 0xabc00013, "unmap keeps CPU writes in canonical title bytes");
+                            check(static_cast<UINT32*>(allocation)[19] == 0xabc00013, "unmap keeps CPU writes in the renamed version");
                             check(map(context, buffer, 0, D3D11_MAP_WRITE_DISCARD, D3D11_MAP_FLAG_DO_NOT_WAIT, &result.mapped) == DXGI_ERROR_UNSUPPORTED && !result.mapped.pData,
                                   "unimplemented map flag combinations remain explicit");
                             check(map(context, buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &result.mapped) == S_OK,

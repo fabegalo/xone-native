@@ -13,6 +13,8 @@
 #include <wrl/wrappers/corewrappers.h>
 
 #include <algorithm>
+#include <unordered_map>
+#include <list>
 #include <atomic>
 #include <condition_variable>
 #include <chrono>
@@ -66,6 +68,9 @@ constexpr std::string_view forwarded[]{
 std::atomic<HMODULE> title_module{nullptr};
 std::mutex storage_mutex;
 std::recursive_mutex memory_mutex;
+// Window representation -> backing, filled by successful gpu_window searches (memory_mutex). An entry dies
+// with its window; removing commits or regions clears the table, since their windows go with them.
+std::unordered_map<const void*,struct GpuBacking*> gpu_lookup_cache;
 std::condition_variable_any memory_changed;
 thread_local void(*batch_drain)(void*)=nullptr;
 thread_local void* batch_context=nullptr;
@@ -76,15 +81,37 @@ struct BufferInputProof {
     std::vector<BYTE> bytes;
     ID3D12Device* device=nullptr; // Identity only; the cache never retains a device.
     bool published=false;
+    std::list<std::shared_ptr<BufferInputProof>>::iterator lru{}; // Valid while cached.
+    bool cached=false;
 };
+// Reference 1401de050/1401ddea0 stamps CPU-written pages (write watch) so GPU inputs re-upload only
+// dirty pages. Graphics memory here is a file mapping without write watch, so armed pages are read-only
+// and the first write fault marks the page dirty and restores write access.
+struct DirtyPageVersion { UINT64 value=0;SIZE_T references=0,active=0; };
+struct DirtyPages {
+    std::uintptr_t base=0;
+    std::vector<DirtyPageVersion*> pages; // Stable nodes in dirty_page_versions, one per 4-KiB page.
+    std::vector<UINT64> observed;
+    bool armed=false;
+    bool published=false; // The native buffer image matches the armed pages outside dirty ones.
+};
+std::mutex dirty_mutex; // Leaf lock: the fault handler takes only this one.
+std::vector<std::shared_ptr<DirtyPages>> dirty_trackers;
+std::map<std::uintptr_t,DirtyPageVersion> dirty_page_versions; // dirty_mutex; shared by overlapping inputs.
+std::array<std::atomic<UINT64>,8> TMPREQ{};
+std::array<std::atomic<UINT64>,14> TMPING{};
+inline UINT64 TMPNS(){return UINT64(std::chrono::steady_clock::now().time_since_epoch().count());}
 struct GpuWindow {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+    D3D12_RESOURCE_FLAGS native_flags=D3D12_RESOURCE_FLAG_NONE;
+    std::shared_ptr<DirtyPages> dirty;
     unsigned owners = 0;
     TitleGpuResource* active = nullptr;
     std::atomic<bool>* batch_request=nullptr;
     void(*batch_notify)(void*)=nullptr;
     void* batch_notify_context=nullptr;
-    void request_batch() const {
+    void request_batch(UINT TMPWHY=0) const {
+        if(batch_request && !batch_request->load())++TMPREQ[TMPWHY];
         if(batch_request && !batch_request->exchange(true) && batch_notify)batch_notify(batch_notify_context);
     }
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> recording_uploads;
@@ -113,6 +140,7 @@ struct GpuWindow {
     bool gpu_layout_active = false, gpu_layout_refused = false;
     std::array<bool, 512> physical_pages{};
     bool tracked = false, resident = false, pending_cpu = false, reuse = false;
+    bool watch_complete = false; // Partial registration failures retain the page-wise recovery path.
     bool sealed = false, sealed_noaccess = false; // Aggregate invalidated by any watched-page protection change.
     UINT first_mip=0; // Lowest mip covered by the tracked resident image.
     UINT resident_mip=0;
@@ -121,6 +149,7 @@ struct GpuWindow {
     // decoding it with or without the depth block yields the same image.
     bool htile_neutral = false;
     UINT64 pending_sequence = 0; // Publication order of overlapping pending GPU images.
+    UINT64 imported_sequence = 0; // Latest pending writer materialized in this read-only native image.
     std::set<WatchKey> superseded; // Shared ESRAM pages a newer image already published to CPU.
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> ordered_queue;
     Microsoft::WRL::ComPtr<ID3D12Fence> queued_fence;
@@ -132,8 +161,8 @@ struct GpuWindow {
     std::vector<WatchKey> watch_keys;
     std::vector<WatchedPage*> watch_pages; // Parallel to watch_keys; map nodes are stable while watched.
     std::vector<std::pair<std::uintptr_t,WatchedPage*>> watch_aliases;
-    // coherent_aliases() result, valid while no window attaches to or detaches from watched pages.
-    std::vector<GpuWindow*> alias_cache; UINT64 alias_generation = UINT64_MAX;
+    // Only attachment/removal on these physical pages invalidates coherent_aliases().
+    std::vector<GpuWindow*> alias_cache; bool alias_cache_valid=false;
     // Snapshot uploads still referenced by in-flight submissions, reused once their fence passes.
     struct SpareUpload { Microsoft::WRL::ComPtr<ID3D12Resource> resource; Microsoft::WRL::ComPtr<ID3D12Fence> fence; UINT64 value = 0; };
     std::vector<SpareUpload> spare_uploads;
@@ -200,10 +229,15 @@ struct EsramPool {
 } esram;
 HRESULT reset_gpu_tracking(std::uintptr_t start=0,SIZE_T size=SIZE_MAX);
 HRESULT reset_esram_tracking(const std::vector<UINT>& pages);
-HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait=true,bool drain_batch=true);
+// retry=false leaves waits on active windows to a caller that already holds memory_mutex.
+HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait=true,bool drain_batch=true,bool retry=true);
+void release_dirty_pages(std::uintptr_t start,SIZE_T size);
+HRESULT suspend_dirty_pages(std::uintptr_t start,SIZE_T size);
+void disarm_dirty_pages(GpuWindow& window);
+void mark_dirty_published(GpuWindow& window);
 HRESULT flush_gpu_window(GpuWindow& window,const char* reason="retire");
 HRESULT drain_pending_gpu_range(std::uintptr_t start,SIZE_T size);
-void detach_gpu_tracking(GpuWindow& window);
+void detach_gpu_tracking(GpuWindow& window,int TMPWHY=0);
 void forget_tracked_addresses(std::uintptr_t start,SIZE_T size);
 constexpr UINT64 title_budget = 0x140000000ull;
 UINT64 title_committed = 0; // Guarded by memory_mutex, including retiring allocations.
@@ -298,7 +332,7 @@ bool destroy_region(std::map<std::uintptr_t, TitleRegion>::iterator region) {
     region->second.buffer.Reset();
     region->second.heap.Reset();
     region->second.device.Reset();
-    region->second.commits.clear();
+    region->second.commits.clear();gpu_lookup_cache.clear();
     if (!VirtualFree(reinterpret_cast<void*>(region->first), 0, MEM_RELEASE)) return false;
     title_committed -= region->second.physical_bytes;
     title_regions.erase(region);
@@ -432,6 +466,8 @@ bool coalesce_placeholder(void* address, SIZE_T size) {
 bool unmap_graphics_backing(std::uintptr_t address, GpuBacking& backing) {
     const HRESULT synchronized=reset_gpu_tracking(address,backing.size);
     if(FAILED(synchronized)){SetLastError(ERROR_BUSY);return false;}
+    const auto suspended=suspend_dirty_pages(address,backing.size);
+    if(FAILED(suspended)){SetLastError(HRESULT_CODE(suspended));return false;}
     backing.buffer.Reset(); backing.heap.Reset(); backing.device.Reset();
     const auto unmap = host_unmap2();
     if (!unmap) { SetLastError(ERROR_NOT_SUPPORTED); return false; }
@@ -621,7 +657,7 @@ BOOL WINAPI era_VirtualFree(LPVOID address, SIZE_T size, DWORD type) {
                 region->second.physical_bytes -= commit->second.size;
                 title_committed -= commit->second.size;
             }
-            commits.erase(commit);
+            commits.erase(commit);gpu_lookup_cache.clear();
             return TRUE;
         }
         for (const auto& [base, commit] : commits)
@@ -634,7 +670,7 @@ BOOL WINAPI era_VirtualFree(LPVOID address, SIZE_T size, DWORD type) {
                 region->second.physical_bytes -= commit->second.size;
                 title_committed -= commit->second.size;
             }
-            commits.erase(commit);
+            commits.erase(commit);gpu_lookup_cache.clear();
         }
     }
     if (type == MEM_RELEASE && region->second.graphics && !coalesce_placeholder(address, region->second.size)) return FALSE;
@@ -652,7 +688,7 @@ BOOL WINAPI era_VirtualFree(LPVOID address, SIZE_T size, DWORD type) {
         region->second.physical_bytes -= released;
         ++region->second.residency_generation;
     }
-    if (ok && type == MEM_RELEASE) {forget_tracked_addresses(region->first,region->second.size);title_regions.erase(region);}
+    if (ok && type == MEM_RELEASE) {forget_tracked_addresses(region->first,region->second.size);title_regions.erase(region);gpu_lookup_cache.clear();}
     return ok;
 }
 std::wstring storage_root; // Full path ending in '\'; empty = no writable storage.
@@ -980,6 +1016,7 @@ HMODULE WINAPI era_GetModuleHandleW(LPCWSTR name) {
 }
 
 } // namespace
+UINT64 tmp_batch_request(UINT i){return i>=8 ? TMPING[i-8].exchange(0):TMPREQ[i].exchange(0);}
 
 HRESULT prepare_title_cpu_access(const void* address,std::size_t bytes,bool write) {
     drain_current_gpu_batch();
@@ -1017,7 +1054,7 @@ HRESULT map_title_esram(UINT flags, void* address, UINT pages, const UINT* page_
             for (const auto& [range, window] : region->second.windows)
                 if ((window.active || window.cpu) && at - region->first < range.first + range.second &&
                     range.first < at - region->first + bytes) {
-                    window.request_batch();
+                    window.request_batch(1);
                     waitable = !window.cpu && window.active_thread != GetCurrentThreadId();
                     return HRESULT_FROM_WIN32(ERROR_BUSY);
                 }
@@ -1040,7 +1077,7 @@ HRESULT map_title_esram(UINT flags, void* address, UINT pages, const UINT* page_
                     if (physical != UINT_MAX && (esram.pages[physical].gpu || esram.pages[physical].cpu)) {
                         const auto* gpu=esram.pages[physical].gpu;
                         auto* owner=gpu ? static_cast<GpuWindow*>(gpu->representation):nullptr;
-                        if(owner)owner->request_batch();
+                        if(owner)owner->request_batch(2);
                         waitable = !esram.pages[physical].cpu && esram.pages[physical].gpu_thread != GetCurrentThreadId();
                         return HRESULT_FROM_WIN32(ERROR_BUSY);
                     }
@@ -1113,6 +1150,7 @@ HRESULT map_title_esram(UINT flags, void* address, UINT pages, const UINT* page_
             }
             return HRESULT_FROM_WIN32(failure);
         }
+        gpu_lookup_cache.clear(); // Commits below are replaced; cached backing pointers may dangle.
         for (const auto& change : changes) {
             if (change.after == UINT_MAX) region->second.commits.erase(change.address);
             else {
@@ -1149,18 +1187,18 @@ static bool same_texture_storage(const TitleTextureLayout& a,const TitleTextureL
 // Buffer windows refresh native contents on every claim, so a recycled resource carries no state.
 // Reference 1401bdb60 retains native buffer contents across ordered submissions.
 // Validate them against ordinary CPU memory, never a write-combined upload heap.
-std::vector<std::shared_ptr<BufferInputProof>> input_proofs;SIZE_T input_proof_bytes=0;
+std::list<std::shared_ptr<BufferInputProof>> input_proofs;SIZE_T input_proof_bytes=0; // Front is least recent.
 void touch_input_proof(const std::shared_ptr<BufferInputProof>& proof) {
-    const auto at=std::find(input_proofs.begin(),input_proofs.end(),proof);
-    if(at!=input_proofs.end())input_proofs.erase(at);
-    else input_proof_bytes+=proof->bytes.size();
-    input_proofs.push_back(proof);
+    if(proof->cached){input_proofs.splice(input_proofs.end(),input_proofs,proof->lru);return;}
+    input_proof_bytes+=proof->bytes.size();
+    proof->lru=input_proofs.insert(input_proofs.end(),proof);proof->cached=true;
 }
 std::shared_ptr<BufferInputProof> capture_input_proof(ID3D12Device* device,const void* source,SIZE_T bytes) {
     if(bytes>(32u<<20))return {};
+    ++TMPING[6];
     // Bounded across every buffer/device; expired weak proofs simply upload again.
-    while(!input_proofs.empty() && (input_proofs.size()>=256 || input_proof_bytes+bytes>(64u<<20))) {
-        input_proof_bytes-=input_proofs.front()->bytes.size();input_proofs.erase(input_proofs.begin());
+    while(!input_proofs.empty() && (input_proofs.size()>=8192 || input_proof_bytes+bytes>(256u<<20))) {
+        input_proof_bytes-=input_proofs.front()->bytes.size();input_proofs.front()->cached=false;input_proofs.pop_front();
     }
     auto proof=std::make_shared<BufferInputProof>();proof->device=device;
     proof->bytes.assign(static_cast<const BYTE*>(source),static_cast<const BYTE*>(source)+bytes);
@@ -1168,16 +1206,21 @@ std::shared_ptr<BufferInputProof> capture_input_proof(ID3D12Device* device,const
 }
 std::multimap<UINT64,GpuWindow::SpareUpload> upload_pool; UINT64 upload_pool_bytes=0;
 std::multimap<std::pair<UINT64,UINT>,GpuWindow::SpareUpload> buffer_pool; UINT64 buffer_pool_bytes=0;
+UINT64 pooled_buffer_bytes(ID3D12Resource* resource) {
+    const auto desc=resource->GetDesc();
+    const UINT64 alignment=desc.Alignment ? desc.Alignment:D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    return (desc.Width+alignment-1)&~(alignment-1);
+}
 // shortcut: each pool keeps at most 64 MiB, evicting its largest entries first; deeper transient sets allocate.
 template<class Pool,class Key> void keep_pooled(Pool& pool,UINT64& pool_bytes,const Key& key,GpuWindow::SpareUpload spare) {
-    const auto width=spare.resource->GetDesc().Width;
-    if(width>(64u<<20))return;
-    while(pool_bytes+width>(64u<<20)) {
+    const auto bytes=pooled_buffer_bytes(spare.resource.Get());
+    if(bytes>(64u<<20))return;
+    while(pool_bytes+bytes>(64u<<20)) {
         const auto largest=std::prev(pool.end());
-        pool_bytes-=largest->second.resource->GetDesc().Width;pool.erase(largest);
+        pool_bytes-=pooled_buffer_bytes(largest->second.resource.Get());pool.erase(largest);
     }
-    pool_bytes+=width;
     pool.emplace(key,std::move(spare));
+    pool_bytes+=bytes;
 }
 void recycle_buffer_uploads(GpuWindow& window) {
     const auto keep=[](GpuWindow::SpareUpload spare) {
@@ -1198,31 +1241,42 @@ void forget_title_gpu_pools(ID3D12Device* device) {
         for(auto at=pool.begin();at!=pool.end();) {
             Microsoft::WRL::ComPtr<ID3D12Device> owner;at->second.resource->GetDevice(IID_PPV_ARGS(&owner));
             if(owner.Get()!=device){++at;continue;}
-            pool_bytes-=at->second.resource->GetDesc().Width;at=pool.erase(at);
+            pool_bytes-=pooled_buffer_bytes(at->second.resource.Get());at=pool.erase(at);
         }
     };
     forget(upload_pool,upload_pool_bytes);forget(buffer_pool,buffer_pool_bytes);
     for(auto at=input_proofs.begin();at!=input_proofs.end();) {
         if((*at)->device!=device){++at;continue;}
-        input_proof_bytes-=(*at)->bytes.size();at=input_proofs.erase(at);
+        input_proof_bytes-=(*at)->bytes.size();(*at)->cached=false;at=input_proofs.erase(at);
     }
 }
 // Returns a retired buffer whose last queued use has completed on this device, or null.
-Microsoft::WRL::ComPtr<ID3D12Resource> take_pooled(auto& pool,UINT64& pool_bytes,const auto& key,ID3D12Device* device,UINT64 width) {
+Microsoft::WRL::ComPtr<ID3D12Resource> take_pooled(auto& pool,UINT64& pool_bytes,const auto& key,ID3D12Device* device) {
     auto ready=pool.end(); // Most recently retired wins: equal keys keep insertion order.
     for(auto [at,end]=pool.equal_range(key);at!=end;) {
         Microsoft::WRL::ComPtr<ID3D12Device> owner;at->second.resource->GetDevice(IID_PPV_ARGS(&owner));
         const auto done=owner.Get()!=device ? UINT64_MAX : at->second.fence ? at->second.fence->GetCompletedValue() : UINT64(0);
-        if(done==UINT64_MAX){pool_bytes-=width;at=pool.erase(at);continue;} // Removed or foreign device.
+        if(done==UINT64_MAX){pool_bytes-=pooled_buffer_bytes(at->second.resource.Get());at=pool.erase(at);continue;} // Removed or foreign device.
         if(!at->second.fence || done>=at->second.value)ready=at;
         ++at;
     }
     if(ready==pool.end())return nullptr;
-    auto resource=std::move(ready->second.resource);pool_bytes-=width;pool.erase(ready);return resource;
+    pool_bytes-=pooled_buffer_bytes(ready->second.resource.Get());auto resource=std::move(ready->second.resource);pool.erase(ready);return resource;
+}
+static HRESULT ensure_native_buffer(GpuWindow& window,ID3D12Device* device,SIZE_T size) {
+    if(window.resource)return S_OK;
+    if(!size || size>UINT64_MAX-255)return E_INVALIDARG;
+    D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width=(size+255)&~UINT64(255);desc.Height=1;desc.DepthOrArraySize=desc.MipLevels=1;
+    desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;desc.Flags=window.native_flags;
+    window.resource=take_pooled(buffer_pool,buffer_pool_bytes,std::make_pair(desc.Width,UINT(desc.Flags)),device);
+    if(window.resource)return S_OK;
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    return device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&window.resource));
 }
 static HRESULT acquire_gpu_resource(void* address, std::size_t size, ID3D12Device* device, TitleGpuResource& out,
-                                    D3D12_RESOURCE_FLAGS flags, bool aligned, const TitleTextureLayout* texture) {
-    if (!address || !size || !device || out.resource) return E_INVALIDARG;
+                                    D3D12_RESOURCE_FLAGS flags, bool aligned, const TitleTextureLayout* texture,bool defer_native=false) {
+    if (!address || !size || !device || out.resource || out.representation || (defer_native && (!aligned || texture))) return E_INVALIDARG;
     if (flags & ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) return DXGI_ERROR_UNSUPPORTED;
     std::lock_guard lock(memory_mutex);
     const auto at = reinterpret_cast<std::uintptr_t>(address);
@@ -1325,14 +1379,16 @@ static HRESULT acquire_gpu_resource(void* address, std::size_t size, ID3D12Devic
                 desc.Height = 1; desc.DepthOrArraySize = 1; desc.MipLevels = 1;
                 desc.SampleDesc.Count = 1; desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR; desc.Flags = flags;
                 GpuWindow entry;
+                entry.native_flags=flags;
                 entry.staged_buffer = composite && !texture;
                 if (texture) { entry.texture = *texture; desc = texture->resource_desc; }
-                if(!texture)entry.resource=take_pooled(buffer_pool,buffer_pool_bytes,std::make_pair(desc.Width,UINT(desc.Flags)),device,desc.Width);
-                if(!entry.resource) hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+                if(!texture && !defer_native)hr=ensure_native_buffer(entry,device,size);
+                if(texture) hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
                     nullptr, IID_PPV_ARGS(&entry.resource));
                 if (FAILED(hr)) return hr;
                 window = region.windows.emplace(key, std::move(entry));
-            } else if ((window->second.resource->GetDesc().Flags & flags) != flags) return DXGI_ERROR_UNSUPPORTED;
+            } else if (((texture ? window->second.resource->GetDesc().Flags:window->second.native_flags) & flags) != flags) return DXGI_ERROR_UNSUPPORTED;
+            if(!texture && !defer_native){hr=ensure_native_buffer(window->second,device,size);if(FAILED(hr))return hr;}
             ++window->second.owners;
             if(texture) {
                 static const bool timing=[] {wchar_t value[2]{};return GetEnvironmentVariableW(L"XONE_ERA_TIMING",value,2)==1 && value[0]==L'1';}();
@@ -1343,7 +1399,8 @@ static HRESULT acquire_gpu_resource(void* address, std::size_t size, ID3D12Devic
             }
             ++region.gpu_pins;
             if (composite) region.device = identity;
-            out.resource = window->second.resource.Get(); out.resource->AddRef();
+            out.resource = window->second.resource.Get();if(out.resource)out.resource->AddRef();
+            out.deferred_native=!out.resource;
             out.allocation = reinterpret_cast<void*>(base);
             out.representation = &window->second;
             out.canonical_offset = offset; out.size = size;
@@ -1361,8 +1418,8 @@ static HRESULT acquire_gpu_resource(void* address, std::size_t size, ID3D12Devic
 }
 
 HRESULT acquire_title_gpu_buffer(void* address, std::size_t size, ID3D12Device* device, TitleGpuResource& out,
-                                 D3D12_RESOURCE_FLAGS flags, bool aligned) {
-    return acquire_gpu_resource(address, size, device, out, flags, aligned, nullptr);
+                                 D3D12_RESOURCE_FLAGS flags, bool aligned,bool defer_native) {
+    return acquire_gpu_resource(address, size, device, out, flags, aligned, nullptr,defer_native);
 }
 HRESULT acquire_title_gpu_texture(void* address, const TitleTextureLayout& layout, ID3D12Device* device, TitleGpuResource& out) {
     const auto& d = layout.resource_desc;
@@ -1388,6 +1445,8 @@ HRESULT acquire_title_gpu_texture(void* address, const TitleTextureLayout& layou
 
 namespace {
 GpuBacking* gpu_backing(const TitleGpuResource& buffer) {
+    if(buffer.representation)
+        if(const auto cached=gpu_lookup_cache.find(buffer.representation);cached!=gpu_lookup_cache.end())return cached->second;
     const auto base = reinterpret_cast<std::uintptr_t>(buffer.allocation);
     auto found = title_regions.upper_bound(base);
     if (found == title_regions.begin()) return nullptr;
@@ -1398,12 +1457,20 @@ GpuBacking* gpu_backing(const TitleGpuResource& buffer) {
     return commit == found->second.commits.end() ? nullptr : &commit->second;
 }
 GpuWindow* gpu_window(const TitleGpuResource& buffer, GpuBacking* backing) {
-    if (!backing || !buffer.representation || !buffer.resource) return nullptr;
+    if (!backing || !buffer.representation || (!buffer.resource && !buffer.deferred_native)) return nullptr;
+    if(const auto cached=gpu_lookup_cache.find(buffer.representation);cached!=gpu_lookup_cache.end() && cached->second==backing) {
+        auto* window=static_cast<GpuWindow*>(buffer.representation);
+        if((buffer.deferred_native && !buffer.resource) || window->resource.Get()==buffer.resource)return window;
+    }
     const auto range = backing->windows.equal_range({buffer.canonical_offset, buffer.size});
     for (auto found = range.first; found != range.second; ++found)
-        if (&found->second == buffer.representation && found->second.resource.Get() == buffer.resource) return &found->second;
+        if (&found->second == buffer.representation && ((buffer.deferred_native && !buffer.resource) || found->second.resource.Get() == buffer.resource)) {
+            try {gpu_lookup_cache[buffer.representation]=backing;} catch(const std::bad_alloc&) {}
+            return &found->second;
+        }
     return nullptr;
 }
+
 HRESULT physical_pages(const TitleGpuResource& buffer, std::array<bool, 512>& pages, bool reject_duplicates,std::span<const TitleTextureRange> access={},bool diagnose=true) {
     pages.fill(false);
     if (!buffer.composite) return S_OK;
@@ -1441,6 +1508,19 @@ HRESULT physical_pages(const TitleGpuResource& buffer, std::array<bool, 512>& pa
     }
     }
     return S_OK;
+}
+// True when every byte of a composite resource maps ESRAM pages.
+bool esram_resident(const TitleGpuResource& buffer) {
+    if(!buffer.composite)return false;
+    const auto base=reinterpret_cast<std::uintptr_t>(buffer.allocation);
+    const auto region=title_regions.find(base);if(region==title_regions.end())return false;
+    for(auto cursor=base+buffer.canonical_offset,end=cursor+buffer.size;cursor<end;) {
+        auto commit=region->second.commits.upper_bound(cursor);if(commit==region->second.commits.begin())return false;--commit;
+        const auto inside=cursor-commit->first;
+        if(inside>=commit->second.size || commit->second.esram_page==UINT_MAX)return false;
+        cursor+=commit->second.size-inside;
+    }
+    return true;
 }
 HRESULT first_resident_mip(const TitleGpuResource& texture,UINT& first_mip) {
     std::lock_guard lock(memory_mutex);
@@ -1508,7 +1588,6 @@ struct WatchedPage {
     DWORD protection = PAGE_READWRITE;
 };
 std::map<WatchKey,WatchedPage> watched_physical;
-UINT64 watch_generation=0; // Bumped whenever a window attaches to or detaches from watched pages.
 std::map<std::uintptr_t,WatchKey> watched_virtual;
 std::uint64_t watched_protect_calls=0;
 HRESULT protect_watched(WatchedPage& page,DWORD protection) {
@@ -1534,7 +1613,7 @@ HRESULT wait_gpu_window(GpuWindow& window,bool wait=true) {
         if(!event.IsValid())return HRESULT_FROM_WIN32(GetLastError());
         const auto hr=window.queued_fence->SetEventOnCompletion(window.queued_value,event.Get());
         if(FAILED(hr))return hr;
-        if(WaitForSingleObject(event.Get(),5000)!=WAIT_OBJECT_0)return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        if(WaitForSingleObject(event.Get(),5000)!=WAIT_OBJECT_0){std::fprintf(stderr,"xone-era: TMPWAIT fence size=%zu read_only=%u completed=%llu queued=%llu\n",SIZE_T(window.texture.bytes),UINT(window.read_only),window.queued_fence->GetCompletedValue(),window.queued_value);return HRESULT_FROM_WIN32(ERROR_TIMEOUT);}
         completed=window.queued_fence->GetCompletedValue();
         if(completed==UINT64_MAX)return DXGI_ERROR_DEVICE_REMOVED;
         if(completed<window.queued_value)return E_PENDING;
@@ -1543,6 +1622,7 @@ HRESULT wait_gpu_window(GpuWindow& window,bool wait=true) {
     return S_OK;
 }
 DWORD sealed_protection(const WatchedPage& page) {
+    if(page.windows.empty())return PAGE_READWRITE;
     for(auto* window:page.windows)if(window->pending_cpu || (window->active && !window->read_only))return PAGE_NOACCESS;
     return PAGE_READONLY;
 }
@@ -1595,9 +1675,12 @@ HRESULT seal_tracked_window(GpuWindow& window) {
 }
 HRESULT access_watched(WatchedPage& page,bool write,bool wait=true) {
     for(auto* window:page.windows) {
+        // A CPU read cannot race an interval in which the GPU only reads; read-only protection still traps writes.
+        // Waiting there would deadlock when this thread's own unsubmitted draw holds the window.
+        if(!write && window->active && window->read_only && !window->completing)continue;
         const auto retired=wait_gpu_window(*window,wait);if(FAILED(retired))return retired;
         if(window->active || window->preparing || window->completing) {
-            window->request_batch();
+            window->request_batch(3);
             return E_PENDING;
         }
         const HRESULT hr=flush_gpu_window(*window,write ? "cpu-write" : "cpu-read");if(FAILED(hr))return hr;
@@ -1631,7 +1714,7 @@ LONG CALLBACK gpu_memory_fault(EXCEPTION_POINTERS* exception) {
             const auto current=watched_virtual.find(address);if(current==watched_virtual.end() || !current->second.first)return true;
             for(auto* window:watched_physical.at(current->second).windows)
                 if(window->active || window->preparing || window->completing) {
-                    window->request_batch();
+                    window->request_batch(4);
                     return false;
                 }
             return true;
@@ -1655,6 +1738,7 @@ HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,std
     if(window.tracked)return S_OK;
     if(!window.texture.context || !window.texture.demand_coherence)return S_FALSE;
     const auto base=reinterpret_cast<std::uintptr_t>(resource.allocation);
+    const auto suspended=suspend_dirty_pages(base+resource.canonical_offset,resource.size);if(FAILED(suspended))return suspended;
     auto region=title_regions.upper_bound(base);if(region==title_regions.begin())return E_INVALIDARG;--region;
     if(region->second.xmem && !region->second.graphics)return S_FALSE; // Ordinary CPU/audio allocations retain the synchronous path.
     struct Handler {
@@ -1665,6 +1749,8 @@ HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,std
     if(!handler.token)return HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_MEMORY);
     const auto start=base+resource.canonical_offset;
     const TitleTextureRange whole{0,resource.size};if(access.empty())access={&whole,1};
+    std::array<std::vector<std::uintptr_t>,512> esram_commits;
+    bool esram_commits_ready=false;
     window.tracked_resource=resource;
     window.tracked=true;
     for(const auto& requested:access) {
@@ -1683,6 +1769,13 @@ HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,std
             backing.mirror=std::shared_ptr<void>(view,[](void* p){UnmapViewOfFile(p);});
         }
         const SIZE_T length=(std::min)(SIZE_T(end-cursor),backing.size-inside);
+        // Mappings cannot change under memory_mutex. Scan once for the whole registration,
+        // rather than once per 64-KiB commit of a large texture.
+        if(esram_backing && !esram_commits_ready) {
+            for(auto& [reservation,parent]:title_regions)for(auto& [alias,span]:parent.commits)
+                if(span.esram_page!=UINT_MAX)esram_commits[span.esram_page].push_back(alias);
+            esram_commits_ready=true;
+        }
         window.segments.push_back({backing.mirror,inside,length,SIZE_T(cursor-start)});
         for(auto page=cursor&~std::uintptr_t(4095);page<cursor+length;page+=4096) {
             const SIZE_T physical=esram_backing ? SIZE_T(backing.esram_page)*esram_page_bytes+page-commit->first : page-commit->first;
@@ -1693,13 +1786,12 @@ HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,std
             auto& watch=watched_physical[key];
             if(watch.aliases.empty()) {
                 if(esram_backing) {
-                    for(auto& [reservation,parent]:title_regions) for(auto& [alias,span]:parent.commits)
-                        if(span.esram_page==backing.esram_page)watch.aliases.push_back(alias+(page-commit->first));
+                    for(const auto alias:esram_commits[backing.esram_page])watch.aliases.push_back(alias+(page-commit->first));
                 } else watch.aliases.push_back(page);
                 for(auto alias:watch.aliases)watched_virtual.insert_or_assign(alias,key);
             }
             watch.windows.push_back(&window);
-            const HRESULT hr=seal_watched(watch);if(FAILED(hr)){detach_gpu_tracking(window);return hr;}
+            for(auto* alias:watch.windows)alias->alias_cache_valid=false;
         }
         cursor+=length;
     }
@@ -1708,27 +1800,42 @@ HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,std
         auto& page=watched_physical.at(key);window.watch_pages.push_back(&page);
         for(auto address:page.aliases)window.watch_aliases.emplace_back(address,&page);
     }
-    ++watch_generation;
     std::sort(window.watch_aliases.begin(),window.watch_aliases.end(),[](const auto& a,const auto& b){return a.first<b.first;});
+    window.watch_complete=true;
+    // Reference 1401ddfa0 groups protections at registration too, before any GPU work can begin.
+    const auto sealed=seal_tracked_window(window);if(FAILED(sealed)){detach_gpu_tracking(window);return sealed;}
     return S_OK;
 } catch(const std::bad_alloc&) {detach_gpu_tracking(window);return E_OUTOFMEMORY;}
-void detach_gpu_tracking(GpuWindow& window) {
+void detach_gpu_tracking(GpuWindow& window,int TMPWHY) {
+    {static std::atomic<UINT> n{0};if(window.tracked && window.tracked_resource.size>=(16u<<20) && n.fetch_add(1)<60)
+        std::fprintf(stderr,"xone-era: TMPDETACH why=%d size=%zu at=%p resident=%u\n",TMPWHY,window.tracked_resource.size,
+            static_cast<unsigned char*>(window.tracked_resource.allocation)+window.tracked_resource.canonical_offset,UINT(window.resident));}
     for(const auto& key:window.watch_keys) {
         auto found=watched_physical.find(key);if(found==watched_physical.end())continue;
         auto& page=found->second;std::erase(page.windows,&window);
+        for(auto* alias:page.windows)alias->alias_cache_valid=false;
+    }
+    // Keep the page nodes alive until every contiguous virtual alias has its final protection.
+    if(window.watch_complete) {
+        window.sealed=false;
+        if(FAILED(seal_tracked_window(window)))__fastfail(FAST_FAIL_FATAL_APP_EXIT);
+    }
+    for(const auto& key:window.watch_keys) {
+        auto found=watched_physical.find(key);if(found==watched_physical.end())continue;
+        auto& page=found->second;
         if(page.windows.empty()) {
-            if(FAILED(protect_watched(page,PAGE_READWRITE)))__fastfail(FAST_FAIL_FATAL_APP_EXIT);
+            if(!window.watch_complete && FAILED(protect_watched(page,PAGE_READWRITE)))__fastfail(FAST_FAIL_FATAL_APP_EXIT);
             for(auto alias:page.aliases)watched_virtual.at(alias)={};
             watched_physical.erase(found);
-        } else if(FAILED(seal_watched(page)))__fastfail(FAST_FAIL_FATAL_APP_EXIT);
+        } else if(!window.watch_complete && FAILED(seal_watched(page)))__fastfail(FAST_FAIL_FATAL_APP_EXIT);
     }
-    ++watch_generation;window.watch_pages.clear();window.alias_cache.clear();window.alias_generation=UINT64_MAX;
-    window.watch_aliases.clear();window.watch_keys.clear();window.segments.clear();window.tracked=false;window.resident=false;window.pending_cpu=false;window.sealed=false;window.superseded.clear();
+    window.watch_pages.clear();window.alias_cache.clear();window.alias_cache_valid=false;
+    window.watch_aliases.clear();window.watch_keys.clear();window.segments.clear();window.tracked=false;window.watch_complete=false;window.resident=false;window.pending_cpu=false;window.sealed=false;window.superseded.clear();
 }
 HRESULT reset_gpu_windows(const std::vector<GpuWindow*>& affected) {
     for(auto* window:affected)if(window->active || window->preparing || window->completing)return E_PENDING;
     for(auto* window:affected){const auto hr=flush_gpu_window(*window);if(FAILED(hr))return hr;}
-    for(auto* window:affected)detach_gpu_tracking(*window);
+    for(auto* window:affected)detach_gpu_tracking(*window,1);
     memory_changed.notify_all();return S_OK;
 }
 HRESULT reset_gpu_tracking(std::uintptr_t start,SIZE_T size) try {
@@ -1769,7 +1876,7 @@ HRESULT drain_pending_gpu_range(std::uintptr_t start,SIZE_T size) {
         bool pending=false,own=false;
         const auto request=[&](GpuWindow& window) {
             if(!window.active || !window.batch_request)return;
-            window.request_batch();pending=true;own|=window.active_thread==GetCurrentThreadId();
+            window.request_batch(5);pending=true;own|=window.active_thread==GetCurrentThreadId();
         };
         auto region=title_regions.upper_bound(start);
         if(region!=title_regions.begin()) {
@@ -1781,13 +1888,14 @@ HRESULT drain_pending_gpu_range(std::uintptr_t start,SIZE_T size) {
             if(page->second.first)for(auto* window:watched_physical.at(page->second).windows)request(*window);
         if(!pending)return S_OK;
         if(own)return HRESULT_FROM_WIN32(ERROR_BUSY);
-        if(memory_changed.wait_until(lock,deadline)==std::cv_status::timeout)return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        if(memory_changed.wait_until(lock,deadline)==std::cv_status::timeout){std::fprintf(stderr,"xone-era: TMPWAIT batch own=%u\n",UINT(own));return HRESULT_FROM_WIN32(ERROR_TIMEOUT);}
     }
 }
-HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait,bool drain_batch) {
+HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait,bool drain_batch,bool retry_active) {
     if(!size)return S_OK;
     const auto start=reinterpret_cast<std::uintptr_t>(address);if(size>UINTPTR_MAX-start)return E_INVALIDARG;
     if(drain_batch)drain_current_gpu_batch();
+    if(write)release_dirty_pages(start,size); // Kernel-mode writes (ReadFile) cannot take the write fault.
     std::unique_lock lock(memory_mutex);
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
     for(;;) {
@@ -1797,13 +1905,13 @@ HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait,b
         if(!current->second.first)continue;
         auto& page=watched_physical.at(current->second);
         const auto hr=access_watched(page,write,wait);
-        if(hr==E_PENDING && wait && std::any_of(page.windows.begin(),page.windows.end(),[](const auto* w){return w->batch_request && w->active_thread!=GetCurrentThreadId();})) {
+        if(hr==E_PENDING && wait && retry_active && std::any_of(page.windows.begin(),page.windows.end(),[](const auto* w){return w->batch_request && w->active_thread!=GetCurrentThreadId();})) {
             retry=true;break;
         }
         if(FAILED(hr))return hr;
     }
     if(!retry)return S_OK;
-    if(memory_changed.wait_until(lock,deadline)==std::cv_status::timeout)return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    if(memory_changed.wait_until(lock,deadline)==std::cv_status::timeout){std::fprintf(stderr,"xone-era: TMPWAIT cpu_access size=%zu write=%u\n",size,UINT(write));return HRESULT_FROM_WIN32(ERROR_TIMEOUT);}
     }
 }
 // Reference 1401ca160/14056ada0: ESRAM storage is keyed by description and ESRAM range, and
@@ -1815,7 +1923,7 @@ bool independent_esram_alias(const GpuWindow& a,const GpuWindow& b) {
         a.watch_keys.front()!=b.watch_keys.front() || a.segments.front().offset%4096!=b.segments.front().offset%4096;
 }
 const std::vector<GpuWindow*>& coherent_aliases(GpuWindow& window) {
-    if(window.alias_generation==watch_generation)return window.alias_cache;
+    if(window.alias_cache_valid)return window.alias_cache;
     std::vector<GpuWindow*> aliases,esram_aliases;
     // DDR pages have one virtual address: windows packed into disjoint bytes of a shared page keep
     // independent native contents. Page protection and CPU publication stay page-wide.
@@ -1832,17 +1940,38 @@ const std::vector<GpuWindow*>& coherent_aliases(GpuWindow& window) {
     }
     for(auto* alias:esram_aliases)
         if(!independent_esram_alias(window,*alias) && std::find(aliases.begin(),aliases.end(),alias)==aliases.end())aliases.push_back(alias);
-    window.alias_cache=std::move(aliases);window.alias_generation=watch_generation;
+    window.alias_cache=std::move(aliases);window.alias_cache_valid=true;
     return window.alias_cache;
 }
 void publish_pending_gpu_window(GpuWindow& window) {
     static UINT64 sequence=0;
-    window.pending_cpu=true;window.pending_sequence=++sequence;window.superseded.clear();window.htile_neutral=true;
+    window.pending_cpu=true;window.pending_sequence=++sequence;window.imported_sequence=0;window.superseded.clear();window.htile_neutral=true;
     for(auto* alias:coherent_aliases(window))alias->resident=false;
 }
-HRESULT prepare_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,const TitleGpuClearState& clear,bool discard,std::span<const TitleTextureRange> access) {
+HRESULT import_gpu_alias(GpuWindow& window,ID3D12CommandQueue* queue);
+HRESULT prepare_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,const TitleGpuClearState& clear,bool discard,std::span<const TitleTextureRange> access,ID3D12CommandQueue* queue,bool read_only) {
+    const auto TMP0=std::chrono::steady_clock::now();const bool TMPWAS=window.tracked;
     const auto hr=initialize_gpu_tracking(resource,window,access);if(hr!=S_OK)return hr;
-    for(auto* alias:coherent_aliases(window)) {
+    if(read_only && !discard && !window.first_mip) {
+        const auto imported=import_gpu_alias(window,queue);
+        if(FAILED(imported))return imported;
+        if(imported==S_OK) {
+            const auto sealed=seal_tracked_window(window);if(FAILED(sealed))return sealed;
+            window.active_clear=clear;window.reuse=true;return S_OK;
+        }
+    }
+    const auto TMP1=std::chrono::steady_clock::now();
+    const auto& TMPA=coherent_aliases(window);
+    const auto TMP2=std::chrono::steady_clock::now();
+    double TMPF=0;UINT TMPN=0,TMPP=0;
+    struct TMPG{const std::chrono::steady_clock::time_point& a;const std::chrono::steady_clock::time_point& b;const std::chrono::steady_clock::time_point& c;double& f;UINT& n;UINT& p;bool was;SIZE_T size;~TMPG(){
+        const auto end=std::chrono::steady_clock::now();const auto ms=[&](auto x,auto y){return std::chrono::duration<double,std::milli>(y-x).count();};
+        static std::atomic<UINT> count{0};
+        if(ms(a,end)>=50 && count.fetch_add(1)<40)std::fprintf(stderr,"xone-era: TMPTRACK was=%u init=%.1f aliases=%.1f n=%u pending=%u flush=%.1f total=%.1f size=%zu\n",UINT(was),ms(a,b),ms(b,c),n,p,f,ms(a,end),size);}}
+        TMPGUARD{TMP0,TMP1,TMP2,TMPF,TMPN,TMPP,TMPWAS,resource.size};
+    for(auto* alias:TMPA) {
+        ++TMPN;TMPP+=alias->pending_cpu;const auto TMPF0=std::chrono::steady_clock::now();
+        struct TMPAdd{double& f;std::chrono::steady_clock::time_point s;~TMPAdd(){f+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-s).count();}} TMPADD{TMPF,TMPF0};
         static const bool timing=[] {wchar_t value[2]{};return GetEnvironmentVariableW(L"XONE_ERA_TIMING",value,2)==1 && value[0]==L'1';}();
         static std::atomic<UINT> observations{0};
         if(timing && alias->pending_cpu && alias->texture.resource_desc.Width>=1280 && observations.fetch_add(1)<16) {
@@ -1891,10 +2020,21 @@ void supersede_older_esram_images(GpuWindow& window) {
 }
 }
 
+HRESULT realize_title_gpu_buffer(TitleGpuResource& buffer) {
+    std::lock_guard lock(memory_mutex);auto* backing=gpu_backing(buffer);auto* window=gpu_window(buffer,backing);
+    if(!window || window->texture.context || backing->retiring)return E_INVALIDARG;
+    if(buffer.resource)return S_OK;
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    auto hr=backing->device.As(&device);if(FAILED(hr))return hr;
+    hr=ensure_native_buffer(*window,device.Get(),buffer.size);if(FAILED(hr))return hr;
+    buffer.resource=window->resource.Get();buffer.resource->AddRef();buffer.deferred_native=false;return S_OK;
+}
+
 static bool gpu_read_only(D3D12_RESOURCE_STATES state);
 static HRESULT claim_gpu_window(TitleGpuResource& buffer, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state,
                                 bool texture, GpuBacking*& backing, GpuWindow*& window,ID3D12CommandQueue* ordered_queue=nullptr,std::span<const TitleTextureRange> access={},bool validate_only=false) {
     if (!list || list->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE) return E_INVALIDARG;
+    if(buffer.deferred_native) {const auto hr=realize_title_gpu_buffer(buffer);if(FAILED(hr))return hr;}
     if (list->GetType() == D3D12_COMMAND_LIST_TYPE_COPY && state != D3D12_RESOURCE_STATE_COMMON &&
         state != D3D12_RESOURCE_STATE_COPY_SOURCE && state != D3D12_RESOURCE_STATE_COPY_DEST) return DXGI_ERROR_UNSUPPORTED;
     backing = gpu_backing(buffer);
@@ -1906,9 +2046,16 @@ static HRESULT claim_gpu_window(TitleGpuResource& buffer, ID3D12GraphicsCommandL
     }
     if (texture && window->texture.resource_desc.SampleDesc.Count > 1 && list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
         return DXGI_ERROR_UNSUPPORTED;
+    const auto TMPC0=std::chrono::steady_clock::now();
+    struct TMPClaim{std::chrono::steady_clock::time_point t0;std::array<double,5> d{};UINT at=0;std::chrono::steady_clock::time_point last;bool texture;SIZE_T size;
+        void mark(UINT i){const auto now=std::chrono::steady_clock::now();d[at]+=std::chrono::duration<double,std::milli>(now-last).count();last=now;at=i;}
+        ~TMPClaim(){mark(at);double total=0;for(auto v:d)total+=v;
+        static std::atomic<UINT> n{0};if(texture && total>=5 && n.fetch_add(1)<40)std::fprintf(stderr,"xone-era: TMPCLAIM start=%.1f wait=%.1f engaged=%.1f physical=%.1f tail=%.1f size=%zu\n",d[0],d[1],d[2],d[3],d[4],size);}} TMPCL{TMPC0,{},0,TMPC0,texture,buffer.size};
     if(window->queued_fence && (!ordered_queue || window->ordered_queue.Get()!=ordered_queue || (texture && !window->tracked))) {
+        TMPCL.mark(1);
         const auto retired=wait_gpu_window(*window);if(FAILED(retired))return retired;
     }
+    TMPCL.mark(2);
     if (backing->retiring) {
         std::fprintf(stderr,"xone-era: GPU claim retiring backing allocation=%p offset=0x%llX bytes=0x%zX pins=%u\n",
             buffer.allocation,buffer.canonical_offset,buffer.size,backing->gpu_pins);
@@ -1953,11 +2100,13 @@ static HRESULT claim_gpu_window(TitleGpuResource& buffer, ID3D12GraphicsCommandL
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_RENDER_TARGET |
         D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ |
         D3D12_RESOURCE_STATE_RESOLVE_SOURCE | D3D12_RESOURCE_STATE_RESOLVE_DEST))) return DXGI_ERROR_UNSUPPORTED;
+    TMPCL.mark(2);
     if(resume) {
         if(validate_only)return S_OK;
         window->state=state;window->copied_back=false;window->subresource_states.clear();
         return S_FALSE;
     }
+    TMPCL.mark(3);
     hr = physical_pages(buffer, window->physical_pages, true,access);
     if (FAILED(hr)) {
         std::fprintf(stderr,"xone-era: GPU claim physical pages failed 0x%08lX allocation=%p offset=0x%llX bytes=0x%zX composite=%u\n",
@@ -1981,6 +2130,7 @@ static HRESULT claim_gpu_window(TitleGpuResource& buffer, ID3D12GraphicsCommandL
             return busy("ESRAM page",page,esram_page_bytes,nullptr);
         }
     if(validate_only)return S_OK;
+    TMPCL.mark(4);
     for (UINT page = 0; page < window->physical_pages.size(); ++page)
         if (window->physical_pages[page]) {
             if (esram.pages[page].gpu) {
@@ -2016,6 +2166,27 @@ HRESULT copy_title_gpu_batch_input(TitleGpuResource& resource,std::size_t offset
                 !window->batch_request || !window->read_only || !window->upload_snapshot)return S_FALSE;
             // An immutable upload cannot author canonical bytes; a window copies current input.
             std::memcpy(destination,static_cast<const BYTE*>(resource.allocation)+resource.canonical_offset+offset,bytes);
+            return S_OK;
+        }
+        // Constant windows are small slices of large ring buffers: synchronize only the copied range
+        // (the map path below covers the whole buffer). ESRAM aliases keep the full ownership path.
+        if(backing->esram_page==UINT_MAX) {
+            if(!window->read_only || !window->upload_snapshot) {
+                const auto retired=wait_gpu_window(*window,false);
+                if(retired==E_PENDING)return S_FALSE;
+                if(FAILED(retired))return retired;
+            }
+            // Only an overlapping CPU owner or GPU writer can change the copied bytes; GPU readers cannot.
+            for(const auto& [range,alias]:backing->engaged_windows()) {
+                if(resource.canonical_offset+offset>=range.first+range.second || range.first>=resource.canonical_offset+offset+bytes)continue;
+                if(alias->active && !alias->read_only) {alias->request_batch(6);return S_FALSE;}
+                if(alias->cpu)return S_FALSE;
+            }
+            auto* source=static_cast<const BYTE*>(resource.allocation)+resource.canonical_offset+offset;
+            const auto synchronized=cpu_memory_access(source,bytes,false,false,false,false);
+            if(synchronized==E_PENDING)return S_FALSE;
+            if(FAILED(synchronized))return synchronized;
+            std::memcpy(destination,source,bytes);
             return S_OK;
         }
     }
@@ -2060,6 +2231,24 @@ HRESULT can_begin_title_gpu_resource(TitleGpuResource& resource,ID3D12GraphicsCo
     GpuBacking* backing=nullptr;
     return claim_gpu_window(resource,list,state,window->texture.context!=nullptr,backing,window,queue,access,true);
 }
+static bool can_keep_spare_upload(const GpuWindow& window,UINT64 bytes) {
+    if(window.spare_uploads.size()>=64 || bytes>(8u<<20))return false;
+    for(const auto& spare:window.spare_uploads) {
+        const auto retained=spare.resource->GetDesc().Width;
+        if(retained>(8u<<20)-bytes)return false;
+        bytes+=retained;
+    }
+    return true;
+}
+static HRESULT take_spare_upload(GpuWindow& window,ID3D12Device* device,UINT64 bytes,Microsoft::WRL::ComPtr<ID3D12Resource>& out) {
+    for(auto spare=window.spare_uploads.begin();spare!=window.spare_uploads.end();++spare) {
+        if(spare->resource->GetDesc().Width!=bytes)continue;
+        const auto done=spare->fence->GetCompletedValue();
+        if(done==UINT64_MAX)return DXGI_ERROR_DEVICE_REMOVED;
+        if(done>=spare->value){out=std::move(spare->resource);window.spare_uploads.erase(spare);return S_OK;}
+    }
+    out=take_pooled(upload_pool,upload_pool_bytes,bytes,device);return S_OK;
+}
 static HRESULT prepare_staged_buffer(GpuWindow& window,const void* canonical,SIZE_T bytes,bool snapshot=false,bool cache_input=true) {
     if(!bytes || bytes>(1ull<<30))return DXGI_ERROR_UNSUPPORTED;
     Microsoft::WRL::ComPtr<ID3D12Device> device;
@@ -2073,18 +2262,13 @@ static HRESULT prepare_staged_buffer(GpuWindow& window,const void* canonical,SIZ
     if(!window.upload || (snapshot && in_flight)) {
         Microsoft::WRL::ComPtr<ID3D12Resource> upload;
         // The in-flight upload stays retained by its submission lease; recycle one whose fence passed.
-        for(auto spare=window.spare_uploads.begin();spare!=window.spare_uploads.end();++spare) {
-            const auto done=spare->fence->GetCompletedValue();
-            if(done==UINT64_MAX)return DXGI_ERROR_DEVICE_REMOVED;
-            if(done>=spare->value){upload=std::move(spare->resource);window.spare_uploads.erase(spare);break;}
-        }
-        if(!upload)upload=take_pooled(upload_pool,upload_pool_bytes,desc.Width,device.Get(),desc.Width);
+        hr=take_spare_upload(window,device.Get(),desc.Width,upload);if(FAILED(hr))return hr;
         if(!upload) {
             hr=device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&upload));
             if(FAILED(hr))return hr;
         }
         // shortcut: spares are capped at 64 per buffer and 8 MiB in total; deeper queues allocate.
-        if(window.upload && in_flight && window.spare_uploads.size()<64 && desc.Width*(window.spare_uploads.size()+1)<=(8u<<20))
+        if(window.upload && in_flight && can_keep_spare_upload(window,window.upload->GetDesc().Width))
             window.spare_uploads.push_back({std::move(window.upload),window.queued_fence,window.queued_value});
         window.upload=std::move(upload);
     }
@@ -2106,37 +2290,249 @@ static HRESULT prepare_staged_buffer(GpuWindow& window,const void* canonical,SIZ
 }
 
 static bool gpu_read_only(D3D12_RESOURCE_STATES state);
+namespace {
+// Protects whole pages of [start,start+size) region by region; Windows refuses one call across views.
+static bool protect_pages(std::uintptr_t start,SIZE_T size,DWORD protection) {
+    for(auto cursor=start;cursor<start+size;) {
+        MEMORY_BASIC_INFORMATION region{};
+        if(!VirtualQuery(reinterpret_cast<void*>(cursor),&region,sizeof region) || region.State!=MEM_COMMIT)return false;
+        const auto limit=(std::min)(start+size,reinterpret_cast<std::uintptr_t>(region.BaseAddress)+region.RegionSize);
+        DWORD previous=0;
+        if(!VirtualProtect(reinterpret_cast<void*>(cursor),limit-cursor,protection,&previous))return false;
+        cursor=limit;
+    }
+    return true;
+}
+LONG CALLBACK dirty_page_fault(EXCEPTION_POINTERS* exception) {
+    const auto* record=exception->ExceptionRecord;
+    if(record->ExceptionCode!=EXCEPTION_ACCESS_VIOLATION || record->NumberParameters<2 || record->ExceptionInformation[0]!=1)
+        return EXCEPTION_CONTINUE_SEARCH;
+    const DWORD last_error=GetLastError();
+    const auto page=std::uintptr_t(record->ExceptionInformation[1])&~std::uintptr_t(4095);
+    std::lock_guard lock(dirty_mutex);
+    const auto found=dirty_page_versions.find(page);
+    const bool tracked=found!=dirty_page_versions.end() && found->second.active;
+    if(tracked)++found->second.value;
+    DWORD previous=0;
+    const bool writable=tracked && VirtualProtect(reinterpret_cast<void*>(page),4096,PAGE_READWRITE,&previous);
+    SetLastError(last_error);
+    return writable ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+void release_dirty_pages(std::uintptr_t start,SIZE_T size) {
+    if(!size)return;
+    std::lock_guard lock(dirty_mutex);
+    for(auto at=dirty_page_versions.lower_bound(start&~std::uintptr_t(4095));at!=dirty_page_versions.end() && at->first<start+size;) {
+        if(!at->second.active){++at;continue;}
+        const auto first=at->first;auto end=first;
+        do {++at->second.value;end+=4096;++at;}
+        while(at!=dirty_page_versions.end() && at->first==end && end<start+size && at->second.active);
+        if(!protect_pages(first,end-first,PAGE_READWRITE)) {
+            std::fputs("xone-era: buffer page watch could not restore CPU write access\n",stderr);
+            RaiseFailFastException(nullptr,nullptr,0);std::abort();
+        }
+    }
+}
+void disarm_dirty_pages(GpuWindow& window) {
+    if(!window.dirty)return;
+    // Restoring write access affects every buffer sharing the page, not just this owner.
+    if(window.dirty->armed)release_dirty_pages(window.dirty->base,window.dirty->pages.size()*4096);
+    std::lock_guard lock(dirty_mutex);
+    for(SIZE_T i=0;i<window.dirty->pages.size();++i) {
+        auto* page=window.dirty->pages[i];
+        if(window.dirty->armed)--page->active;
+        if(!--page->references)dirty_page_versions.erase(window.dirty->base+i*4096);
+    }
+    std::erase(dirty_trackers,window.dirty);window.dirty.reset();
+}
+HRESULT suspend_dirty_pages(std::uintptr_t start,SIZE_T size) {
+    // Texture coherence must own these faults; an armed buffer cannot rely on seeing them too.
+    for(;;) {
+        std::shared_ptr<DirtyPages> pages;
+        {
+            std::lock_guard lock(dirty_mutex);
+            const auto found=std::find_if(dirty_trackers.begin(),dirty_trackers.end(),[&](const auto& candidate) {
+                return candidate->armed && candidate->base<start+size && start<candidate->base+candidate->pages.size()*4096;
+            });
+            if(found==dirty_trackers.end())return S_OK;
+            pages=*found;
+        }
+        // Unprotecting the entire tracker also invalidates buffers sharing its other pages.
+        release_dirty_pages(pages->base,pages->pages.size()*4096);
+        std::lock_guard lock(dirty_mutex);
+        if(!pages->armed)return E_FAIL;
+        for(auto* page:pages->pages)--page->active;
+        pages->armed=false;
+    }
+}
+void mark_dirty_published(GpuWindow& window) {
+    if(window.dirty)window.dirty->published=window.read_only && window.upload_snapshot;
+}
+// Arms page tracking before the snapshot copy, so a write racing the copy is uploaded next time.
+static bool arm_dirty_pages(GpuWindow& window,std::uintptr_t start,SIZE_T size) try {
+    static const PVOID handler=AddVectoredExceptionHandler(1,dirty_page_fault);
+    if(!handler)return false;
+    const auto base=start&~std::uintptr_t(4095),end=(start+size+4095)&~std::uintptr_t(4095);
+    // Pages watched for texture coherence keep that protocol.
+    for(auto watched=watched_virtual.lower_bound(base);watched!=watched_virtual.end() && watched->first<end;++watched)
+        if(watched->second.first)return false;
+    std::lock_guard lock(dirty_mutex);
+    // Do not replace guest/host guards or readonly permissions; readonly pages need an existing watch owner.
+    for(auto cursor=base;cursor<end;) {
+        MEMORY_BASIC_INFORMATION region{};
+        if(!VirtualQuery(reinterpret_cast<void*>(cursor),&region,sizeof region) || region.State!=MEM_COMMIT ||
+            (region.Protect!=PAGE_READWRITE && region.Protect!=PAGE_READONLY))return false;
+        const auto limit=(std::min)(end,reinterpret_cast<std::uintptr_t>(region.BaseAddress)+region.RegionSize);
+        if(limit<=cursor)return false;
+        if(region.Protect==PAGE_READONLY)for(auto page=cursor;page<limit;page+=4096) {
+            const auto owner=dirty_page_versions.find(page);
+            if(owner==dirty_page_versions.end() || !owner->second.active)return false;
+        }
+        cursor=limit;
+    }
+    if(!window.dirty) {
+        auto pages=std::make_shared<DirtyPages>();pages->base=base;
+        pages->pages.reserve((end-base)/4096);pages->observed.resize((end-base)/4096);
+        try {
+            for(auto page=base;page<end;page+=4096) {
+                auto& version=dirty_page_versions[page];++version.references;pages->pages.push_back(&version);
+            }
+            dirty_trackers.push_back(pages);
+        } catch(const std::bad_alloc&) {
+            for(SIZE_T i=0;i<pages->pages.size();++i)
+                if(!--pages->pages[i]->references)dirty_page_versions.erase(base+i*4096);
+            throw;
+        }
+        window.dirty=std::move(pages);
+    }
+    auto& pages=*window.dirty;
+    pages.published=false;
+    for(SIZE_T i=0;i<pages.pages.size();++i)pages.observed[i]=pages.pages[i]->value;
+    if(protect_pages(base,end-base,PAGE_READONLY)) {
+        if(!pages.armed)for(auto* page:pages.pages)++page->active;
+        pages.armed=true;return true;
+    }
+    for(auto* page:pages.pages)++page->value;
+    if(!protect_pages(base,end-base,PAGE_READWRITE)) {
+        std::fputs("xone-era: buffer page watch protection recovery failed\n",stderr);
+        RaiseFailFastException(nullptr,nullptr,0);std::abort();
+    }
+    if(pages.armed)for(auto* page:pages.pages)--page->active;
+    pages.armed=false;return false;
+} catch(const std::bad_alloc&) {return false;}
+// Uploads only the dirty pages of an armed buffer whose native image is otherwise current.
+static HRESULT upload_dirty_pages(GpuWindow& window,TitleGpuResource& buffer,ID3D12GraphicsCommandList* list,D3D12_RESOURCE_STATES state,UINT64* uploaded_bytes) try {
+    const auto start=reinterpret_cast<std::uintptr_t>(buffer.allocation)+buffer.canonical_offset;
+    std::vector<std::pair<SIZE_T,SIZE_T>> runs; // Buffer byte offset, length.
+    std::vector<std::pair<SIZE_T,UINT64>> observed;
+    SIZE_T total=0;
+    {
+        std::lock_guard lock(dirty_mutex);
+        auto& pages=*window.dirty;
+        for(SIZE_T i=0;i<pages.pages.size();) {
+            if(pages.observed[i]==pages.pages[i]->value){++i;continue;}
+            SIZE_T j=i;while(j<pages.pages.size() && pages.observed[j]!=pages.pages[j]->value)++j;
+            const auto first=(std::max)(pages.base+i*4096,start),last=(std::min)(pages.base+j*4096,start+buffer.size);
+            // Re-arm before copying: a racing write faults again and stays dirty.
+            if(!protect_pages(pages.base+i*4096,(j-i)*4096,PAGE_READONLY)){
+                {const DWORD TMPERR=GetLastError();MEMORY_BASIC_INFORMATION TMPI{};VirtualQuery(reinterpret_cast<void*>(pages.base+i*4096),&TMPI,sizeof TMPI);
+                std::fprintf(stderr,"xone-era: TMPDIRTY protect failed err=%lu at=%p size=%zu state=0x%lX protect=0x%lX region=%p+%zu buffer=%p+%zu\n",TMPERR,reinterpret_cast<void*>(pages.base+i*4096),SIZE_T((j-i)*4096),TMPI.State,TMPI.Protect,TMPI.BaseAddress,TMPI.RegionSize,reinterpret_cast<void*>(start),buffer.size);}
+                for(auto* page:pages.pages)--page->active;pages.armed=false;
+                for(auto* page:pages.pages)++page->value;
+                if(!protect_pages(pages.base,pages.pages.size()*4096,PAGE_READWRITE)) {
+                    std::fputs("xone-era: dirty upload protection recovery failed\n",stderr);
+                    RaiseFailFastException(nullptr,nullptr,0);std::abort();
+                }
+                return E_FAIL;}
+            for(SIZE_T page=i;page<j;++page)observed.emplace_back(page,pages.pages[page]->value);
+            if(first<last){runs.emplace_back(first-start,last-first);total+=last-first;}
+            i=j;
+        }
+    }
+    gpu_transition(list,buffer.resource,D3D12_RESOURCE_STATE_COMMON,runs.empty() ? state : D3D12_RESOURCE_STATE_COPY_DEST);
+    if(runs.empty())return S_OK;
+    Microsoft::WRL::ComPtr<ID3D12Device> device;auto hr=buffer.resource->GetDevice(IID_PPV_ARGS(&device));if(FAILED(hr))return hr;
+    D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_UPLOAD;
+    auto desc=buffer.resource->GetDesc();desc.Flags=D3D12_RESOURCE_FLAG_NONE;desc.Width=(total+0xffff)&~UINT64(0xffff);
+    Microsoft::WRL::ComPtr<ID3D12Resource> upload;
+    hr=take_spare_upload(window,device.Get(),desc.Width,upload);if(FAILED(hr))return hr;
+    if(!upload)hr=device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&upload));
+    if(FAILED(hr))return hr;
+    void* mapped=nullptr;const D3D12_RANGE no_read{0,0};hr=upload->Map(0,&no_read,&mapped);if(FAILED(hr))return hr;
+    SIZE_T at=0;
+    for(const auto& [offset,length]:runs) {
+        std::memcpy(static_cast<BYTE*>(mapped)+at,reinterpret_cast<const BYTE*>(start)+offset,length);
+        list->CopyBufferRegion(buffer.resource,offset,upload.Get(),at,length);at+=length;
+    }
+    const D3D12_RANGE written{0,total};upload->Unmap(0,&written);
+    gpu_transition(list,buffer.resource,D3D12_RESOURCE_STATE_COPY_DEST,state);
+    window.recording_uploads.push_back(std::move(upload));
+    {
+        std::lock_guard lock(dirty_mutex);
+        for(const auto& [page,version]:observed)window.dirty->observed[page]=version;
+    }
+    if(uploaded_bytes)*uploaded_bytes=total;
+    return S_OK;
+} catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
+} // namespace
 HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state,bool read_only,ID3D12CommandQueue* ordered_queue,bool cache_input,UINT64* uploaded_bytes) {
     if(uploaded_bytes)*uploaded_bytes=0;
     if(read_only && !gpu_read_only(state))return E_INVALIDARG;
+    const auto TMP0=TMPNS();
     std::lock_guard lock(memory_mutex);
+    const auto TMP1=TMPNS();TMPING[9]+=TMP1-TMP0;
+    struct TMPEnd{UINT64 t;~TMPEnd(){TMPING[13]+=TMPNS()-t;}} TMPE{TMP1};
     GpuBacking* backing = nullptr; GpuWindow* window = nullptr;
     if(auto* pending=gpu_window(buffer,gpu_backing(buffer));pending && pending->active && pending->batch_request && (!read_only || !pending->read_only))return E_PENDING;
     if(ordered_queue && !read_only) {
         if(auto* previous=gpu_window(buffer,gpu_backing(buffer))) {const auto retired=wait_gpu_window(*previous);if(FAILED(retired))return retired;}
     }
     const HRESULT hr = claim_gpu_window(buffer, list, state, false, backing, window,ordered_queue);
+    TMPING[10]+=TMPNS()-TMP1;
     if (FAILED(hr)) return hr;
+    // DDR has one guest virtual address; physical ESRAM aliases retain the existing transport.
+    const bool tracked_input=cache_input && ordered_queue && read_only && buffer.composite &&
+        std::none_of(window->physical_pages.begin(),window->physical_pages.end(),[](bool present){return present;});
+    if(!read_only)disarm_dirty_pages(*window); // GPU writes replace the native image the pages describe.
+    if(tracked_input && window->dirty && window->dirty->armed && window->read_only && window->upload_snapshot &&
+        (window->dirty->published || hr==S_FALSE)) {
+        const auto updated=upload_dirty_pages(*window,buffer,list,state,uploaded_bytes);
+        if(SUCCEEDED(updated)) {
+            ++TMPING[7];TMPING[8]+=uploaded_bytes ? *uploaded_bytes:0;
+            if(uploaded_bytes && *uploaded_bytes)window->dirty->published=false;
+            return S_OK;
+        }
+        if(updated==E_OUTOFMEMORY){release_physical(*window,&buffer,false);window->active=nullptr;window->list.Reset();return updated;}
+    }
+    const bool armed=tracked_input && arm_dirty_pages(*window,reinterpret_cast<std::uintptr_t>(buffer.allocation)+buffer.canonical_offset,buffer.size);
+    if(armed)cache_input=false; // Pages replace the byte proof.
+    const auto TMP2=TMPNS();
     const auto proof=window->input_proof.lock();
+    struct TMPCmp{UINT64 t;~TMPCmp(){TMPING[11]+=TMPNS()-t;}};
+    if(cache_input && ordered_queue && read_only)++TMPING[proof ? 0:1];
+    if(cache_input && ordered_queue && read_only && proof && proof->bytes.size()==buffer.size){TMPING[2]+=buffer.size;}
     if(cache_input && ordered_queue && read_only && window->read_only && window->upload_snapshot && proof &&
         (proof->published || hr==S_FALSE) && proof->bytes.size()==buffer.size &&
-        !std::memcmp(proof->bytes.data(),static_cast<BYTE*>(buffer.allocation)+buffer.canonical_offset,buffer.size)) {
-        touch_input_proof(proof);gpu_transition(list,buffer.resource,D3D12_RESOURCE_STATE_COMMON,state);return S_OK;
+        // Reference 140570490: an ESRAM-resident buffer does not get CPU writes, so its published image stays current.
+        (esram_resident(buffer) || [&]{TMPCmp c{TMP2};return !std::memcmp(proof->bytes.data(),static_cast<BYTE*>(buffer.allocation)+buffer.canonical_offset,buffer.size);}())) {
+        ++TMPING[3];touch_input_proof(proof);gpu_transition(list,buffer.resource,D3D12_RESOURCE_STATE_COMMON,state);return S_OK;
     }
     window->input_proof.reset(); // Writers and abandoned recordings cannot validate an older native image.
-    if(hr==S_FALSE)window->recording_uploads.push_back(std::move(window->upload));
+    if(hr==S_FALSE && window->upload)window->recording_uploads.push_back(std::move(window->upload));
     window->read_only=read_only;
     const bool snapshot=ordered_queue && read_only;
     window->upload_snapshot=false;
     if (window->staged_buffer || snapshot) {
         const auto* canonical = static_cast<unsigned char*>(buffer.allocation) + buffer.canonical_offset;
+        const auto TMP3=TMPNS();
         const HRESULT prepared = prepare_staged_buffer(*window, canonical, buffer.size,snapshot,cache_input);
+        TMPING[12]+=TMPNS()-TMP3;
         if (FAILED(prepared)) {
             release_physical(*window, &buffer, false); window->active = nullptr; window->list.Reset();
             return prepared;
         }
         gpu_transition(list, buffer.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
         list->CopyBufferRegion(buffer.resource, 0, window->upload.Get(), 0, buffer.size);
+        ++TMPING[4];TMPING[5]+=buffer.size;
         if(uploaded_bytes)*uploaded_bytes=buffer.size;
         gpu_transition(list, buffer.resource, D3D12_RESOURCE_STATE_COPY_DEST, state);
         return S_OK;
@@ -2276,14 +2672,28 @@ static void interleave_samples(GpuWindow& window, void* mapped, bool into_array)
 }
 
 namespace {
-HRESULT record_texture_readback(GpuWindow* window,ID3D12GraphicsCommandList* list,D3D12_RESOURCE_STATES before,ID3D12QueryHeap* timestamps=nullptr) {
+HRESULT record_texture_readback(GpuWindow* window,ID3D12GraphicsCommandList* list,D3D12_RESOURCE_STATES before,ID3D12QueryHeap* timestamps=nullptr,bool cpu_readback=true) {
     if(window->gpu_layout_active) {
         if(timestamps)list->EndQuery(timestamps,D3D12_QUERY_TYPE_TIMESTAMP,1);
         gpu_transition(list,window->resource.Get(),before,D3D12_RESOURCE_STATE_COPY_SOURCE);
-        window->layout_transfer->retile(list,window->resource.Get());
+        window->layout_transfer->retile(list,window->resource.Get(),cpu_readback);
         gpu_transition(list,window->resource.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
         if(timestamps)list->EndQuery(timestamps,D3D12_QUERY_TYPE_TIMESTAMP,2);
         return S_OK;
+    }
+    // Read-only images and GPU layout transfers do not need a second CPU staging allocation.
+    if(!window->gpu_sample_layout_active && !window->readback) {
+        if(!cpu_readback || !window->staging_bytes)return E_UNEXPECTED;
+        Microsoft::WRL::ComPtr<ID3D12Device> device;
+        auto hr=window->resource->GetDevice(IID_PPV_ARGS(&device));if(FAILED(hr))return hr;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=window->staging_bytes;
+        desc.Height=1;desc.DepthOrArraySize=1;desc.MipLevels=1;
+        desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_READBACK;
+        hr=device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COPY_DEST,
+            nullptr,IID_PPV_ARGS(&window->readback));
+        if(FAILED(hr))return hr;
     }
     auto* copy_source = window->sample_array ? window->sample_array.Get() : window->resource.Get();
     if (window->sample_array) {
@@ -2301,7 +2711,7 @@ HRESULT record_texture_readback(GpuWindow* window,ID3D12GraphicsCommandList* lis
         gpu_transition(list, copy_source, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
     } else gpu_transition(list, window->resource.Get(), before, D3D12_RESOURCE_STATE_COPY_SOURCE);
     if(timestamps)list->EndQuery(timestamps,D3D12_QUERY_TYPE_TIMESTAMP,1);
-    if(window->gpu_sample_layout_active)window->sample_layout_transfer->retile_samples(list,copy_source);
+    if(window->gpu_sample_layout_active)window->sample_layout_transfer->retile_samples(list,copy_source,cpu_readback);
     else for (UINT i = 0; i < window->footprints.size(); ++i) {
         D3D12_TEXTURE_COPY_LOCATION source{};
         source.pResource = copy_source; source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -2323,11 +2733,11 @@ HRESULT wait_coherence_copy(CoherenceReadback& copy) {
     if(completed>=copy.value)return S_OK;
     HRESULT hr=copy.fence->SetEventOnCompletion(copy.value,copy.completed.Get());
     if(FAILED(hr))return hr;
-    if(WaitForSingleObject(copy.completed.Get(),5000)!=WAIT_OBJECT_0)return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    if(WaitForSingleObject(copy.completed.Get(),5000)!=WAIT_OBJECT_0){std::fprintf(stderr,"xone-era: TMPWAIT coherence completed=%llu value=%llu\n",copy.fence->GetCompletedValue(),copy.value);return HRESULT_FROM_WIN32(ERROR_TIMEOUT);}
     completed=copy.fence->GetCompletedValue();
     return completed==UINT64_MAX ? DXGI_ERROR_DEVICE_REMOVED : completed>=copy.value ? S_OK : E_PENDING;
 }
-HRESULT capture_gpu_image(GpuWindow& window) {
+HRESULT ensure_coherence_copy(GpuWindow& window) {
     auto* backing=gpu_backing(window.tracked_resource);if(!backing)return E_INVALIDARG;
     if(!backing->coherence) {
         Microsoft::WRL::ComPtr<ID3D12Device> device;
@@ -2343,8 +2753,55 @@ HRESULT capture_gpu_image(GpuWindow& window) {
         if(FAILED(hr))return hr;
         backing->coherence=std::move(copy);
     }
-    auto& copy=*backing->coherence;
-    auto hr=wait_coherence_copy(copy);if(FAILED(hr))return hr;
+    return S_OK;
+}
+HRESULT import_gpu_alias(GpuWindow& window,ID3D12CommandQueue* queue) {
+    // shortcut: exact physical windows and initialized readers; extend after measuring partial/first-use aliases.
+    if(!queue || window.pending_cpu || !window.gpu_layout_active || !window.layout_transfer || window.segments.empty())return S_FALSE;
+    GpuWindow* source=nullptr;
+    for(auto* alias:coherent_aliases(window))if(alias->pending_cpu) {
+        if(alias->active || alias->cpu || alias->preparing || alias->completing || alias->first_mip || !alias->superseded.empty() ||
+            alias->tracked_resource.size!=window.tracked_resource.size || alias->watch_keys!=window.watch_keys || alias->segments.empty() ||
+            alias->segments.front().offset%4096!=window.segments.front().offset%4096)return S_FALSE;
+        if(!source || alias->pending_sequence>source->pending_sequence)source=alias;
+    }
+    if(!source)return S_FALSE;
+    if(gpu_backing(source->tracked_resource)->device.Get()!=gpu_backing(window.tracked_resource)->device.Get())return S_FALSE;
+    const auto* transport=source->gpu_layout_active ? source->layout_transfer.get() :
+        source->gpu_sample_layout_active ? source->sample_layout_transfer.get() : nullptr;
+    if(!transport || !window.layout_transfer->can_import_tiled(*transport))return S_FALSE;
+    if(window.resident && window.imported_sequence==source->pending_sequence)return S_OK;
+    auto hr=ensure_coherence_copy(window);if(FAILED(hr))return hr;
+    auto& copy=*gpu_backing(window.tracked_resource)->coherence;
+    hr=wait_coherence_copy(copy);if(FAILED(hr))return hr;
+    for(auto* image:{source,&window})if(image->queued_fence) {
+        hr=copy.queue->Wait(image->queued_fence.Get(),image->queued_value);if(FAILED(hr))return hr;
+    }
+    hr=copy.allocator->Reset();if(SUCCEEDED(hr))hr=copy.list->Reset(copy.allocator.Get(),nullptr);
+    if(SUCCEEDED(hr))hr=record_texture_readback(source,copy.list.Get(),D3D12_RESOURCE_STATE_COMMON,nullptr,false);
+    if(FAILED(hr))return hr;
+    gpu_transition(copy.list.Get(),window.resource.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
+    window.layout_transfer->import_tiled(copy.list.Get(),*transport,window.resource.Get());
+    gpu_transition(copy.list.Get(),window.resource.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON);
+    hr=copy.list->Close();if(FAILED(hr))return hr;
+    ID3D12CommandList* lists[]{copy.list.Get()};copy.queue->ExecuteCommandLists(1,lists);
+    hr=copy.queue->Signal(copy.fence.Get(),++copy.value);if(FAILED(hr))return hr;
+    // Both images retain the transport fence, including when their last logical owner is released.
+    for(auto* image:{source,&window}) {
+        image->queued_fence=copy.fence;image->queued_value=copy.value;image->ordered_queue=copy.queue;
+    }
+    hr=queue->Wait(copy.fence.Get(),copy.value);if(FAILED(hr))return hr;
+    window.imported_sequence=source->pending_sequence;
+    static const bool timing=[] {wchar_t value[2]{};return GetEnvironmentVariableW(L"XONE_ERA_TIMING",value,2)==1 && value[0]==L'1';}();
+    static std::atomic<UINT> observations{0};
+    if(timing && observations.fetch_add(1)<24)std::fprintf(stderr,"xone-era: timing gpu-alias bytes=%zu from_format=%u samples=%u to_format=%u\n",
+        window.tracked_resource.size,source->texture.resource_desc.Format,source->texture.resource_desc.SampleDesc.Count,window.texture.resource_desc.Format);
+    return S_OK;
+}
+HRESULT capture_gpu_image(GpuWindow& window) {
+    auto hr=ensure_coherence_copy(window);if(FAILED(hr))return hr;
+    auto& copy=*gpu_backing(window.tracked_resource)->coherence;
+    hr=wait_coherence_copy(copy);if(FAILED(hr))return hr;
     static const bool timing=[] {wchar_t value[2]{};return GetEnvironmentVariableW(L"XONE_ERA_TIMING",value,2)==1 && value[0]==L'1';}();
     static std::atomic<UINT> observations{0};
     const auto& desc=window.texture.resource_desc;
@@ -2458,7 +2915,7 @@ HRESULT flush_gpu_window(GpuWindow& window,const char* reason) {
 static HRESULT prepare_texture_upload(GpuWindow& window, void* canonical,const TitleGpuClearState& clear,bool discard_contents,
                                      const D3D12_SUBRESOURCE_DATA* input,bool gpu_allowed,UINT first_mip) {
     try {
-        if (!window.upload) {
+        if (!window.staging_bytes) {
             Microsoft::WRL::ComPtr<ID3D12Device> device;
             HRESULT hr = window.resource->GetDevice(IID_PPV_ARGS(&device));
             if (FAILED(hr)) return hr;
@@ -2472,25 +2929,13 @@ static HRESULT prepare_texture_upload(GpuWindow& window, void* canonical,const T
             if (planar) window.sample_linear.resize(SIZE_T(desc.Width) * desc.Height * 8);
             const UINT count = (planar ? 2 : 1) * desc.MipLevels * (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc.DepthOrArraySize);
             window.footprints.resize(count); window.rows.resize(count);
-            device->GetCopyableFootprints(&desc, 0, count, 0, window.footprints.data(), window.rows.data(), nullptr, &window.staging_bytes);
+            UINT64 staging_bytes=0;
+            device->GetCopyableFootprints(&desc, 0, count, 0, window.footprints.data(), window.rows.data(), nullptr, &staging_bytes);
             for (UINT i = 0; i < count; ++i)
-                window.staging_bytes = (std::max)(window.staging_bytes,
+                staging_bytes = (std::max)(staging_bytes,
                     window.footprints[i].Offset + UINT64(window.footprints[i].Footprint.RowPitch) * window.rows[i] * window.footprints[i].Footprint.Depth);
-            if (!window.staging_bytes || window.staging_bytes > (1ull << 30)) return DXGI_ERROR_UNSUPPORTED;
-            D3D12_RESOURCE_DESC staging{};
-            staging.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; staging.Width = window.staging_bytes;
-            staging.Height = 1; staging.DepthOrArraySize = 1; staging.MipLevels = 1;
-            staging.SampleDesc.Count = 1; staging.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            D3D12_HEAP_PROPERTIES heap{};
-            heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-            Microsoft::WRL::ComPtr<ID3D12Resource> upload, readback;
-            hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &staging,
-                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload));
-            heap.Type = D3D12_HEAP_TYPE_READBACK;
-            if (SUCCEEDED(hr)) hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &staging,
-                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback));
-            if (FAILED(hr)) return hr;
-            window.upload = std::move(upload); window.readback = std::move(readback);
+            if (!staging_bytes || staging_bytes > (1ull << 30)) return DXGI_ERROR_UNSUPPORTED;
+            window.staging_bytes=staging_bytes;
         }
         window.gpu_layout_active=false;
         window.gpu_sample_layout_active=false;
@@ -2557,6 +3002,26 @@ static HRESULT prepare_texture_upload(GpuWindow& window, void* canonical,const T
             }
         }
         if(discard_contents) return S_OK; // Readback/sample staging is still required after a full clear.
+        // Native residency needs no permanent upload copy; allocate staging only for a CPU transfer.
+        if(!window.upload) {
+            Microsoft::WRL::ComPtr<ID3D12Device> device;
+            auto hr=window.resource->GetDevice(IID_PPV_ARGS(&device));if(FAILED(hr))return hr;
+            {
+                std::lock_guard lock(memory_mutex);
+                hr=take_spare_upload(window,device.Get(),window.staging_bytes,window.upload);
+            }
+            if(FAILED(hr))return hr;
+            if(!window.upload) {
+                D3D12_RESOURCE_DESC staging{};
+                staging.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;staging.Width=window.staging_bytes;
+                staging.Height=1;staging.DepthOrArraySize=1;staging.MipLevels=1;
+                staging.SampleDesc.Count=1;staging.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_UPLOAD;
+                hr=device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&staging,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&window.upload));
+                if(FAILED(hr))return hr;
+            }
+        }
         UINT64 input_row_bytes=0;
         if(input) {
             if(window.sample_array || !input->pData || input->RowPitch<=0 || input->SlicePitch<=0 ||
@@ -2614,7 +3079,16 @@ HRESULT begin_title_gpu_texture(TitleGpuResource& texture, ID3D12GraphicsCommand
                                 const D3D12_SUBRESOURCE_DATA* input,bool read_only,ID3D12CommandQueue* ordered_queue,UINT first_mip) {
     if(discard_contents && input) return E_INVALIDARG;
     if(read_only && (discard_contents || input || !gpu_read_only(state)))return E_INVALIDARG;
+    const auto TMPT=[]{return std::chrono::steady_clock::now();};
+    std::array<std::chrono::steady_clock::time_point,8> TMPS{};TMPS.fill(TMPT());
+    UINT TMPFLAGS=0;
+    struct TMPLog {std::array<std::chrono::steady_clock::time_point,8>& s;bool discard;const TitleGpuResource& t;UINT& flags;~TMPLog(){
+        const auto end=std::chrono::steady_clock::now();const auto ms=[&](auto a,auto b){return std::chrono::duration<double,std::milli>(b-a).count();};
+        static std::atomic<UINT> count{0};
+        if(ms(s[0],end)>=8 && count.fetch_add(1)<80)std::fprintf(stderr,"xone-era: TMPTEX discard=%u flags=0x%X lock=%.1f claim=%.1f track=%.1f wait=%.1f mirror=%.1f upload=%.1f tail=%.1f size=%zu\n",
+            UINT(discard),flags,ms(s[0],s[1]),ms(s[1],s[2]),ms(s[2],s[3]),ms(s[3],s[4]),ms(s[4],s[5]),ms(s[5],s[6]),ms(s[6],end),SIZE_T(t.size));}} TMPLOG{TMPS,discard_contents,texture,TMPFLAGS};
     std::unique_lock lock(memory_mutex);
+    TMPS[1]=TMPT();
     auto* existing=gpu_window(texture,gpu_backing(texture));if(!existing)return E_INVALIDARG;
     if(existing->active && existing->batch_request && (discard_contents || input))return E_INVALIDARG;
     const auto resumed=validate_texture_batch_resume(texture,existing,state,first_mip,read_only);
@@ -2625,7 +3099,7 @@ HRESULT begin_title_gpu_texture(TitleGpuResource& texture, ID3D12GraphicsCommand
         if(existing->active || existing->preparing || existing->completing)return HRESULT_FROM_WIN32(ERROR_BUSY);
         auto expanded=wait_gpu_window(*existing);if(FAILED(expanded))return expanded;
         expanded=flush_gpu_window(*existing);if(FAILED(expanded))return expanded;
-        detach_gpu_tracking(*existing);
+        detach_gpu_tracking(*existing,2);
     }
     if(existing->tracked)first_mip=(std::min)(first_mip,existing->first_mip);
     std::vector<TitleTextureRange> access;
@@ -2646,6 +3120,7 @@ HRESULT begin_title_gpu_texture(TitleGpuResource& texture, ID3D12GraphicsCommand
     } catch(const std::bad_alloc&){return E_OUTOFMEMORY;}
     GpuBacking* backing = nullptr; GpuWindow* window = nullptr;
     HRESULT hr = claim_gpu_window(texture, list, state, true, backing, window,ordered_queue,access);
+    TMPS[2]=TMPT();
     if (FAILED(hr)) {std::fprintf(stderr,"xone-era: texture ingress claim failed 0x%08lX\n",hr);return hr;}
     if(hr==S_FALSE) {
         if(discard_contents || input || !window->tracked)return E_INVALIDARG;
@@ -2663,29 +3138,33 @@ HRESULT begin_title_gpu_texture(TitleGpuResource& texture, ID3D12GraphicsCommand
             release_physical(*window,&texture,false);window->active=nullptr;window->list.Reset();return E_INVALIDARG;
         }
     }
+    TMPFLAGS|=(window->tracked?1u:0u)|(window->resident?2u:0u)|(window->upload?4u:0u)|(read_only?8u:0u);
     window->preparing = true;
     auto* canonical = static_cast<unsigned char*>(texture.allocation) + texture.canonical_offset;
     auto clear=texture.clear;
     clear.bypass_htile=(window->texture.resource_desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
         read_only && !(state&D3D12_RESOURCE_STATE_DEPTH_READ);
-    hr=prepare_gpu_tracking(texture,*window,clear,discard_contents && !input,access);
+    hr=prepare_gpu_tracking(texture,*window,clear,discard_contents && !input,access,ordered_queue,read_only);
+    TMPS[3]=TMPT();
     if(FAILED(hr)){release_physical(*window,&texture,false);window->active=nullptr;window->list.Reset();window->preparing=false;memory_changed.notify_all();return hr;}
     if(window->tracked && input) {
         hr=flush_gpu_window(*window);
         if(FAILED(hr)){release_physical(*window,&texture,false);window->active=nullptr;window->list.Reset();window->preparing=false;memory_changed.notify_all();return hr;}
     }
     // Reference 14055c940/1401bdea0: a full native clear does not re-upload an unchanged resident image.
-    if(window->tracked && !input && (discard_contents ? window->resident && window->upload : window->reuse)) {
+    if(window->tracked && !input && (discard_contents ? window->resident && window->staging_bytes : window->reuse)) {
         window->preparing=false;
         gpu_transition(list,texture.resource,D3D12_RESOURCE_STATE_COMMON,state);
         return S_OK;
     }
+    TMPFLAGS|=(window->tracked?0x10u:0u)|(window->resident?0x20u:0u)|(window->reuse?0x40u:0u)|(window->pending_cpu?0x80u:0u);
     window->htile_neutral=false; // The upload below decodes canonical bytes with this interval's HTILE mode.
     if(discard_contents) {
         // Only the staging refresh below must wait before overwriting an earlier submission's upload.
         hr=wait_gpu_window(*window);
         if(FAILED(hr)){release_physical(*window,&texture,false);window->active=nullptr;window->list.Reset();window->preparing=false;memory_changed.notify_all();return hr;}
     }
+    TMPS[4]=TMPT();
     std::vector<unsigned char> incoming;
     if(window->tracked) try {
         incoming.resize(texture.size);mirror_copy(*window,incoming.data(),false);canonical=incoming.data();
@@ -2694,11 +3173,13 @@ HRESULT begin_title_gpu_texture(TitleGpuResource& texture, ID3D12GraphicsCommand
     }
     // The ownership gate keeps this range alive and exclusive while CPU layout
     // conversion runs; original helpers may call allocation hooks themselves.
+    TMPS[5]=TMPT();
     lock.unlock();
     hr = prepare_texture_upload(*window, canonical,clear,discard_contents,input,list->GetType()==D3D12_COMMAND_LIST_TYPE_DIRECT,first_mip);
     lock.lock();
+    TMPS[6]=TMPT();
     window->preparing = false;
-    if (FAILED(hr)) { std::fprintf(stderr,"xone-era: texture ingress layout failed 0x%08lX\n",hr);release_physical(*window, &texture, false); window->active = nullptr; window->list.Reset(); return hr; }
+    if (FAILED(hr)) { std::fprintf(stderr,"xone-era: texture ingress layout failed 0x%08lX format=%u %llux%u samples=%u discard=%u input=%u\n",hr,UINT(window->texture.resource_desc.Format),UINT64(window->texture.resource_desc.Width),window->texture.resource_desc.Height,window->texture.resource_desc.SampleDesc.Count,UINT(discard_contents),UINT(input!=nullptr));release_physical(*window, &texture, false); window->active = nullptr; window->list.Reset(); return hr; }
     if(discard_contents) {
         // A full clear defines all samples/aspects; do not decode an undefined preimage (e.g. HTILE).
         gpu_transition(list,texture.resource,D3D12_RESOURCE_STATE_COMMON,state);
@@ -2827,8 +3308,8 @@ HRESULT prepare_title_gpu_submission(std::span<TitleGpuResource* const> resource
     for(auto* resource:resources) {
         auto* backing=gpu_backing(*resource);auto* window=gpu_window(*resource,backing);
         retained->pins.push_back(*resource);++window->owners;++backing->gpu_pins;resource->resource->AddRef();
+        if(window->upload)retained->uploads.push_back(window->upload);
         if(!window->texture.context) {
-            retained->uploads.push_back(window->upload);
             retained->uploads.insert(retained->uploads.end(),window->recording_uploads.begin(),window->recording_uploads.end());
         }
     }
@@ -2860,11 +3341,20 @@ HRESULT publish_title_gpu_submission(const std::shared_ptr<void>& lease,ID3D12Co
             window->resident_clear=window->active_clear;window->resident=true;
         }
         window->queued_fence=fence;window->queued_value=value;window->ordered_queue=queue;
-        for(auto& upload:window->recording_uploads)if(window->spare_uploads.size()<64 &&
-            upload->GetDesc().Width*(window->spare_uploads.size()+1)<=(8u<<20))
+        if(window->texture.context || (window->read_only && window->upload_snapshot)) {
+            // The submission lease owns transfer copies until completion; idle residency owns only the native image.
+            const auto recycle=[&](Microsoft::WRL::ComPtr<ID3D12Resource>& upload) {
+                if(!upload)return;
+                const auto bytes=upload->GetDesc().Width;
+                keep_pooled(upload_pool,upload_pool_bytes,bytes,GpuWindow::SpareUpload{std::move(upload),fence,value});
+            };
+            recycle(window->upload);
+            for(auto& upload:window->recording_uploads)recycle(upload);
+        } else for(auto& upload:window->recording_uploads)if(can_keep_spare_upload(*window,upload->GetDesc().Width))
             window->spare_uploads.push_back({std::move(upload),fence,value});
         window->recording_uploads.clear();window->batch_request=nullptr;
         if(auto proof=window->input_proof.lock())proof->published=window->read_only && window->upload_snapshot;
+        mark_dirty_published(*window);
         release_physical(*window,window->active,false);window->active=nullptr;window->list.Reset();window->copied_back=false;window->active_thread=0;
         if(window->tracked) {const auto hr=seal_tracked_window(*window);if(FAILED(hr))return hr;}
     }
@@ -2887,6 +3377,7 @@ HRESULT complete_title_gpu_resource(TitleGpuResource& buffer, ID3D12Fence* fence
         window->resident_clear=window->active_clear;window->resident=true;
         window->batch_request=nullptr;window->recording_uploads.clear();
         if(auto proof=window->input_proof.lock())proof->published=window->read_only && window->upload_snapshot;
+        mark_dirty_published(*window);
         release_physical(*window,&buffer,false);window->active=nullptr;window->list.Reset();window->copied_back=false;window->active_thread=0;
         const auto sealed=seal_tracked_window(*window);if(FAILED(sealed))return sealed;
         memory_changed.notify_all();return S_OK;
@@ -2944,6 +3435,7 @@ HRESULT complete_title_gpu_resource(TitleGpuResource& buffer, ID3D12Fence* fence
     }
     window->batch_request=nullptr;window->recording_uploads.clear();
         if(auto proof=window->input_proof.lock())proof->published=window->read_only && window->upload_snapshot;
+        mark_dirty_published(*window);
     release_physical(*window, &buffer, false);
     window->active = nullptr; window->list.Reset(); window->copied_back = false;
     window->active_thread=0;memory_changed.notify_all();
@@ -2956,6 +3448,7 @@ static HRESULT map_title_gpu_resource_impl(TitleGpuResource& buffer,void** addre
     if(drain_batch)drain_current_gpu_batch();
     std::unique_lock lock(memory_mutex);
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    int TMPR=0;std::uintptr_t TMPPAGE=0;
     for(;;) {
         const auto attempt=[&]() -> HRESULT {
             auto* backing = gpu_backing(buffer);
@@ -2964,18 +3457,19 @@ static HRESULT map_title_gpu_resource_impl(TitleGpuResource& buffer,void** addre
             if(window->texture.context || !window->read_only || !window->upload_snapshot) {
                 const auto retired=wait_gpu_window(*window,wait);if(FAILED(retired))return retired;
             }
-            const auto synchronized=cpu_memory_access(static_cast<unsigned char*>(buffer.allocation)+buffer.canonical_offset,buffer.size,write,false,drain_batch);
-            if(FAILED(synchronized))return synchronized;
+            const auto synchronized=cpu_memory_access(static_cast<unsigned char*>(buffer.allocation)+buffer.canonical_offset,buffer.size,write,wait,drain_batch,false);
+            TMPR=1;if(FAILED(synchronized))return synchronized;
             for (const auto& [range, engaged_alias] : backing->engaged_windows()) {
                 const auto& alias=*engaged_alias;
-                if (alias.active) {alias.request_batch();return E_PENDING;}
-                if (alias.cpu && buffer.canonical_offset < range.first + range.second &&
-                    range.first < buffer.canonical_offset + buffer.size) return HRESULT_FROM_WIN32(ERROR_BUSY);
+                // A window copies back only its own range, so disjoint GPU intervals do not gate this mapping.
+                const bool overlap=buffer.canonical_offset < range.first + range.second && range.first < buffer.canonical_offset + buffer.size;
+                if (alias.active && overlap) {TMPR=2;alias.request_batch(7);return E_PENDING;}
+                if (alias.cpu && overlap) return HRESULT_FROM_WIN32(ERROR_BUSY);
             }
             HRESULT hr = physical_pages(buffer, window->physical_pages, false);
             if (FAILED(hr)) return hr;
             for (UINT page = 0; page < window->physical_pages.size(); ++page) if (window->physical_pages[page]) {
-                if (esram.pages[page].gpu) return E_PENDING;
+                if (esram.pages[page].gpu) {TMPR=3;TMPPAGE=page;return E_PENDING;}
                 if (esram.pages[page].cpu) return HRESULT_FROM_WIN32(ERROR_BUSY);
             }
             for (UINT page = 0; page < window->physical_pages.size(); ++page)
@@ -2990,7 +3484,18 @@ static HRESULT map_title_gpu_resource_impl(TitleGpuResource& buffer,void** addre
         auto* backing=gpu_backing(buffer);
         for(const auto& [range,alias]:backing->windows)
             if(alias.active && alias.active_thread==GetCurrentThreadId())return E_PENDING;
-        if(memory_changed.wait_until(lock,deadline)==std::cv_status::timeout)return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        if(memory_changed.wait_until(lock,deadline)==std::cv_status::timeout) {
+            std::fprintf(stderr,"xone-era: TMPMAP reason=%d page=%zu size=%zu esram=%u\n",TMPR,SIZE_T(TMPPAGE),SIZE_T(buffer.size),UINT(backing->esram_page));
+            {const auto start=reinterpret_cast<std::uintptr_t>(buffer.allocation)+buffer.canonical_offset;
+            for(auto page=watched_virtual.lower_bound(start&~std::uintptr_t(4095));page!=watched_virtual.end() && page->first<start+buffer.size;++page)
+                if(page->second.first)for(auto* w:watched_physical.at(page->second).windows)
+                    std::fprintf(stderr,"xone-era: TMPMAP page window active=%u read_only=%u preparing=%u completing=%u thread=%lu self=%lu texture=%u bytes=%zu tracked=%u batch=%u\n",
+                        UINT(w->active!=nullptr),UINT(w->read_only),UINT(w->preparing),UINT(w->completing),w->active_thread,GetCurrentThreadId(),UINT(w->texture.context!=nullptr),SIZE_T(w->texture.bytes),UINT(w->tracked),UINT(w->batch_request!=nullptr));}
+            for(const auto& [range,alias]:backing->engaged_windows())std::fprintf(stderr,"xone-era: TMPMAP timeout size=%zu at=%zu+%zu active=%u thread=%lu self=%lu batch=%u cpu=%u read_only=%u tracked=%u fence=%llu/%llu\n",
+                SIZE_T(buffer.size),SIZE_T(range.first),SIZE_T(range.second),UINT(alias->active!=nullptr),alias->active_thread,GetCurrentThreadId(),UINT(alias->batch_request!=nullptr),UINT(alias->cpu!=nullptr),UINT(alias->read_only),UINT(alias->tracked),
+                alias->queued_fence?alias->queued_fence->GetCompletedValue():0ull,alias->queued_value);
+            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        }
     }
 }
 
@@ -3041,7 +3546,7 @@ HRESULT set_title_gpu_clear(TitleGpuResource& resource,UINT aspects,UINT32 depth
 }
 
 HRESULT release_title_gpu_resource(TitleGpuResource& buffer, ID3D12Fence* fence, UINT64 value,bool retained_owner) {
-    if (!buffer.resource || !fence) return E_INVALIDARG;
+    if ((!buffer.resource && !buffer.deferred_native) || !fence) return E_INVALIDARG;
     std::shared_ptr<void> allocation_owner; // Release callbacks only after pins and tracked views have retired.
     GpuWindows::node_type retired_window; // Destroy original layout helpers after releasing the registry lock.
     std::lock_guard lock(memory_mutex);
@@ -3071,15 +3576,15 @@ HRESULT release_title_gpu_resource(TitleGpuResource& buffer, ID3D12Fence* fence,
         if(window->owners==1) {const auto synchronized=flush_gpu_window(*window);if(FAILED(synchronized))return synchronized;}
         if(!shared_use){window->active=nullptr;window->list.Reset();window->copied_back=false;}
         if (!--window->owners) {
-            detach_gpu_tracking(*window);
+            detach_gpu_tracking(*window,3);disarm_dirty_pages(*window);
             const auto range = backing->windows.equal_range({buffer.canonical_offset, buffer.size});
             for (auto at = range.first; at != range.second; ++at)
                 if (&at->second == window) { std::erase_if(backing->engaged,[window](const auto& entry){return entry.second==window;});
                     if(!window->texture.context)recycle_buffer_uploads(*window);
-                    retired_window = backing->windows.extract(at); break; }
+                    gpu_lookup_cache.erase(window);retired_window = backing->windows.extract(at); break; }
         }
     }
-    buffer.resource->Release();
+    if(buffer.resource)buffer.resource->Release();
     allocation_owner=std::move(buffer.allocation_owner);
     buffer = {};
     --backing->gpu_pins;

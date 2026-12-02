@@ -273,7 +273,7 @@ void TextureLayoutTransfer::detile_samples(ID3D12GraphicsCommandList* list,ID3D1
     }
     layout_transition(list,linear_.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
 }
-void TextureLayoutTransfer::retile_samples(ID3D12GraphicsCommandList* list,ID3D12Resource* array) const {
+void TextureLayoutTransfer::retile_samples(ID3D12GraphicsCommandList* list,ID3D12Resource* array,bool cpu_readback) const {
     layout_transition(list,linear_.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
     for(UINT i=0;i<sample_footprints_.size();++i) {
         D3D12_TEXTURE_COPY_LOCATION from{},to{};from.pResource=array;from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;from.SubresourceIndex=i;
@@ -294,7 +294,7 @@ void TextureLayoutTransfer::retile_samples(ID3D12GraphicsCommandList* list,ID3D1
     const UINT groups=((std::max)(count,htile_words_)+63)/64;list->Dispatch((std::min)(groups,65535u),(groups+65534)/65535,1);
     layout_transition(list,linear_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
     layout_transition(list,tiled_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
-    list->CopyBufferRegion(readback_.Get(),0,tiled_.Get(),0,tiled_bytes_);
+    if(cpu_readback)list->CopyBufferRegion(readback_.Get(),0,tiled_.Get(),0,tiled_bytes_);
     layout_transition(list,tiled_.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
 }
 HRESULT TextureLayoutTransfer::prepare(const void* canonical,bool full_overwrite) {
@@ -305,7 +305,7 @@ HRESULT TextureLayoutTransfer::prepare(const void* canonical,bool full_overwrite
         for(const auto& [offset,bytes]:padding_)std::memcpy(static_cast<unsigned char*>(mapped)+offset,static_cast<const unsigned char*>(canonical)+offset,bytes);
     } else std::memcpy(mapped,canonical,tiled_bytes_);
     if(tiled_bytes_%4)std::memset(static_cast<unsigned char*>(mapped)+tiled_bytes_,0,4-tiled_bytes_%4);
-    upload_->Unmap(0,nullptr);return S_OK;
+    upload_->Unmap(0,nullptr);tiled_imported_=false;return S_OK;
 }
 void TextureLayoutTransfer::dispatch(ID3D12GraphicsCommandList* list,bool into) const {
     list->SetPipelineState(pipeline_.Get());list->SetComputeRootSignature(root_.Get());
@@ -318,6 +318,20 @@ void TextureLayoutTransfer::dispatch(ID3D12GraphicsCommandList* list,bool into) 
 void TextureLayoutTransfer::detile(ID3D12GraphicsCommandList* list,ID3D12Resource* texture) const {
     layout_transition(list,tiled_.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
     list->CopyBufferRegion(tiled_.Get(),0,upload_.Get(),0,(tiled_bytes_+3)&~SIZE_T(3));
+    detile_image(list,texture);
+}
+bool TextureLayoutTransfer::can_import_tiled(const TextureLayoutTransfer& source) const {
+    return this!=&source && !sample_transport_ && tiled_ && source.tiled_ && tiled_bytes_==source.tiled_bytes_;
+}
+void TextureLayoutTransfer::import_tiled(ID3D12GraphicsCommandList* list,const TextureLayoutTransfer& source,ID3D12Resource* texture) const {
+    layout_transition(list,source.tiled_.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    layout_transition(list,tiled_.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
+    list->CopyBufferRegion(tiled_.Get(),0,source.tiled_.Get(),0,(tiled_bytes_+3)&~SIZE_T(3));
+    layout_transition(list,source.tiled_.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
+    tiled_imported_=true;
+    detile_image(list,texture);
+}
+void TextureLayoutTransfer::detile_image(ID3D12GraphicsCommandList* list,ID3D12Resource* texture) const {
     layout_transition(list,tiled_.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     layout_transition(list,linear_.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     dispatch(list,false);
@@ -328,19 +342,20 @@ void TextureLayoutTransfer::detile(ID3D12GraphicsCommandList* list,ID3D12Resourc
     list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
     layout_transition(list,linear_.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
 }
-void TextureLayoutTransfer::retile(ID3D12GraphicsCommandList* list,ID3D12Resource* texture) const {
+void TextureLayoutTransfer::retile(ID3D12GraphicsCommandList* list,ID3D12Resource* texture,bool cpu_readback) const {
     layout_transition(list,linear_.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
     D3D12_TEXTURE_COPY_LOCATION from{},to{};from.pResource=texture;from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     to.pResource=linear_.Get();to.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;to.PlacedFootprint=footprint_;
     list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
     layout_transition(list,linear_.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     layout_transition(list,tiled_.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
-    list->CopyBufferRegion(tiled_.Get(),0,upload_.Get(),0,(tiled_bytes_+3)&~SIZE_T(3));
+    // An imported preimage includes padding from the latest GPU writer, absent from the CPU upload.
+    if(!tiled_imported_)list->CopyBufferRegion(tiled_.Get(),0,upload_.Get(),0,(tiled_bytes_+3)&~SIZE_T(3));
     layout_transition(list,tiled_.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     dispatch(list,true);
     layout_transition(list,linear_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
     layout_transition(list,tiled_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
-    list->CopyBufferRegion(readback_.Get(),0,tiled_.Get(),0,(tiled_bytes_+3)&~SIZE_T(3));
+    if(cpu_readback)list->CopyBufferRegion(readback_.Get(),0,tiled_.Get(),0,(tiled_bytes_+3)&~SIZE_T(3));
     layout_transition(list,tiled_.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
 }
 static HRESULT graphics_pipeline(ID3D12Device* device, DXGI_FORMAT output_format, UINT samples,

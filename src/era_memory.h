@@ -65,6 +65,7 @@ struct TitleGpuResource {
     void* representation = nullptr; // Registry-owned aligned window, if requested.
     std::size_t canonical_offset = 0, size = 0;
     bool composite = false; // A graphics reservation spanning physical/shared commitments.
+    bool deferred_native = false; // Logical buffer ownership exists before its first native GPU use.
     TitleGpuClearState clear; // Logical resource state; physical aliases retain independent clear registers.
     std::shared_ptr<void> allocation_owner; // Original allocation/alias callback, retained through queued GPU use.
 };
@@ -73,7 +74,8 @@ HRESULT map_title_esram(UINT flags, void* address, UINT pages, const UINT* page_
 // Resource capabilities are fixed by the first binding; later requests never
 // replace a cached resource with an unsynchronized alias.
 HRESULT acquire_title_gpu_buffer(void* address, std::size_t size, ID3D12Device* device, TitleGpuResource& out,
-                                 D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE, bool aligned = false);
+                                 D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE, bool aligned = false,bool defer_native=false);
+HRESULT realize_title_gpu_buffer(TitleGpuResource& buffer);
 HRESULT acquire_title_gpu_texture(void* address, const TitleTextureLayout& layout, ID3D12Device* device, TitleGpuResource& out);
 HRESULT title_gpu_texture_first_resident_mip(const TitleGpuResource& texture,UINT& first_mip);
 // Query the existing ownership registry, including distinct virtual views of ESRAM.

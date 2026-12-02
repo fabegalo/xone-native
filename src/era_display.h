@@ -25,15 +25,19 @@ public:
                                std::span<const D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints,SIZE_T tiled_bytes,std::shared_ptr<void> owner);
     HRESULT validate_samples(const void* canonical,bool bypass_htile) const;
     void detile_samples(ID3D12GraphicsCommandList*,ID3D12Resource* array) const;
-    void retile_samples(ID3D12GraphicsCommandList*,ID3D12Resource* array) const;
+    void retile_samples(ID3D12GraphicsCommandList*,ID3D12Resource* array,bool cpu_readback=true) const;
     void detile(ID3D12GraphicsCommandList* list,ID3D12Resource* texture) const;
-    void retile(ID3D12GraphicsCommandList* list,ID3D12Resource* texture) const;
+    void retile(ID3D12GraphicsCommandList* list,ID3D12Resource* texture,bool cpu_readback=true) const;
+    bool can_import_tiled(const TextureLayoutTransfer& source) const;
+    void import_tiled(ID3D12GraphicsCommandList*,const TextureLayoutTransfer& source,ID3D12Resource* texture) const;
     ID3D12Resource* readback() const {return readback_.Get();}
 private:
     HRESULT initialize_program(ID3D12Device*,const char*,SIZE_T,UINT constants,UINT sample_bytes=0,bool depth_stencil=false);
     void dispatch(ID3D12GraphicsCommandList* list,bool into_tiled) const;
+    void detile_image(ID3D12GraphicsCommandList*,ID3D12Resource*) const;
     SIZE_T retained_bytes_=0,tiled_bytes_=0;
     bool sample_transport_=false;
+    mutable bool tiled_imported_=false;
     UINT width_=0,height_=0;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint_{};
     std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> sample_footprints_;

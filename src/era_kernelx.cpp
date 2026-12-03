@@ -3660,17 +3660,18 @@ HRESULT complete_title_gpu_resource(TitleGpuResource& buffer, ID3D12Fence* fence
         const auto sealed=seal_tracked_window(*window);if(FAILED(sealed))return sealed;
         memory_changed.notify_all();return S_OK;
     }
-    if((window->gpu_layout_active || window->gpu_sample_layout_active) && !window->read_only) {
-        // The GPU snapshot already contains every texel and padding byte.
+    if((window->gpu_layout_active || window->gpu_sample_layout_active || window->staged_buffer) && !window->read_only) {
+        // The GPU snapshot covers the full canonical range, including padding.
         // Map may fail before publication; no fallible conversion follows it.
-        window->completing=true;auto* readback=window->gpu_layout_active ? window->layout_transfer->readback() : window->sample_layout_transfer->readback();
+        window->completing=true;auto* readback=window->gpu_layout_active ? window->layout_transfer->readback() :
+            window->gpu_sample_layout_active ? window->sample_layout_transfer->readback() : window->readback.Get();
         const D3D12_RANGE read{0,buffer.size};void* mapped=nullptr;
         lock.unlock();const HRESULT mapped_result=readback->Map(0,&read,&mapped);lock.lock();
         if(FAILED(mapped_result)){window->completing=false;return mapped_result;}
         std::memcpy(static_cast<unsigned char*>(buffer.allocation)+buffer.canonical_offset,mapped,buffer.size);
         const D3D12_RANGE no_write{0,0};readback->Unmap(0,&no_write);window->completing=false;
     // Read-only use retains ownership/fence retirement without redundant writeback.
-    } else if ((window->texture.context || window->staged_buffer) && !window->read_only) {
+    } else if (window->texture.context && !window->read_only) {
         window->completing = true;
         auto* canonical = static_cast<unsigned char*>(buffer.allocation) + buffer.canonical_offset;
         lock.unlock();
@@ -3683,8 +3684,7 @@ HRESULT complete_title_gpu_resource(TitleGpuResource& buffer, ID3D12Fence* fence
             auto* readback=window->readback.Get();
             converted = readback->Map(0, &read, &mapped);
             if (SUCCEEDED(converted)) {
-                if (window->staged_buffer) std::memcpy(commit.data(), mapped, buffer.size);
-                else if (window->sample_array) {
+                if (window->sample_array) {
                     interleave_samples(*window, mapped, false);
                     const auto& desc = window->texture.resource_desc;
                     const UINT row = UINT(desc.Width) * desc.SampleDesc.Count * sample_pixel_bytes(desc.Format);

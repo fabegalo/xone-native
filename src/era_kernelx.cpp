@@ -188,7 +188,7 @@ std::mutex dirty_mutex; // Leaf lock: the fault handler takes only this one.
 std::vector<std::shared_ptr<DirtyPages>> dirty_trackers;
 std::map<std::uintptr_t,DirtyPageVersion> dirty_page_versions; // dirty_mutex; shared by overlapping inputs.
 std::array<std::atomic<UINT64>,8> TMPREQ{};
-std::array<std::atomic<UINT64>,34> TMPING{};
+std::array<std::atomic<UINT64>,41> TMPING{};
 inline UINT64 TMPNS(){return UINT64(std::chrono::steady_clock::now().time_since_epoch().count());}
 struct MemoryTiming {
     UINT slot,detail;UINT64 start=0;
@@ -2103,6 +2103,12 @@ HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait,b
     for(;current!=watched_virtual.end() && current->first<start+size;++current) {
         if(!current->second.first)continue;
         auto& page=watched_physical.at(current->second);
+        // Explicit CPU preparation already released dirty-page protections above. Fault recovery
+        // still goes through access_watched, even if cached protection metadata is writable.
+        if(write && page.protection==PAGE_READWRITE && std::all_of(page.windows.begin(),page.windows.end(),[](const auto* window) {
+            return !window->resident && !window->pending_cpu && !window->queued_fence && !window->active &&
+                !window->preparing && !window->completing && window->sealed && window->sealed_access==PAGE_READWRITE;
+        }))continue;
         const auto hr=access_watched(page,write,wait);
         if(hr==E_PENDING && wait && retry_active && std::any_of(page.windows.begin(),page.windows.end(),[](const auto* w){return w->batch_request && w->active_thread!=GetCurrentThreadId();})) {
             retry=true;break;
@@ -2260,10 +2266,13 @@ static HRESULT claim_gpu_window(TitleGpuResource& buffer, ID3D12GraphicsCommandL
             buffer.allocation,buffer.canonical_offset,buffer.size,backing->gpu_pins);
         return E_INVALIDARG;
     }
-    Microsoft::WRL::ComPtr<IUnknown> device;
-    HRESULT hr = list->GetDevice(IID_PPV_ARGS(&device));
-    if (FAILED(hr)) return hr;
-    if (device.Get() != backing->device.Get()) return DXGI_ERROR_INVALID_CALL;
+    HRESULT hr=S_OK;
+    if(window->list.Get()!=list) {
+        Microsoft::WRL::ComPtr<IUnknown> device;
+        hr=list->GetDevice(IID_PPV_ARGS(&device));
+        if(FAILED(hr))return hr;
+        if(device.Get()!=backing->device.Get())return DXGI_ERROR_INVALID_CALL;
+    } // A retained list was validated on claim; its owning device cannot change on Reset.
     const auto busy=[&](const char* reason,SIZE_T offset,SIZE_T bytes,const GpuWindow* alias) {
         static std::atomic<UINT> observations{0};
         if(!validate_only && observations.fetch_add(1)<64)std::fprintf(stderr,"xone-era: GPU claim busy reason=%s request=%p+0x%llX bytes=0x%llX native=%p list=%p owner_offset=0x%llX owner_bytes=0x%llX active=%p cpu=%u owner_native=%p owner_list=%p\n",
@@ -3362,6 +3371,10 @@ HRESULT begin_title_gpu_texture(TitleGpuResource& texture, ID3D12GraphicsCommand
     UINT TMPFLAGS=0;
     struct TMPLog {std::array<std::chrono::steady_clock::time_point,8>& s;bool discard;const TitleGpuResource& t;UINT& flags;~TMPLog(){
         const auto end=std::chrono::steady_clock::now();const auto ms=[&](auto a,auto b){return std::chrono::duration<double,std::milli>(b-a).count();};
+        if(MemoryTiming::enabled()) {
+            ++TMPING[40];
+            for(UINT i=0;i<6;++i)if(s[i+1]>=s[i])TMPING[34+i]+=UINT64((s[i+1]-s[i]).count());
+        }
         static std::atomic<UINT> count{0};
         if(ms(s[0],end)>=8 && count.fetch_add(1)<80)std::fprintf(stderr,"xone-era: TMPTEX discard=%u flags=0x%X lock=%.1f claim=%.1f track=%.1f wait=%.1f mirror=%.1f upload=%.1f tail=%.1f size=%zu\n",
             UINT(discard),flags,ms(s[0],s[1]),ms(s[1],s[2]),ms(s[2],s[3]),ms(s[3],s[4]),ms(s[4],s[5]),ms(s[5],s[6]),ms(s[6],end),SIZE_T(t.size));}} TMPLOG{TMPS,discard_contents,texture,TMPFLAGS};

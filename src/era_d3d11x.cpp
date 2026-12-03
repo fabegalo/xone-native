@@ -3839,6 +3839,9 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
                 tmp_batch_request(34),double(tmp_batch_request(35))/1e6,tmp_batch_request(36),double(tmp_batch_request(37))/1e6,
                 tmp_batch_request(38),double(tmp_batch_request(39))/1e6);
             std::fprintf(stderr,"xone-era: timing-buffer-readback copies=%llu bytes=%llu\n",tmp_batch_request(40),tmp_batch_request(41));
+            std::fprintf(stderr,"xone-era: timing-texture-ingress lock=%.3f claim=%.3f track=%.3f wait=%.3f mirror=%.3f upload=%.3f ms calls=%llu\n",
+                double(tmp_batch_request(42))/1e6,double(tmp_batch_request(43))/1e6,double(tmp_batch_request(44))/1e6,
+                double(tmp_batch_request(45))/1e6,double(tmp_batch_request(46))/1e6,double(tmp_batch_request(47))/1e6,tmp_batch_request(48));
             std::fprintf(stderr,"xone-era: timing-batches replay=%llu empty=%llu scope=%llu queueable=%llu draws=%llu submissions=%llu single=%llu max=%u constant_copies=%llu recording_copies=%llu\n",
                 t.replay_draws,t.empty_draws,t.batch_scope_draws,t.queueable_draws,t.batch_draws,t.batch_submissions,t.batch_single,t.batch_max,t.constant_copies,t.constant_recording_copies);
             std::fprintf(stderr,"xone-era: TMPCB aligned=%llu bytes=%llu ms=%.1f\n",t.TMPCB_aligned,t.TMPCB_bytes,timing_ms(t.TMPCB_time));
@@ -5409,8 +5412,10 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     }
     std::unique_lock submission(self->device->list_execution,std::defer_lock);
     if(!self->deferred)submission.lock();
-    // Reference 1401c0de0 retains submitted work until its real completion point.
-    if(!self->deferred)retire_graphics_submissions(self->device,self->device->submissions.size()>=64);
+    // Reference 1401c0de0 retires submitted blocks at their real completion boundary.
+    // An open batch retains its allocator/resources; reap between batches or at the queue bound.
+    if(!self->deferred && (!self->draw_batch || !self->draw_batch->draws || self->device->submissions.size()>=64))
+        retire_graphics_submissions(self->device,self->device->submissions.size()>=64);
     if(!self->deferred)reuse_graphics_commands(self);
     const bool measure=frame_timing() && !self->deferred;
 
@@ -8505,15 +8510,27 @@ HRESULT copy_xg_texture(void* opaque, bool into_tiled, void* linear, void* tiled
             } else if(state==0)state=1;
             if(state==2)table=&context->offsets[subresource];
         }
-        for (UINT y = 0; y < height; ++y) for (UINT x = 0; x < width; ++x) for (UINT sample = 0; sample < context->samples; ++sample) {
-            const UINT64 offset = table ? (*table)[(SIZE_T(y)*width+x)*context->samples+sample] :
-                address(context->computer, 0, mip, x, y, subresource / context->mips, sample);
-            if (offset > context->bytes || context->bytes - offset < context->bytes_per_block) return E_INVALIDARG;
-            auto* a = static_cast<unsigned char*>(linear) + SIZE_T(y) * row_pitch + (SIZE_T(x) * context->samples + sample) * context->bytes_per_block;
-            auto* b = static_cast<unsigned char*>(tiled) + offset;
-            std::memcpy(into_tiled ? b : a, into_tiled ? a : b, context->bytes_per_block);
+        // Keep original per-sample addresses/bounds; specialize the same raw copies as the single-sample path.
+        const auto transfer=[&]<UINT E>() -> HRESULT {
+            const UINT element=E ? E:context->bytes_per_block;
+            for(UINT y=0;y<height;++y)for(UINT x=0;x<width;++x)for(UINT sample=0;sample<context->samples;++sample) {
+                const UINT64 offset=table ? (*table)[(SIZE_T(y)*width+x)*context->samples+sample] :
+                    address(context->computer,0,mip,x,y,subresource/context->mips,sample);
+                if(offset>context->bytes || context->bytes-offset<element)return E_INVALIDARG;
+                auto* a=static_cast<unsigned char*>(linear)+SIZE_T(y)*row_pitch+(SIZE_T(x)*context->samples+sample)*element;
+                auto* b=static_cast<unsigned char*>(tiled)+offset;
+                std::memcpy(into_tiled ? b:a,into_tiled ? a:b,element);
+            }
+            return S_OK;
+        };
+        switch(context->bytes_per_block) {
+        case 1:return transfer.template operator()<1>();
+        case 2:return transfer.template operator()<2>();
+        case 4:return transfer.template operator()<4>();
+        case 8:return transfer.template operator()<8>();
+        case 16:return transfer.template operator()<16>();
+        default:return transfer.template operator()<0>();
         }
-        return S_OK;
     }
     // Slots 5/6 at 180002b40/180002fa0: tiled destination / linear destination.
     using Copy = HRESULT (*)(void*, void*, UINT, UINT, const void*, UINT, UINT);

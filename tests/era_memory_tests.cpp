@@ -1198,9 +1198,9 @@ int main(int argc, char** argv) {
     for(const auto format:{DXGI_FORMAT_R32_FLOAT,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_FORMAT_R8_UNORM,DXGI_FORMAT_R8_UINT,DXGI_FORMAT_A8_UNORM}) {
         constexpr UINT width=31,height=17,count=width*height;
         const UINT element=format==DXGI_FORMAT_R32_FLOAT || format==DXGI_FORMAT_B8G8R8A8_UNORM ? 4:1;
-        const SIZE_T bytes=count*element+32;
+        const SIZE_T bytes=count*element*2+33;
         std::vector<UINT32> offsets(count);
-        for(UINT i=0;i<count;++i)offsets[i]=16+(count-1-i)*element;
+        for(UINT i=0;i<count;++i)offsets[i]=16+(count-1-i)*element*2;
         D3D12_RESOURCE_DESC image_desc{};image_desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         image_desc.Width=width;image_desc.Height=height;image_desc.DepthOrArraySize=image_desc.MipLevels=1;image_desc.Format=format;image_desc.SampleDesc.Count=1;
         D3D12_HEAP_PROPERTIES image_heap{};image_heap.Type=D3D12_HEAP_TYPE_DEFAULT;
@@ -1214,6 +1214,11 @@ int main(int argc, char** argv) {
         check(initialized==S_OK,"exact GPU layout transfer initializes for a bounded validated map");if(initialized!=S_OK)return 1;
         auto invalid=offsets;invalid[1]=invalid[0];TextureLayoutTransfer duplicate;
         check(duplicate.initialize(device.Get(),invalid,width,height,footprint,bytes)==HRESULT_FROM_WIN32(ERROR_INVALID_DATA),"duplicate offsets are rejected before a racy GPU scatter");
+        if(element==4) {
+            invalid=offsets;invalid[0]+=1;TextureLayoutTransfer unaligned;
+            check(unaligned.initialize(device.Get(),invalid,width,height,footprint,bytes)==HRESULT_FROM_WIN32(ERROR_INVALID_DATA),
+                "GPU layout rejects misaligned offsets before publication");
+        }
         invalid=offsets;invalid[0]=UINT(bytes);TextureLayoutTransfer outside;
         check(outside.initialize(device.Get(),invalid,width,height,footprint,bytes)==HRESULT_FROM_WIN32(ERROR_INVALID_DATA),"GPU layout rejects out-of-range offsets before publication");
         ComPtr<ID3D12Fence> layout_fence;if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&layout_fence))))return 1;
@@ -2915,6 +2920,9 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         bool writable=GetLastError()==0x1357;
         for(auto* address:{canonical,canonical+4096,alias,alias+4096})
             writable=writable && VirtualQuery(address,&state,sizeof state) && state.Protect==PAGE_READWRITE;
+        check(prepare_title_cpu_access(canonical,8192,true)==S_OK &&
+            prepare_title_cpu_access(canonical,8192,true)==S_OK,
+            "repeated explicit writes accept already retired unsealed pages through the existing registry");
         check(VirtualQuery(canonical+8192,&state,sizeof state) && state.Protect==PAGE_NOACCESS,
             "bulk CPU unsealing preserves the guard of an unpublished overlapping GPU image on another page");
         std::fill(expected.begin()+8192,expected.end(),0x72);

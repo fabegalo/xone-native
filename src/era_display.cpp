@@ -15,6 +15,7 @@
 #include <string>
 #include <tuple>
 #include <chrono>
+#include <bit>
 #include <wrl/wrappers/corewrappers.h>
 
 namespace xboxone::era {
@@ -72,10 +73,20 @@ HRESULT TextureLayoutTransfer::initialize(ID3D12Device* device,std::span<const U
         footprint.Footprint.RowPitch<UINT64(width)*element || footprint.Footprint.RowPitch%4)return E_INVALIDARG;
     if(count>65535u*64 || tiled_bytes>(16u<<20) || linear_bytes>(16u<<20))return S_FALSE;
     const SIZE_T padded=(tiled_bytes+3)&~SIZE_T(3);
-    auto sorted=std::vector<UINT32>(offsets.begin(),offsets.end());std::sort(sorted.begin(),sorted.end());
-    for(SIZE_T i=0;i<sorted.size();++i)
-        if(sorted[i]%element || sorted[i]>tiled_bytes || tiled_bytes-sorted[i]<element || (i && sorted[i]==sorted[i-1]))return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-    SIZE_T end=0;for(auto offset:sorted){if(offset>end)padding_.push_back({end,offset-end});end=SIZE_T(offset)+element;}
+    // Like the MSAA transport, validate the original address table by coverage, without sorting it.
+    std::vector<UINT64> covered((tiled_bytes/element+63)/64,0);
+    for(const auto offset:offsets) {
+        if(offset%element || offset>tiled_bytes || tiled_bytes-offset<element)return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        const SIZE_T at=offset/element;const UINT64 bit=UINT64{1}<<(at%64);
+        if(covered[at/64]&bit)return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        covered[at/64]|=bit;
+    }
+    SIZE_T end=0;
+    for(SIZE_T word=0;word<covered.size();++word)for(auto mask=covered[word];mask;mask&=mask-1) {
+        const SIZE_T offset=(word*64+std::countr_zero(mask))*element;
+        if(offset>end)padding_.push_back({end,offset-end});
+        end=offset+element;
+    }
     if(end<tiled_bytes)padding_.push_back({end,tiled_bytes-end});
     const SIZE_T required=padded*3+SIZE_T(linear_bytes)+offsets.size_bytes()+padding_.capacity()*sizeof(padding_[0]);
     auto used=layout_bytes.load();

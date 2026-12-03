@@ -3214,6 +3214,97 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         lease.reset();
         check(release_title_gpu_resource(buf,fence.Get(),third_fence)==S_OK && virtual_free(region,0,MEM_RELEASE),
             "open-buffer token fixture releases cleanly");
+        // Lazy ESRAM alias remap: mapping another virtual alias to the same physical ESRAM page
+        // keeps the tracked resident texture alive and seals the new alias against CPU access.
+        {
+            auto* esram_a=static_cast<BYTE*>(virtual_allocate(nullptr,65536,0x30002000,PAGE_READWRITE));
+            auto* esram_b=static_cast<BYTE*>(virtual_allocate(nullptr,65536,0x30002000,PAGE_READWRITE));
+            const UINT phys_page=10;
+            if(!esram_a || !esram_b || map_title_esram(1,esram_a,1,&phys_page)!=S_OK)return 1;
+            std::memset(esram_a,0x22,65536);
+            LinearTextureFixture tex_fix{};
+            TitleTextureLayout tex_layout;
+            tex_layout.resource_desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            tex_layout.resource_desc.Width=8;tex_layout.resource_desc.Height=4;
+            tex_layout.resource_desc.DepthOrArraySize=1;tex_layout.resource_desc.MipLevels=1;
+            tex_layout.resource_desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;tex_layout.resource_desc.SampleDesc.Count=1;
+            tex_layout.resource_desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            tex_layout.bytes=128;tex_layout.alignment=256;tex_layout.demand_coherence=true;
+            tex_layout.context=std::shared_ptr<void>(&tex_fix,[](void*){});
+            tex_layout.copy=&linear_texture_copy;
+            TitleGpuResource esram_tex;
+            if(acquire_title_gpu_texture(esram_a,tex_layout,device.Get(),esram_tex)!=S_OK)return 1;
+            D3D12_HEAP_PROPERTIES up_heap{};up_heap.Type=D3D12_HEAP_TYPE_UPLOAD;
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};UINT64 fp_bytes=0;
+            device->GetCopyableFootprints(&tex_layout.resource_desc,0,1,0,&fp,nullptr,nullptr,&fp_bytes);
+            D3D12_RESOURCE_DESC up_desc{};up_desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;up_desc.Width=fp_bytes;
+            up_desc.Height=1;up_desc.DepthOrArraySize=1;up_desc.MipLevels=1;up_desc.SampleDesc.Count=1;up_desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            ComPtr<ID3D12Resource> tex_up;
+            if(FAILED(device->CreateCommittedResource(&up_heap,D3D12_HEAP_FLAG_NONE,&up_desc,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&tex_up))))return 1;
+            void* up_ptr=nullptr;if(FAILED(tex_up->Map(0,nullptr,&up_ptr)))return 1;
+            std::memset(up_ptr,0xcd,SIZE_T(fp_bytes));tex_up->Unmap(0,nullptr);
+            if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)))return 1;
+            check(begin_title_gpu_texture(esram_tex,list.Get(),D3D12_RESOURCE_STATE_COPY_DEST,false,nullptr,false)==S_OK,
+                "tracked ESRAM texture begins GPU write");
+            D3D12_TEXTURE_COPY_LOCATION src_loc{},dst_loc{};
+            src_loc.pResource=tex_up.Get();src_loc.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;src_loc.PlacedFootprint=fp;
+            dst_loc.pResource=esram_tex.resource;dst_loc.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            list->CopyTextureRegion(&dst_loc,0,0,0,&src_loc,nullptr);
+            if(end_title_gpu_texture(esram_tex,list.Get())!=S_OK || FAILED(list->Close()))return 1;
+            std::shared_ptr<void> tex_lease;
+            TitleGpuResource* tex_res[]{&esram_tex};
+            check(prepare_title_gpu_submission(tex_res,tex_lease)==S_OK,"tracked ESRAM texture prepares async submission");
+            ComPtr<ID3D12Fence> alias_gate;
+            if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&alias_gate))) ||
+                FAILED(queue->Wait(alias_gate.Get(),1)))return 1;
+            queue->ExecuteCommandLists(1,lists);
+            const UINT64 tf=fence->GetCompletedValue()+1;
+            check(SUCCEEDED(queue->Signal(fence.Get(),tf)) && publish_title_gpu_submission(tex_lease,queue.Get(),fence.Get(),tf)==S_OK,
+                "tracked ESRAM texture publishes async submission");
+            const auto noaccess=[](void* p) { MEMORY_BASIC_INFORMATION m{};return VirtualQuery(p,&m,sizeof m) && m.Protect==PAGE_NOACCESS; };
+            const auto pending_alias=map_title_esram(1,esram_b,1,&phys_page);
+            const bool still_pending=fence->GetCompletedValue()<tf;
+            if(FAILED(alias_gate->Signal(1)))return 1;
+            check(pending_alias==S_OK && still_pending && noaccess(esram_a) && noaccess(esram_b),
+                "mapping an external alias preserves in-flight GPU work without waiting for its fence");
+            HANDLE ev=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!ev)return 1;
+            const bool tok=SUCCEEDED(fence->SetEventOnCompletion(tf,ev)) && WaitForSingleObject(ev,3000)==WAIT_OBJECT_0;
+            CloseHandle(ev);if(!tok)return 1;
+            tex_lease.reset();
+            check(noaccess(esram_a),
+                "tracked ESRAM texture is sealed PAGE_NOACCESS before alias remap");
+            // Map a second virtual range to the same physical ESRAM page; esram_tex must stay resident & sealed.
+            check(map_title_esram(1,esram_b,1,&phys_page)==S_OK && noaccess(esram_a) && noaccess(esram_b),
+                "ESRAM alias-only remap preserves residency and PAGE_NOACCESS seal on unaffected virtual range");
+            const UINT other_page=11;
+            check(map_title_esram(1,esram_b,1,&other_page)==S_OK && noaccess(esram_a) && !noaccess(esram_b),
+                "remapping an external alias away preserves the original GPU image and removes its old watch");
+            check(map_title_esram(1,esram_b,1,&phys_page)==S_OK && noaccess(esram_a) && noaccess(esram_b),
+                "remapping an external alias back reseals its newly mapped pages");
+            check(tex_fix.publications==0,"alias remaps do not publish the unchanged native image to CPU memory");
+            // Reading the newly mapped alias must fault through VEH, flush esram_tex, and observe 0xcd.
+            const BYTE observed=esram_b[0];
+            check(observed==0xcd && !noaccess(esram_a),
+                "CPU read on newly mapped ESRAM alias traps via VEH and observes GPU-written pixels");
+            esram_b[0]=0x7a;
+            const auto uploads=tex_fix.uploads;
+            if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)))return 1;
+            check(begin_title_gpu_texture(esram_tex,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false,nullptr,true)==S_OK &&
+                tex_fix.uploads==uploads+1 && esram_a[0]==0x7a,
+                "CPU write through a newly mapped alias invalidates the native image for its next GPU read");
+            if(end_title_gpu_texture(esram_tex,list.Get())!=S_OK || FAILED(list->Close()))return 1;
+            queue->ExecuteCommandLists(1,lists);
+            const UINT64 rf=tf+1;
+            HANDLE done=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!done)return 1;
+            const bool read_done=SUCCEEDED(queue->Signal(fence.Get(),rf)) &&
+                SUCCEEDED(fence->SetEventOnCompletion(rf,done)) && WaitForSingleObject(done,3000)==WAIT_OBJECT_0;
+            CloseHandle(done);if(!read_done)return 1;
+            check(complete_title_gpu_resource(esram_tex,fence.Get(),rf)==S_OK,"aliased CPU update completes on the real GPU fence");
+            check(release_title_gpu_resource(esram_tex,fence.Get(),rf)==S_OK &&
+                map_title_esram(1,esram_b,1,nullptr)==S_OK && map_title_esram(1,esram_a,1,nullptr)==S_OK &&
+                virtual_free(esram_b,0,MEM_RELEASE) && virtual_free(esram_a,0,MEM_RELEASE),
+                "ESRAM alias-only remap fixture releases cleanly");
+        }
     }
     return failures ? 1 : 0;
 }

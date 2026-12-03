@@ -5304,6 +5304,8 @@ template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run r
                 if(!self->draw_batch)self->draw_batch=std::make_unique<Context::DrawBatch>();
                 self->draw_batch->enabled=true;
             }
+            // Placement constants can change between producer calls; only one deferred replay shares snapshots.
+            if(self->draw_batch)self->draw_batch->constant_cache.clear();
             ReplaySubmission submission(self,state.get());
             try {hr=run(state.get());} catch(const std::bad_alloc&) {hr=E_OUTOFMEMORY;}
         }

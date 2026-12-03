@@ -233,7 +233,10 @@ struct EsramPool {
     std::array<PhysicalGate, 512> pages{};
 } esram;
 HRESULT reset_gpu_tracking(std::uintptr_t start=0,SIZE_T size=SIZE_MAX);
-HRESULT reset_esram_tracking(const std::vector<UINT>& pages);
+struct EsramRemapChange { std::uintptr_t address; UINT before, after; bool changed = false; };
+HRESULT reset_esram_tracking(std::uintptr_t at,SIZE_T bytes,const std::vector<UINT>& pages,std::vector<GpuWindow*>& aliases);
+void reserve_esram_aliases(const std::vector<EsramRemapChange>& changes,const std::vector<GpuWindow*>& aliases);
+void update_esram_aliases(const std::vector<EsramRemapChange>& changes,const std::vector<GpuWindow*>& aliases,bool rollback);
 // retry=false leaves waits on active windows to a caller that already holds memory_mutex.
 HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait=true,bool drain_batch=true,bool retry=true);
 void release_dirty_pages(std::uintptr_t start,SIZE_T size);
@@ -800,13 +803,19 @@ bool writable_handle(HANDLE handle) {
 std::wstring title_path(LPCWSTR path) {
     if (!path || !*path) { SetLastError(ERROR_INVALID_PARAMETER); return {}; }
     std::wstring guest = path;
-    // XAML content URIs such as /Media/UI/Videos/... are package-rooted,
-    // not paths at the root of the host's current drive.
-    if(guest.front()==L'/' && !guest.starts_with(L"//")) {
+    // Reference 140182590 binds GAME:\ and /Media/... to the package, preserving host UNC paths.
+    const bool game_volume=guest.size()>=5 && _wcsnicmp(guest.c_str(),L"GAME:",5)==0;
+    if(game_volume || (guest.front()==L'/' && !guest.starts_with(L"//"))) {
+        if(game_volume && (guest.size()<6 || (guest[5]!=L'\\' && guest[5]!=L'/'))) {
+            SetLastError(ERROR_INVALID_NAME);return {};
+        }
         const auto root=title_package_root();
         if(root.empty()){SetLastError(ERROR_ACCESS_DENIED);return {};}
         try {
-            const auto name=std::filesystem::path(guest.substr(1)).generic_u8string();
+            auto normalized=guest.substr(game_volume ? 6:1);
+            std::replace(normalized.begin(),normalized.end(),L'\\',L'/');
+            normalized.erase(std::unique(normalized.begin(),normalized.end(),[](wchar_t a,wchar_t b){return a==L'/' && b==L'/';}),normalized.end());
+            const auto name=std::filesystem::path(normalized).generic_u8string();
             std::filesystem::path relative;
             if(!appmodel::package_relative_path(std::string(name.begin(),name.end()),relative)) {
                 SetLastError(ERROR_INVALID_NAME);return {};
@@ -1043,14 +1052,14 @@ HRESULT map_title_esram(UINT flags, void* address, UINT pages, const UINT* page_
         const auto at = reinterpret_cast<std::uintptr_t>(address);
         const SIZE_T bytes = pages * unit;
         std::unique_lock lock(memory_mutex);
-        struct Change { std::uintptr_t address; UINT before, after; bool changed = false; };
-        std::vector<Change> changes;
+        std::vector<EsramRemapChange> changes;
+        std::vector<GpuWindow*> aliases;
         std::map<std::uintptr_t, GpuBacking> staged;
         decltype(title_regions)::iterator region;
         // A GPU interval of another thread is transient; console creation does not fail for it.
         bool waitable = false;
         const auto validate = [&]() -> HRESULT {
-            changes.clear(); staged.clear(); waitable = false;
+            changes.clear(); aliases.clear(); staged.clear(); waitable = false;
             region = title_regions.upper_bound(at);
             if (region == title_regions.begin()) return HRESULT_FROM_WIN32(ERROR_INVALID_ADDRESS);
             --region;
@@ -1093,7 +1102,7 @@ HRESULT map_title_esram(UINT flags, void* address, UINT pages, const UINT* page_
             for (const auto& change : changes) if (change.before != change.after)
                 for (const UINT physical : {change.before, change.after}) if (physical != UINT_MAX) remapped.push_back(physical);
             if (remapped.empty()) return S_OK;
-            const auto reset = reset_esram_tracking(remapped);
+            const auto reset = reset_esram_tracking(at,bytes,remapped,aliases);
             waitable = reset == E_PENDING;
             return reset;
         };
@@ -1112,6 +1121,7 @@ HRESULT map_title_esram(UINT flags, void* address, UINT pages, const UINT* page_
             // The entire retained pool is committed once; virtual aliases cost nothing.
             title_committed += esram_bytes;
         }
+        reserve_esram_aliases(changes,aliases); // Allocate before changing any host mappings.
         DWORD failure = 0;
         for (auto& change : changes) {
             if (change.before == change.after) continue;
@@ -1153,6 +1163,7 @@ HRESULT map_title_esram(UINT flags, void* address, UINT pages, const UINT* page_
                     TerminateProcess(GetCurrentProcess(), 126);
                 }
             }
+            update_esram_aliases(changes,aliases,true);
             return HRESULT_FROM_WIN32(failure);
         }
         gpu_lookup_cache.clear(); // Commits below are replaced; cached backing pointers may dangle.
@@ -1165,6 +1176,7 @@ HRESULT map_title_esram(UINT flags, void* address, UINT pages, const UINT* page_
                 commit.esram_page = change.after; commit.guest_protection = PAGE_READWRITE;
             }
         }
+        update_esram_aliases(changes,aliases,false);
         if(!changes.empty())++region->second.residency_generation;
         return S_OK;
     } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
@@ -1853,21 +1865,86 @@ HRESULT reset_gpu_tracking(std::uintptr_t start,SIZE_T size) try {
     }
     return reset_gpu_windows(affected);
 } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
-// Remapping ESRAM changes the virtual aliases of its physical pages; only their watchers detach.
-HRESULT reset_esram_tracking(const std::vector<UINT>& pages) try {
+// Reference 1401deed0/1401dd580 invalidates the remapped virtual range, not every physical alias.
+HRESULT reset_esram_tracking(std::uintptr_t at,SIZE_T bytes,const std::vector<UINT>& pages,std::vector<GpuWindow*>& aliases) try {
     std::vector<GpuWindow*> affected;
     const auto pool=reinterpret_cast<std::uintptr_t>(&esram);
     for(const auto page:pages) {
         const SIZE_T first=SIZE_T(page)*esram_page_bytes;
         for(auto entry=watched_physical.lower_bound({pool,first});entry!=watched_physical.end() &&
             entry->first.first==pool && entry->first.second<first+esram_page_bytes;++entry)
-            for(auto* window:entry->second.windows)
-                if(std::find(affected.begin(),affected.end(),window)==affected.end())affected.push_back(window);
+            for(auto* window:entry->second.windows) {
+                const auto start=reinterpret_cast<std::uintptr_t>(window->tracked_resource.allocation)+window->tracked_resource.canonical_offset;
+                auto& group=start<at+bytes && at<start+window->tracked_resource.size ? affected:aliases;
+                if(std::find(group.begin(),group.end(),window)==group.end())group.push_back(window);
+            }
     }
-    // The current thread cannot wait for its own open GPU interval.
-    for(auto* window:affected)if(window->active && window->active_thread==GetCurrentThreadId())return HRESULT_FROM_WIN32(ERROR_BUSY);
+    // Native images in an unchanged range remain resident; their virtual watch aliases change below.
+    for(const auto& group:{std::cref(affected),std::cref(aliases)}) for(auto* window:group.get()) {
+        if(window->active && window->active_thread==GetCurrentThreadId())return HRESULT_FROM_WIN32(ERROR_BUSY);
+        if(window->active || window->preparing || window->completing) {
+            if(window->active)window->request_batch(2);
+            return E_PENDING;
+        }
+    }
     return reset_gpu_windows(affected);
 } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
+void discard_unused_esram_aliases(const std::vector<EsramRemapChange>& changes) {
+    for(const auto& change:changes)if(change.before!=change.after)
+        for(SIZE_T sub=0;sub<esram_page_bytes;sub+=4096) {
+            const auto entry=watched_virtual.find(change.address+sub);
+            if(entry!=watched_virtual.end() && !entry->second.first)watched_virtual.erase(entry);
+        }
+}
+void reserve_esram_aliases(const std::vector<EsramRemapChange>& changes,const std::vector<GpuWindow*>& aliases) try {
+    if(aliases.empty())return;
+    const auto pool=reinterpret_cast<std::uintptr_t>(&esram);
+    std::array<UINT,esram_bytes/esram_page_bytes> added{};
+    for(const auto& change:changes)if(change.before!=change.after && change.after!=UINT_MAX)++added[change.after];
+    for(auto& [key,page]:watched_physical)if(key.first==pool && added[key.second/esram_page_bytes])
+        page.aliases.reserve(page.aliases.size()+added[key.second/esram_page_bytes]);
+    for(auto* window:aliases)window->watch_aliases.reserve(window->watch_aliases.size()+changes.size()*(esram_page_bytes/4096));
+    // Reserve map nodes too; empty entries claim no fault while the mapping transaction runs.
+    for(const auto& change:changes)if(change.before!=change.after && change.after!=UINT_MAX)
+        for(SIZE_T sub=0;sub<esram_page_bytes;sub+=4096)
+            if(watched_physical.contains({pool,SIZE_T(change.after)*esram_page_bytes+sub}))
+                watched_virtual.try_emplace(change.address+sub,WatchKey{});
+} catch(const std::bad_alloc&) {discard_unused_esram_aliases(changes);throw;}
+void update_esram_aliases(const std::vector<EsramRemapChange>& changes,const std::vector<GpuWindow*>& aliases,bool rollback) {
+    if(aliases.empty())return;
+    const auto pool=reinterpret_cast<std::uintptr_t>(&esram);
+    if(!rollback)for(const auto& change:changes) {
+        if(change.before==change.after)continue;
+        for(SIZE_T sub=0;sub<esram_page_bytes;sub+=4096) {
+            const auto address=change.address+sub;
+            if(change.before!=UINT_MAX) {
+                const auto old=watched_physical.find({pool,SIZE_T(change.before)*esram_page_bytes+sub});
+                if(old!=watched_physical.end())std::erase(old->second.aliases,address);
+            }
+            const WatchKey key{pool,SIZE_T(change.after)*esram_page_bytes+sub};
+            const auto next=change.after!=UINT_MAX ? watched_physical.find(key):watched_physical.end();
+            if(next==watched_physical.end())watched_virtual.erase(address);
+            else {
+                auto& page=next->second;
+                if(std::find(page.aliases.begin(),page.aliases.end(),address)==page.aliases.end())page.aliases.push_back(address);
+                watched_virtual.at(address)=key;
+                page.protection=0; // The replacement host view starts writable and must be sealed.
+            }
+        }
+    }
+    for(auto* window:aliases) {
+        window->sealed=false;window->alias_cache_valid=false;
+        if(rollback)for(auto* page:window->watch_pages)page->protection=0;
+        else {
+            window->watch_aliases.clear();
+            for(auto* page:window->watch_pages)for(auto address:page->aliases)window->watch_aliases.emplace_back(address,page);
+            std::sort(window->watch_aliases.begin(),window->watch_aliases.end(),[](const auto& a,const auto& b){return a.first<b.first;});
+        }
+        // Capacity and map nodes were reserved before remapping; failure to seal cannot expose stale bytes.
+        if(FAILED(seal_tracked_window(*window)))__fastfail(FAST_FAIL_FATAL_APP_EXIT);
+    }
+    discard_unused_esram_aliases(changes);
+}
 
 void forget_tracked_addresses(std::uintptr_t start,SIZE_T size) {
     for(auto entry=watched_virtual.lower_bound(start);entry!=watched_virtual.end() && entry->first-start<size;)

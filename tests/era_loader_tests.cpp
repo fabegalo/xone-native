@@ -2763,7 +2763,11 @@ int main(int argc, char** argv) {
                                         std::memcpy(static_cast<char*>(context)+0x180,&shaders[0],sizeof(void*));
                                         std::memcpy(static_cast<char*>(context)+0x188,&batch_shader,sizeof batch_shader);
                                         for(UINT i=0;i<43;++i) {
-                                            const D3D11_VIEWPORT stripe{FLOAT(i%32),0,1,16,0,1};const UINT first_constant=(i&2) ? (i&1 ? 144:160) : (i&1 ? 176:168),constant_count=(i&2) ? 16:7;
+                                            const D3D11_VIEWPORT stripe{FLOAT(i%32),0,1,16,0,1};
+                                            constexpr UINT starts[]{168,176,160,144,168};
+                                            const UINT first_constant=starts[i%5],constant_count=first_constant>=168 ? 7:16;
+                                            const FLOAT current=(i&1) ? .75f:.25f;
+                                            std::memcpy(batch_canonical+first_constant*16,&current,4);
                                             reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(context)[44])(context,1,&stripe);
                                             reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*,const UINT*)>(vt(context)[123])(
                                                 context,0,1,&batch_constants,&first_constant,&constant_count);
@@ -2772,14 +2776,14 @@ int main(int argc, char** argv) {
                                                 const auto observed=pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr);
                                                 check(observed==S_OK && [&]{for(SIZE_T at=0;at<linear.size();++at)
                                                     if(linear[at]!=(at%32<=12 ? ((at%32)&1 ? 191:64):0))return false;return true;}(),
-                                                    "CPU observation closes an open writable target mid-batch and publishes exactly the draws issued so far");
+                                                    "CPU observation publishes per-call constant mutations for exactly the immediate draws issued so far");
                                             }
                                         }
                                         reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);
                                         reinterpret_cast<Count>(vt(batch_list)[2])(batch_list);
                                         check(pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr)==S_OK &&
                                             [&]{for(SIZE_T i=0;i<linear.size();++i)if(linear[i]!=((i%32)&1 ? 191:64))return false;return true;}(),
-                                            "CPU observation wakes an idle immediate batch and preserves every constant window after unbinding and releasing the recorded owners");
+                                            "CPU observation preserves mutated immediate constant windows after unbinding and releasing the recorded owners");
                                         const char* structured_source="struct R{float value;float p0;float p1;float p2;float p3;float p4;float p5;};StructuredBuffer<R> data:register(t0);float4 main():SV_Target{return data[0].value;}";
                                         Microsoft::WRL::ComPtr<ID3DBlob> structured_code;
                                         void* structured_buffer=nullptr;void* structured_view=nullptr;void* structured_shader=nullptr;
@@ -5768,6 +5772,17 @@ int main(int argc, char** argv) {
             HANDLE content=open(L"/save.bin",GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
             check(content!=INVALID_HANDLE_VALUE,"package-rooted content opens from the bound package, not the host drive root");
             if(content!=INVALID_HANDLE_VALUE)CloseHandle(content);
+            const auto videos=root+L"\\videos",movie=videos+L"\\intro.bk2";
+            check(CreateDirectoryW(videos.c_str(),nullptr) && touch(movie),"nested package content fixture created");
+            for(const auto* path:{L"/videos//intro.bk2",L"/videos\\\\intro.bk2",L"gAmE:\\videos\\intro.bk2",L"GAME:/videos//intro.bk2"}) {
+                content=open(path,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+                check(content!=INVALID_HANDLE_VALUE,"package file APIs normalize repeated separators and the GAME volume");
+                if(content!=INVALID_HANDLE_VALUE)CloseHandle(content);
+            }
+            for(const auto* path:{L"/videos//../outside.bin",L"GAME:\\videos\\..\\outside.bin",L"GAME:videos\\intro.bk2",L"GAME:\\videos\\intro.bk2:stream"})
+                check(open(path,GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr)==INVALID_HANDLE_VALUE && GetLastError()==ERROR_INVALID_NAME,
+                    "package namespace normalization still refuses traversal, relative drives and alternate streams");
+            check(DeleteFileW(movie.c_str()) && RemoveDirectoryW(videos.c_str()),"nested package content fixture removed");
             check(open(L"/../outside.bin",GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr)==INVALID_HANDLE_VALUE && GetLastError()==ERROR_INVALID_NAME,
                 "package-rooted content rejects traversal instead of escaping to the host");
             check(open(L"/save.bin:stream",GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr)==INVALID_HANDLE_VALUE && GetLastError()==ERROR_INVALID_NAME,
@@ -5775,6 +5790,8 @@ int main(int argc, char** argv) {
             set_title_package_root({});
             check(open(L"/save.bin",GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr)==INVALID_HANDLE_VALUE && GetLastError()==ERROR_ACCESS_DENIED,
                 "unbound package-rooted content has no host fallback");
+            check(open(L"GAME:\\save.bin",GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr)==INVALID_HANDLE_VALUE && GetLastError()==ERROR_ACCESS_DENIED,
+                "unbound GAME volume has no host fallback");
             set_title_storage_root({});
             check(open(inside.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr) == INVALID_HANDLE_VALUE &&
                       GetLastError() == ERROR_ACCESS_DENIED, "no storage: destructive open denied");

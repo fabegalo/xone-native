@@ -74,6 +74,11 @@ DWORD_PTR process_placement=title_processor_mask;
 using PlacementThreadHandle=Microsoft::WRL::Wrappers::HandleT<Microsoft::WRL::Wrappers::HandleTraits::HANDLENullTraits>;
 struct ThreadPlacement {PlacementThreadHandle lifetime;DWORD_PTR mask;BYTE ideal;};
 std::unordered_map<DWORD,ThreadPlacement> thread_placements;
+bool placement_memory(const void* address,SIZE_T bytes,bool write) {
+    const auto hr=prepare_title_cpu_access(address,bytes,write);if(SUCCEEDED(hr))return true;
+    SetLastError(hr==E_PENDING ? ERROR_BUSY:HRESULT_FACILITY(hr)==FACILITY_WIN32 ? HRESULT_CODE(hr):ERROR_GEN_FAILURE);
+    return false;
+}
 bool own_process(HANDLE process) {
     const auto id=GetProcessId(process);if(!id)return false;
     if(id!=GetCurrentProcessId()){SetLastError(ERROR_ACCESS_DENIED);return false;}
@@ -103,8 +108,10 @@ BOOL WINAPI era_GetProcessAffinityMask(HANDLE process,PDWORD_PTR mask,PDWORD_PTR
     const DWORD error=GetLastError();
     if(!own_process(process))return FALSE;
     if(!mask || !system){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
-    std::lock_guard lock(placement_mutex);SIZE_T written=0;
-    if(!WriteProcessMemory(GetCurrentProcess(),mask,&process_placement,sizeof process_placement,&written) || written!=sizeof process_placement ||
+    if(!placement_memory(mask,sizeof *mask,true) || !placement_memory(system,sizeof *system,true))return FALSE;
+    DWORD_PTR current;{std::lock_guard lock(placement_mutex);current=process_placement;}
+    SIZE_T written=0;
+    if(!WriteProcessMemory(GetCurrentProcess(),mask,&current,sizeof current,&written) || written!=sizeof current ||
         !WriteProcessMemory(GetCurrentProcess(),system,&title_processor_mask,sizeof title_processor_mask,&written) || written!=sizeof title_processor_mask)return FALSE;
     SetLastError(error);return TRUE;
 }
@@ -131,9 +138,11 @@ DWORD_PTR WINAPI era_SetThreadAffinityMask(HANDLE thread,DWORD_PTR mask) try {
 BOOL WINAPI era_SetThreadIdealProcessorEx(HANDLE thread,PPROCESSOR_NUMBER requested,PPROCESSOR_NUMBER previous) try {
     const DWORD error=GetLastError();PROCESSOR_NUMBER next{};SIZE_T read=0;
     if(!requested){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
+    if(!placement_memory(requested,sizeof *requested,false))return FALSE;
     if(!ReadProcessMemory(GetCurrentProcess(),requested,&next,sizeof next,&read) || read!=sizeof next)return FALSE;
     const auto id=own_thread(thread);if(!id)return FALSE;
     if(next.Group || next.Number>=6){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
+    if(previous && !placement_memory(previous,sizeof *previous,true))return FALSE;
     std::lock_guard lock(placement_mutex);auto* placement=thread_placement(id);if(!placement)return FALSE;
     if(previous) {
         const PROCESSOR_NUMBER old{0,placement->ideal,0};SIZE_T written=0;

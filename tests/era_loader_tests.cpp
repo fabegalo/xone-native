@@ -7045,6 +7045,16 @@ int main(int argc, char** argv) {
                         check(reinterpret_cast<Submit>(vt(consumer)[18])(consumer) == S_OK, "DMA fill submits");
                         check(words[0] == ~0u && words[2] == ~0u && words[3] == 0 && words[8] == 0,
                               "DMA fill writes whole dwords only and ignores empty requests");
+                        fill(consumer,reinterpret_cast<UINT64>(words+16),16,0x12345678u);
+                        fill(consumer,reinterpret_cast<UINT64>(words+20),16,0xabcdef01u);
+                        const UINT64 grouped=reinterpret_cast<Fence>(vt(consumer)[16])(consumer,1);
+                        fill(consumer,reinterpret_cast<UINT64>(words+24),16,0x87654321u);
+                        check(words[16]==0 && words[24]==0 && pending(device,grouped),
+                            "adjacent DMA CPU packets and a deferred signal remain pending before Submit");
+                        check(reinterpret_cast<Submit>(vt(consumer)[18])(consumer)==S_OK && words[16]==0x12345678u &&
+                            words[19]==0x12345678u && words[20]==0xabcdef01u && words[23]==0xabcdef01u &&
+                            words[24]==0x87654321u && words[27]==0x87654321u && !pending(device,grouped),
+                            "DMA CPU groups retain queue ordering across an intervening GPU signal");
                         // Context slot 155 (11295 180015730): graphics waits on a DMA fence; flags are ignored.
                         const UINT64 copied = reinterpret_cast<Fence>(vt(consumer)[16])(consumer, 0);
                         reinterpret_cast<Wait>(vt(context)[155])(context, 1, copied);

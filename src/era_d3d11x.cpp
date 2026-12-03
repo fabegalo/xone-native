@@ -1093,6 +1093,7 @@ std::array<std::atomic<UINT64>,12> TMPFIN{};
 std::atomic<UINT64> fast_binding_calls{0},fast_binding_ticks{0};
 std::atomic<UINT64> snapshot_calls{0},snapshot_ticks{0},state_release_ticks{0},dma_ticks{0};
 std::atomic<UINT64> list_release_ticks{0},buffer_release_ticks{0},cached_release_ticks{0};
+std::atomic<UINT64> dma_ordered_ops{0},dma_cpu_drains{0};
 void finish_draw_batch(Context* self) {
     OperationTiming timing(frame_timing() ? &self->device->timing.batch:nullptr);
     if(self->draw_batch && self->draw_batch->draws)++TMPFIN[0];
@@ -3242,19 +3243,26 @@ HRESULT dma_submit_locked(Dma* self) {
     OperationTiming timing(frame_timing() ? &dma_ticks:nullptr);
     std::size_t completed = 0;
     HRESULT hr = S_OK;
+    bool queue_drained=false; // One claimed context owns this engine; self->mutex serializes its submissions.
     for (const auto& operation : self->pending) {
         if (operation.fill || operation.copy_destination || operation.lz_source || operation.status_destination) {
             // CPU-side packets run once every earlier wait/signal on this queue retired; tracked GPU
             // mappings publish or retire through the normal CPU-access guards.
             auto& engine = *self->engine;
-            if (!engine.drain) hr = self->device->d3d12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&engine.drain));
-            if (SUCCEEDED(hr)) hr = engine.queue->Signal(engine.drain.Get(), ++engine.drained);
-            if (SUCCEEDED(hr) && engine.drain->GetCompletedValue() < engine.drained) {
-                Microsoft::WRL::Wrappers::Event event(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-                hr = event.IsValid() ? engine.drain->SetEventOnCompletion(engine.drained, event.Get()) : HRESULT_FROM_WIN32(GetLastError());
-                if (SUCCEEDED(hr) && WaitForSingleObject(event.Get(), 5000) != WAIT_OBJECT_0) hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            if(frame_timing())++dma_ordered_ops;
+            if(!queue_drained) {
+                // Reference 140575a60 checks pending queue work before its CPU fast path.
+                if (!engine.drain) hr = self->device->d3d12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&engine.drain));
+                if (SUCCEEDED(hr)) hr = engine.queue->Signal(engine.drain.Get(), ++engine.drained);
+                if (SUCCEEDED(hr) && engine.drain->GetCompletedValue() < engine.drained) {
+                    Microsoft::WRL::Wrappers::Event event(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+                    hr = event.IsValid() ? engine.drain->SetEventOnCompletion(engine.drained, event.Get()) : HRESULT_FROM_WIN32(GetLastError());
+                    if (SUCCEEDED(hr) && WaitForSingleObject(event.Get(), 5000) != WAIT_OBJECT_0) hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+                }
+                if (FAILED(hr)) break;
+                queue_drained=true;
+                if(frame_timing())++dma_cpu_drains;
             }
-            if (FAILED(hr)) break;
             if(operation.lz_source) self->status=dma_decompress(operation);
             else if(operation.status_destination) {
                 hr=dma_cpu_access(operation.status_destination,sizeof(HRESULT),true);
@@ -3275,12 +3283,14 @@ HRESULT dma_submit_locked(Dma* self) {
                 if (SUCCEEDED(hr)) hr = execute_insert_fence(self->device->immediate, 0, token);
                 if (SUCCEEDED(hr)) hr = engine.queue->Wait(self->device->dma[0]->fence.Get(), token);
                 if (FAILED(hr)) break;
+                queue_drained=false;
             }
             ++completed; continue;
         }
         hr = operation.wait ? self->engine->queue->Wait(operation.fence, operation.value) :
                              self->engine->queue->Signal(operation.fence, operation.value);
         if (FAILED(hr)) break;
+        queue_drained=false;
         if (!operation.wait) self->engine->submitted = operation.value;
         ++completed;
     }
@@ -3807,13 +3817,20 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
             std::fprintf(stderr,"xone-era: timing frame=%llu fps=%.2f interval=%u\n",value,
                 double(value-self->timing_frame)*1000/timing_ms(now-self->timing_tick),interval);
             const auto& t=self->device->timing;
+            log_memory_pressure(self->device);
             std::fprintf(stderr,"xone-era: timing-executor replay=%.3f batch=%.3f retirement=%.3f ms (inclusive)\n",timing_ms(t.replay),timing_ms(t.batch),timing_ms(t.retirement));
             std::fprintf(stderr,"xone-era: timing-stream calls=%llu producer=%.3f worker=%.3f ms (inclusive)\n",graphics_calls.exchange(0),
                 timing_ms(LONGLONG(graphics_call_ticks.exchange(0))),timing_ms(LONGLONG(graphics_work_ticks.exchange(0))));
             std::fprintf(stderr,"xone-era: timing-fast-bind packets=%llu aggregate_ms=%.3f\n",fast_binding_calls.exchange(0),timing_ms(LONGLONG(fast_binding_ticks.exchange(0))));
             std::fprintf(stderr,"xone-era: timing-host snapshots=%llu capture=%.3f release=%.3f dma=%.3f ms context_bytes=%zu\n",snapshot_calls.exchange(0),timing_ms(LONGLONG(snapshot_ticks.exchange(0))),timing_ms(LONGLONG(state_release_ticks.exchange(0))),timing_ms(LONGLONG(dma_ticks.exchange(0))),sizeof(Context));
+            std::fprintf(stderr,"xone-era: timing-dma ordered_ops=%llu cpu_drains=%llu\n",dma_ordered_ops.exchange(0),dma_cpu_drains.exchange(0));
             std::fprintf(stderr,"xone-era: timing-release lists=%.3f buffers=%.3f cached_states=%.3f ms (inclusive)\n",timing_ms(LONGLONG(list_release_ticks.exchange(0))),timing_ms(LONGLONG(buffer_release_ticks.exchange(0))),timing_ms(LONGLONG(cached_release_ticks.exchange(0))));
             std::fprintf(stderr,"xone-era: timing-memory dirty_handler=%llu/%.3f gpu_handler=%llu/%.3f flush=%llu/%.3f cpu_access=%llu/%.3f calls/ms\n",tmp_batch_request(22),double(tmp_batch_request(23))/1e6,tmp_batch_request(24),double(tmp_batch_request(25))/1e6,tmp_batch_request(26),double(tmp_batch_request(27))/1e6,tmp_batch_request(28),double(tmp_batch_request(29))/1e6);
+            std::fprintf(stderr,"xone-era: timing-coherence retire=%llu/%.3f read=%llu/%.3f write=%llu/%.3f alias=%llu/%.3f clear=%llu/%.3f calls/ms\n",
+                tmp_batch_request(30),double(tmp_batch_request(31))/1e6,tmp_batch_request(32),double(tmp_batch_request(33))/1e6,
+                tmp_batch_request(34),double(tmp_batch_request(35))/1e6,tmp_batch_request(36),double(tmp_batch_request(37))/1e6,
+                tmp_batch_request(38),double(tmp_batch_request(39))/1e6);
+            std::fprintf(stderr,"xone-era: timing-buffer-readback copies=%llu bytes=%llu\n",tmp_batch_request(40),tmp_batch_request(41));
             std::fprintf(stderr,"xone-era: timing-batches replay=%llu empty=%llu scope=%llu queueable=%llu draws=%llu submissions=%llu single=%llu max=%u constant_copies=%llu recording_copies=%llu\n",
                 t.replay_draws,t.empty_draws,t.batch_scope_draws,t.queueable_draws,t.batch_draws,t.batch_submissions,t.batch_single,t.batch_max,t.constant_copies,t.constant_recording_copies);
             std::fprintf(stderr,"xone-era: TMPCB aligned=%llu bytes=%llu ms=%.1f\n",t.TMPCB_aligned,t.TMPCB_bytes,timing_ms(t.TMPCB_time));

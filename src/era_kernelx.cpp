@@ -188,16 +188,21 @@ std::mutex dirty_mutex; // Leaf lock: the fault handler takes only this one.
 std::vector<std::shared_ptr<DirtyPages>> dirty_trackers;
 std::map<std::uintptr_t,DirtyPageVersion> dirty_page_versions; // dirty_mutex; shared by overlapping inputs.
 std::array<std::atomic<UINT64>,8> TMPREQ{};
-std::array<std::atomic<UINT64>,22> TMPING{};
+std::array<std::atomic<UINT64>,34> TMPING{};
 inline UINT64 TMPNS(){return UINT64(std::chrono::steady_clock::now().time_since_epoch().count());}
 struct MemoryTiming {
-    UINT slot;UINT64 start=0;
-    explicit MemoryTiming(UINT value):slot(value) {
-        static const bool enabled=[] {const DWORD error=GetLastError();wchar_t value[2]{};
+    UINT slot,detail;UINT64 start=0;
+    static bool enabled() {
+        static const bool result=[] {const DWORD error=GetLastError();wchar_t value[2]{};
             const bool result=GetEnvironmentVariableW(L"XONE_ERA_TIMING",value,2)==1 && value[0]==L'1';SetLastError(error);return result;}();
-        if(enabled){const DWORD error=GetLastError();start=TMPNS();SetLastError(error);}
+        return result;
     }
-    ~MemoryTiming(){if(start){const DWORD error=GetLastError();++TMPING[slot];TMPING[slot+1]+=TMPNS()-start;SetLastError(error);}}
+    explicit MemoryTiming(UINT value,UINT secondary=UINT_MAX):slot(value),detail(secondary) {
+        if(enabled()){const DWORD error=GetLastError();start=TMPNS();SetLastError(error);}
+    }
+    ~MemoryTiming(){if(start){const DWORD error=GetLastError();const auto elapsed=TMPNS()-start;
+        ++TMPING[slot];TMPING[slot+1]+=elapsed;
+        if(detail!=UINT_MAX){++TMPING[detail];TMPING[detail+1]+=elapsed;}SetLastError(error);}}
 };
 struct GpuWindow {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
@@ -2829,6 +2834,7 @@ HRESULT end_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandList
         gpu_transition(list,buffer.resource,window->state,D3D12_RESOURCE_STATE_COMMON);
         window->copied_back=true;return S_OK;
     }
+    if(MemoryTiming::enabled()){++TMPING[32];TMPING[33]+=buffer.size;}
     gpu_transition(list, buffer.resource, window->state, D3D12_RESOURCE_STATE_COPY_SOURCE);
     if (window->staged_buffer) list->CopyBufferRegion(window->readback.Get(), 0, buffer.resource, 0, buffer.size);
     else {
@@ -3113,7 +3119,10 @@ HRESULT capture_gpu_image(GpuWindow& window) {
     return hr;
 }
 HRESULT flush_gpu_window(GpuWindow& window,const char* reason) {
-    MemoryTiming operation_timing(18);
+    UINT detail=UINT_MAX;
+    if(MemoryTiming::enabled())detail=!std::strcmp(reason,"cpu-read") ? 24:!std::strcmp(reason,"cpu-write") ? 26:
+        !std::strcmp(reason,"alias") ? 28:!std::strcmp(reason,"clear-state") ? 30:22;
+    MemoryTiming operation_timing(18,detail);
     const auto retired=wait_gpu_window(window);if(FAILED(retired))return retired;
     if(!window.pending_cpu)return S_OK;
     if(window.completing)return E_PENDING;

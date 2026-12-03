@@ -10,9 +10,18 @@
 #include <atomic>
 #include <algorithm>
 #include <cstdlib>
+#include <map>
+#include <mutex>
+#include <string>
+#include <tuple>
+#include <chrono>
 #include <wrl/wrappers/corewrappers.h>
 
 namespace xboxone::era {
+struct TextureLayoutProgram {
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+};
 namespace {
 std::atomic<SIZE_T> layout_bytes{0};
 std::atomic<SIZE_T> sample_layout_bytes{0};
@@ -52,6 +61,9 @@ TextureLayoutTransfer::~TextureLayoutTransfer() {
 }
 HRESULT TextureLayoutTransfer::initialize(ID3D12Device* device,std::span<const UINT32> offsets,UINT width,UINT height,
         const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint,SIZE_T tiled_bytes) try {
+    static const bool timing=[] {wchar_t value[2]{};return GetEnvironmentVariableW(L"XONE_ERA_TIMING",value,2)==1 && value[0]==L'1';}();
+    using Clock=std::chrono::steady_clock;
+    const auto started=timing ? Clock::now():Clock::time_point{};
     if(!device || retained_bytes_)return E_INVALIDARG;
     const UINT element=footprint.Footprint.Format>=DXGI_FORMAT_R8_TYPELESS && footprint.Footprint.Format<=DXGI_FORMAT_A8_UNORM ? 1:4;
     const UINT64 count=UINT64(width)*height,linear_bytes=UINT64(footprint.Footprint.RowPitch)*height;
@@ -69,6 +81,7 @@ HRESULT TextureLayoutTransfer::initialize(ID3D12Device* device,std::span<const U
     auto used=layout_bytes.load();
     do {if(required>layout_budget-used)return S_FALSE;}while(!layout_bytes.compare_exchange_weak(used,used+required));
     retained_bytes_=required;tiled_bytes_=tiled_bytes;width_=width;height_=height;footprint_=footprint;
+    const auto resources_started=timing ? Clock::now():Clock::time_point{};
     const auto create=[&](SIZE_T bytes,D3D12_HEAP_TYPE type,D3D12_RESOURCE_FLAGS flags,D3D12_RESOURCE_STATES state,auto& out) {
         D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=bytes;
         desc.Height=desc.DepthOrArraySize=desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;desc.Flags=flags;
@@ -83,6 +96,7 @@ HRESULT TextureLayoutTransfer::initialize(ID3D12Device* device,std::span<const U
     if(FAILED(hr))return hr;
     void* mapped=nullptr;const D3D12_RANGE no_read{0,0};hr=offsets_->Map(0,&no_read,&mapped);
     if(FAILED(hr))return hr;std::memcpy(mapped,offsets.data(),offsets.size_bytes());offsets_->Unmap(0,nullptr);
+    const auto program_started=timing ? Clock::now():Clock::time_point{};
     static constexpr char source[]=R"(
 ByteAddressBuffer offsets:register(t0);ByteAddressBuffer input:register(t1);RWByteAddressBuffer output:register(u0);
 cbuffer Layout:register(b0){uint width;uint pitch;uint count;uint into_tiled;};
@@ -99,26 +113,61 @@ cbuffer Layout:register(b0){uint width;uint pitch;uint count;uint into_tiled;};
  output.Store(destination,input.Load(source));
 #endif
 })";
-    return initialize_program(device,source,sizeof(source)-1,4,element);
+    hr=initialize_program(device,source,sizeof(source)-1,4,element);
+    if(timing) {
+        const auto done=Clock::now();const auto ms=[](auto a,auto b){return std::chrono::duration<double,std::milli>(b-a).count();};
+        static std::atomic<UINT> observations{0};
+        if(ms(started,done)>=3 && observations.fetch_add(1)<16)std::fprintf(stderr,
+            "xone-era: timing layout-init bytes=%zu offsets=%.3f resources=%.3f program=%.3f ms\n",tiled_bytes,
+            ms(started,resources_started),ms(resources_started,program_started),ms(program_started,done));
+    }
+    return hr;
 }catch(const std::bad_alloc&){return E_OUTOFMEMORY;}
 HRESULT TextureLayoutTransfer::initialize_program(ID3D12Device* device,const char* source,SIZE_T bytes,UINT constants,UINT sample_bytes,bool depth_stencil) {
-    struct Compiler{HMODULE value=LoadLibraryExW(L"d3dcompiler_47.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);~Compiler(){if(value)FreeLibrary(value);}}compiler;
-    if(!compiler.value)return HRESULT_FROM_WIN32(GetLastError());
-    const auto compile=reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(compiler.value,"D3DCompile"));
-    if(!compile)return E_NOINTERFACE;
-    Microsoft::WRL::ComPtr<ID3DBlob> code,errors,serialized;
-    const D3D_SHADER_MACRO macros[]{{"SAMPLE_BYTES",sample_bytes==1 ? "1":sample_bytes==4 ? "4":"8"},{"DEPTH_STENCIL",depth_stencil ? "1":"0"},{nullptr,nullptr}};
-    HRESULT hr=compile(source,bytes,nullptr,sample_bytes ? macros:nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors);
-    if(FAILED(hr) && errors)std::fprintf(stderr,"xone-era: layout shader: %.2048s\n",static_cast<const char*>(errors->GetBufferPointer()));
-    if(FAILED(hr))return hr;
-    D3D12_ROOT_PARAMETER parameters[4]{};
-    for(UINT i=0;i<2;++i){parameters[i].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;parameters[i].Descriptor.ShaderRegister=i;}
-    parameters[2].ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;parameters[2].Descriptor.ShaderRegister=0;
-    parameters[3].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;parameters[3].Constants={0,0,constants};
-    const D3D12_ROOT_SIGNATURE_DESC root{4,parameters,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
-    hr=D3D12SerializeRootSignature(&root,D3D_ROOT_SIGNATURE_VERSION_1,&serialized,nullptr);
-    if(SUCCEEDED(hr))hr=device->CreateRootSignature(0,serialized->GetBufferPointer(),serialized->GetBufferSize(),IID_PPV_ARGS(&root_));
-    if(SUCCEEDED(hr)){D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};desc.pRootSignature=root_.Get();desc.CS={code->GetBufferPointer(),code->GetBufferSize()};hr=device->CreateComputePipelineState(&desc,IID_PPV_ARGS(&pipeline_));}
+    // Only the finite built-in transport programs enter here; bytecode is independent of texture/device lifetime.
+    struct ProgramCode {std::vector<BYTE> shader,root;};
+    using Key=std::tuple<std::string,UINT,UINT,bool>;
+    static std::mutex mutex;
+    static std::map<Key,ProgramCode> programs;
+    static std::map<std::pair<ID3D12Device*,Key>,std::weak_ptr<TextureLayoutProgram>> native_programs;
+    Key key{std::string(source,bytes),constants,sample_bytes,depth_stencil};
+    std::unique_lock lock(mutex);
+    const auto native_key=std::make_pair(device,key);
+    if(const auto cached=native_programs.find(native_key);cached!=native_programs.end())
+        if(auto retained=cached->second.lock()){program_=std::move(retained);return S_OK;}
+    auto found=programs.find(key);
+    if(found==programs.end()) {
+        struct Compiler{HMODULE value=LoadLibraryExW(L"d3dcompiler_47.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);~Compiler(){if(value)FreeLibrary(value);}}compiler;
+        if(!compiler.value)return HRESULT_FROM_WIN32(GetLastError());
+        const auto compile=reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(compiler.value,"D3DCompile"));
+        if(!compile)return E_NOINTERFACE;
+        Microsoft::WRL::ComPtr<ID3DBlob> code,errors,serialized;
+        const D3D_SHADER_MACRO macros[]{{"SAMPLE_BYTES",sample_bytes==1 ? "1":sample_bytes==4 ? "4":"8"},{"DEPTH_STENCIL",depth_stencil ? "1":"0"},{nullptr,nullptr}};
+        HRESULT hr=compile(source,bytes,nullptr,sample_bytes ? macros:nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors);
+        if(FAILED(hr) && errors)std::fprintf(stderr,"xone-era: layout shader: %.2048s\n",static_cast<const char*>(errors->GetBufferPointer()));
+        if(FAILED(hr))return hr;
+        D3D12_ROOT_PARAMETER parameters[4]{};
+        for(UINT i=0;i<2;++i){parameters[i].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;parameters[i].Descriptor.ShaderRegister=i;}
+        parameters[2].ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;parameters[2].Descriptor.ShaderRegister=0;
+        parameters[3].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;parameters[3].Constants={0,0,constants};
+        const D3D12_ROOT_SIGNATURE_DESC root{4,parameters,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        hr=D3D12SerializeRootSignature(&root,D3D_ROOT_SIGNATURE_VERSION_1,&serialized,nullptr);
+        if(FAILED(hr))return hr;
+        ProgramCode program;
+        const auto* shader=static_cast<const BYTE*>(code->GetBufferPointer());
+        const auto* signature=static_cast<const BYTE*>(serialized->GetBufferPointer());
+        program.shader.assign(shader,shader+code->GetBufferSize());program.root.assign(signature,signature+serialized->GetBufferSize());
+        found=programs.emplace(std::move(key),std::move(program)).first;
+    }
+    const auto& program=found->second;
+    auto native=std::make_shared<TextureLayoutProgram>();
+    HRESULT hr=device->CreateRootSignature(0,program.root.data(),program.root.size(),IID_PPV_ARGS(&native->root));
+    if(SUCCEEDED(hr)){D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};desc.pRootSignature=native->root.Get();desc.CS={program.shader.data(),program.shader.size()};hr=device->CreateComputePipelineState(&desc,IID_PPV_ARGS(&native->pipeline));}
+    if(SUCCEEDED(hr)) {
+        // Weak entries cannot retain a device or outlive the transfers' normal GPU-fence ownership.
+        std::erase_if(native_programs,[](const auto& entry){return entry.second.expired();});
+        native_programs.insert_or_assign(native_key,native);program_=std::move(native);
+    }
     return hr;
 }
 HRESULT TextureLayoutTransfer::initialize_samples(ID3D12Device* device,const TitleTextureSampleOffsets& offsets,UINT width,UINT height,
@@ -257,7 +306,7 @@ void TextureLayoutTransfer::detile_samples(ID3D12GraphicsCommandList* list,ID3D1
     list->CopyBufferRegion(tiled_.Get(),0,upload_.Get(),0,tiled_bytes_);
     layout_transition(list,tiled_.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     layout_transition(list,linear_.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    list->SetPipelineState(pipeline_.Get());list->SetComputeRootSignature(root_.Get());
+    list->SetPipelineState(program_->pipeline.Get());list->SetComputeRootSignature(program_->root.Get());
     list->SetComputeRootShaderResourceView(0,offsets_->GetGPUVirtualAddress());list->SetComputeRootShaderResourceView(1,tiled_->GetGPUVirtualAddress());
     list->SetComputeRootUnorderedAccessView(2,linear_->GetGPUVirtualAddress());
     const UINT count=width_*height_*UINT(sample_footprints_.size());
@@ -285,7 +334,7 @@ void TextureLayoutTransfer::retile_samples(ID3D12GraphicsCommandList* list,ID3D1
     // Every marked byte is rewritten by the shader; only its exact complement needs the preimage.
     for(const auto& [offset,bytes]:padding_)list->CopyBufferRegion(tiled_.Get(),offset,upload_.Get(),offset,bytes);
     layout_transition(list,tiled_.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    list->SetPipelineState(pipeline_.Get());list->SetComputeRootSignature(root_.Get());
+    list->SetPipelineState(program_->pipeline.Get());list->SetComputeRootSignature(program_->root.Get());
     list->SetComputeRootShaderResourceView(0,offsets_->GetGPUVirtualAddress());list->SetComputeRootShaderResourceView(1,linear_->GetGPUVirtualAddress());
     list->SetComputeRootUnorderedAccessView(2,tiled_->GetGPUVirtualAddress());
     const UINT count=width_*height_*UINT(sample_footprints_.size());
@@ -298,7 +347,7 @@ void TextureLayoutTransfer::retile_samples(ID3D12GraphicsCommandList* list,ID3D1
     layout_transition(list,tiled_.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
 }
 HRESULT TextureLayoutTransfer::prepare(const void* canonical,bool full_overwrite) {
-    if(!canonical || !pipeline_)return E_INVALIDARG;
+    if(!canonical || !program_)return E_INVALIDARG;
     void* mapped=nullptr;const D3D12_RANGE no_read{0,0};const auto hr=upload_->Map(0,&no_read,&mapped);
     if(FAILED(hr))return hr;
     if(full_overwrite) {
@@ -308,7 +357,7 @@ HRESULT TextureLayoutTransfer::prepare(const void* canonical,bool full_overwrite
     upload_->Unmap(0,nullptr);tiled_imported_=false;return S_OK;
 }
 void TextureLayoutTransfer::dispatch(ID3D12GraphicsCommandList* list,bool into) const {
-    list->SetPipelineState(pipeline_.Get());list->SetComputeRootSignature(root_.Get());
+    list->SetPipelineState(program_->pipeline.Get());list->SetComputeRootSignature(program_->root.Get());
     list->SetComputeRootShaderResourceView(0,offsets_->GetGPUVirtualAddress());
     list->SetComputeRootShaderResourceView(1,(into?linear_:tiled_)->GetGPUVirtualAddress());
     list->SetComputeRootUnorderedAccessView(2,(into?tiled_:linear_)->GetGPUVirtualAddress());
@@ -362,22 +411,40 @@ static HRESULT graphics_pipeline(ID3D12Device* device, DXGI_FORMAT output_format
         const char* source, const D3D_SHADER_MACRO* macros,
         Microsoft::WRL::ComPtr<ID3D12RootSignature>& out_root, Microsoft::WRL::ComPtr<ID3D12PipelineState>& out_pipeline,
         bool depth_target = false, UINT srv_count = 1, UINT stencil_bit = UINT_MAX,
-        DXGI_FORMAT depth_format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT, bool overlay = false, UINT quality = 0) {
+        DXGI_FORMAT depth_format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT, bool overlay = false, UINT quality = 0) try {
     if (!device) return E_INVALIDARG;
-    struct CompilerModule {
-        HMODULE handle;
-        ~CompilerModule() { if (handle) FreeLibrary(handle); }
-    } library{LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)};
-    const HMODULE compiler = library.handle; // Keep blob vtables mapped through their final Release.
-    if (!compiler) return HRESULT_FROM_WIN32(GetLastError());
-    const auto compile = reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(compiler, "D3DCompile"));
-    Microsoft::WRL::ComPtr<ID3DBlob> vertex, pixel, serialized, errors;
-    HRESULT hr = compile ? compile(source, std::strlen(source), "era_display", macros, nullptr, "vs_main", "vs_5_0",
-        D3DCOMPILE_ENABLE_STRICTNESS, 0, &vertex, &errors) : E_NOINTERFACE;
-    if (SUCCEEDED(hr)) hr = compile(source, std::strlen(source), "era_display", macros, nullptr, "ps_main", "ps_5_0",
-        D3DCOMPILE_ENABLE_STRICTNESS, 0, &pixel, &errors);
-    if (FAILED(hr) && errors) std::fprintf(stderr, "xone-era: display shader: %.4096s\n", static_cast<const char*>(errors->GetBufferPointer()));
-    if (FAILED(hr)) return hr;
+    // Built-in display/MSAA programs vary by their complete source and ordered macro definitions.
+    static std::mutex mutex;
+    static std::map<std::string,std::array<std::vector<BYTE>,2>> programs;
+    std::string key(source);key.push_back('\0');
+    if(macros)for(auto* macro=macros;macro->Name;++macro) {
+        key+=macro->Name;key.push_back('\0');key.push_back(macro->Definition ? 1:0);
+        if(macro->Definition)key+=macro->Definition;key.push_back('\0');
+    }
+    std::unique_lock lock(mutex);auto found=programs.find(key);
+    if(found==programs.end()) {
+        struct CompilerModule {
+            HMODULE handle;
+            ~CompilerModule() { if (handle) FreeLibrary(handle); }
+        } library{LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)};
+        const HMODULE compiler = library.handle; // Keep blob vtables mapped through their final Release.
+        if (!compiler) return HRESULT_FROM_WIN32(GetLastError());
+        const auto compile = reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(compiler, "D3DCompile"));
+        Microsoft::WRL::ComPtr<ID3DBlob> vertex, pixel, errors;
+        HRESULT hr = compile ? compile(source, std::strlen(source), "era_display", macros, nullptr, "vs_main", "vs_5_0",
+            D3DCOMPILE_ENABLE_STRICTNESS, 0, &vertex, &errors) : E_NOINTERFACE;
+        if (SUCCEEDED(hr)) hr = compile(source, std::strlen(source), "era_display", macros, nullptr, "ps_main", "ps_5_0",
+            D3DCOMPILE_ENABLE_STRICTNESS, 0, &pixel, &errors);
+        if (FAILED(hr) && errors) std::fprintf(stderr, "xone-era: display shader: %.4096s\n", static_cast<const char*>(errors->GetBufferPointer()));
+        if (FAILED(hr)) return hr;
+        std::array<std::vector<BYTE>,2> program;
+        const auto* vertex_bytes=static_cast<const BYTE*>(vertex->GetBufferPointer());
+        const auto* pixel_bytes=static_cast<const BYTE*>(pixel->GetBufferPointer());
+        program[0].assign(vertex_bytes,vertex_bytes+vertex->GetBufferSize());program[1].assign(pixel_bytes,pixel_bytes+pixel->GetBufferSize());
+        found=programs.emplace(std::move(key),std::move(program)).first;
+    }
+    const auto& program=found->second;lock.unlock();
+    Microsoft::WRL::ComPtr<ID3DBlob> serialized;
     D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, srv_count, 0, 0, 0};
     D3D12_ROOT_PARAMETER parameters[2]{};
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -390,14 +457,14 @@ static HRESULT graphics_pipeline(ID3D12Device* device, DXGI_FORMAT output_format
     sampler.MaxAnisotropy = 1; sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
     sampler.MaxLOD = D3D12_FLOAT32_MAX; sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     const D3D12_ROOT_SIGNATURE_DESC signature{2, parameters, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-    hr = D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr);
+    HRESULT hr = D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr);
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
     if (SUCCEEDED(hr)) hr = device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(&root));
     if (FAILED(hr)) return hr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
     desc.pRootSignature = root.Get();
-    desc.VS = {vertex->GetBufferPointer(), vertex->GetBufferSize()};
-    desc.PS = {pixel->GetBufferPointer(), pixel->GetBufferSize()};
+    desc.VS = {program[0].data(), program[0].size()};
+    desc.PS = {program[1].data(), program[1].size()};
     auto& blend = desc.BlendState.RenderTarget[0];
     blend.SrcBlend = blend.SrcBlendAlpha = D3D12_BLEND_ONE;
     blend.DestBlend = blend.DestBlendAlpha = D3D12_BLEND_ZERO;
@@ -429,7 +496,7 @@ static HRESULT graphics_pipeline(ID3D12Device* device, DXGI_FORMAT output_format
     hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline));
     if (SUCCEEDED(hr)) { out_root = std::move(root); out_pipeline = std::move(pipeline); }
     return hr;
-}
+} catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
 
 static HRESULT fullscreen(ID3D12GraphicsCommandList* list, ID3D12RootSignature* root, ID3D12PipelineState* pipeline,
         ID3D12DescriptorHeap* source_heap,

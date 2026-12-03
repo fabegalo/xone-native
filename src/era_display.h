@@ -10,6 +10,7 @@
 
 namespace xboxone::era {
 struct TitleTextureSampleOffsets;
+struct TextureLayoutProgram;
 // Exact byte transport using verified offsets, not texture sampling or color math.
 // The caller supplies texture states and retains its normal submission fence.
 class TextureLayoutTransfer {
@@ -46,8 +47,7 @@ private:
     UINT sample_pitch_=0,htile_offset_=0,htile_words_=0,expanded_htile_=0;
     bool sample_depth_stencil_=true;
     std::vector<std::pair<SIZE_T,SIZE_T>> padding_;
-    Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;
+    std::shared_ptr<TextureLayoutProgram> program_;
     Microsoft::WRL::ComPtr<ID3D12Resource> offsets_,upload_,linear_,tiled_,readback_;
 };
 void set_graphics_diagnostics(bool enabled, bool warp = false);

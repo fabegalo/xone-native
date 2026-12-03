@@ -1001,6 +1001,7 @@ HRESULT STDMETHODCALLTYPE device_query(Device* self, REFIID riid, void** out) {
     }
     return query(self, riid, out, {iid_unknown, iid_graphics_unknown, iid_device, iid_device_x});
 }
+std::atomic<UINT64> graphics_calls{0},graphics_call_ticks{0},graphics_work_ticks{0};
 template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_batch=false) -> std::invoke_result_t<F> {
     using Result=std::invoke_result_t<F>;
     HRESULT failure=E_OUTOFMEMORY;
@@ -1011,7 +1012,13 @@ template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_
             if(!device->call_stream)device->call_stream=std::make_unique<GraphicsCallStream>([] {drain_title_gpu_batch();});
             stream=device->call_stream.get();
         }
-        return stream->invoke([&]() -> Result {if(!preserve_batch)drain_title_gpu_batch();return std::forward<F>(operation)();});
+        const bool measure=frame_timing() && !stream->on_worker();
+        if(measure)++graphics_calls;
+        OperationTiming caller(measure ? &graphics_call_ticks:nullptr);
+        return stream->invoke([&]() -> Result {
+            OperationTiming worker(measure ? &graphics_work_ticks:nullptr);
+            if(!preserve_batch)drain_title_gpu_batch();return std::forward<F>(operation)();
+        });
     } catch(const std::bad_alloc&) {
     } catch(const std::system_error& error) {
         std::fprintf(stderr,"xone-era: graphics worker failed: %s\n",error.what());failure=E_FAIL;
@@ -3801,6 +3808,8 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
                 double(value-self->timing_frame)*1000/timing_ms(now-self->timing_tick),interval);
             const auto& t=self->device->timing;
             std::fprintf(stderr,"xone-era: timing-executor replay=%.3f batch=%.3f retirement=%.3f ms (inclusive)\n",timing_ms(t.replay),timing_ms(t.batch),timing_ms(t.retirement));
+            std::fprintf(stderr,"xone-era: timing-stream calls=%llu producer=%.3f worker=%.3f ms (inclusive)\n",graphics_calls.exchange(0),
+                timing_ms(LONGLONG(graphics_call_ticks.exchange(0))),timing_ms(LONGLONG(graphics_work_ticks.exchange(0))));
             std::fprintf(stderr,"xone-era: timing-fast-bind packets=%llu aggregate_ms=%.3f\n",fast_binding_calls.exchange(0),timing_ms(LONGLONG(fast_binding_ticks.exchange(0))));
             std::fprintf(stderr,"xone-era: timing-host snapshots=%llu capture=%.3f release=%.3f dma=%.3f ms context_bytes=%zu\n",snapshot_calls.exchange(0),timing_ms(LONGLONG(snapshot_ticks.exchange(0))),timing_ms(LONGLONG(state_release_ticks.exchange(0))),timing_ms(LONGLONG(dma_ticks.exchange(0))),sizeof(Context));
             std::fprintf(stderr,"xone-era: timing-release lists=%.3f buffers=%.3f cached_states=%.3f ms (inclusive)\n",timing_ms(LONGLONG(list_release_ticks.exchange(0))),timing_ms(LONGLONG(buffer_release_ticks.exchange(0))),timing_ms(LONGLONG(cached_release_ticks.exchange(0))));

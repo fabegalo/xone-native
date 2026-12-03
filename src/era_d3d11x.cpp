@@ -225,7 +225,7 @@ HRESULT allocate_cpu_descriptor(ID3D12Device* d3d12,const std::shared_ptr<CpuDes
 } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
 // Constant window snapshots are carved from large mapped upload pages; a page is reused once no
 // retained submission references it (a committed resource per window cost ~0.1 ms per draw slot).
-struct ConstantPage {Microsoft::WRL::ComPtr<ID3D12Resource> resource;BYTE* mapped=nullptr;UINT64 used=0;};
+struct ConstantPage {Microsoft::WRL::ComPtr<ID3D12Resource> resource;BYTE* mapped=nullptr;UINT64 address=0,used=0;};
 struct ConstantWindow {std::shared_ptr<ConstantPage> page;UINT64 size=0;};
 struct GraphicsSubmission : GraphicsCommands {
     VisibleHeap resources,samplers;
@@ -3839,6 +3839,7 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
                 tmp_batch_request(34),double(tmp_batch_request(35))/1e6,tmp_batch_request(36),double(tmp_batch_request(37))/1e6,
                 tmp_batch_request(38),double(tmp_batch_request(39))/1e6);
             std::fprintf(stderr,"xone-era: timing-buffer-readback copies=%llu bytes=%llu\n",tmp_batch_request(40),tmp_batch_request(41));
+            std::fprintf(stderr,"xone-era: timing-buffer-transport gpu_copies=%llu bytes=%llu\n",tmp_batch_request(49),tmp_batch_request(50));
             std::fprintf(stderr,"xone-era: timing-texture-ingress lock=%.3f claim=%.3f track=%.3f wait=%.3f mirror=%.3f upload=%.3f ms calls=%llu\n",
                 double(tmp_batch_request(42))/1e6,double(tmp_batch_request(43))/1e6,double(tmp_batch_request(44))/1e6,
                 double(tmp_batch_request(45))/1e6,double(tmp_batch_request(46))/1e6,double(tmp_batch_request(47))/1e6,tmp_batch_request(48));
@@ -4514,7 +4515,8 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
             const D3D12_RANGE empty{};void* mapped=nullptr;
             if(SUCCEEDED(hr))hr=page->resource->Map(0,&empty,&mapped);
             if(FAILED(hr))return hr;
-            page->mapped=static_cast<BYTE*>(mapped);pages.push_back(std::move(page));
+            page->mapped=static_cast<BYTE*>(mapped);page->address=page->resource->GetGPUVirtualAddress();
+            pages.push_back(std::move(page));
         }
     }
     auto page=pages.back();const UINT64 at=page->used;page->used+=aligned;
@@ -4534,7 +4536,7 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
     }
     if(FAILED(hr))return hr;
     if(did_copy)*did_copy=true;
-    out={page->resource->GetGPUVirtualAddress()+at,UINT(aligned)};
+    out={page->address+at,UINT(aligned)};
     if(use_batch_cache)self->draw_batch->constant_cache.emplace(key,Context::DrawBatch::CachedConstant{out,page});
     if(draw_cache)draw_cache->emplace_back(key,out);
     windows.push_back({std::move(page),aligned});return S_OK;
@@ -8250,6 +8252,7 @@ struct XgTextureContext {
     UINT width = 0, height = 0, mips = 0, arrays = 0, block = 0, bytes_per_block = 0, samples = 1;
     SIZE_T bytes = 0;
     bool modern = false, volume = false;
+    std::array<UINT,15> descriptor{};
     // Per-subresource byte offsets from the original texel-address getter,
     // verified once against the original copy; empty means use XG copy.
     std::mutex offsets_mutex;
@@ -8267,6 +8270,52 @@ struct XgTextureContext {
         if (computer) reinterpret_cast<ULONG (*)(void*)>((*static_cast<void***>(computer))[1])(computer);
     }
 };
+// Pure address metadata: the pinned XG revision and complete creator descriptor
+// determine the mapping. No texture bytes, GPU objects or ownership survive here.
+using XgOffsetsKey=std::tuple<bool,std::array<UINT,15>,UINT,SIZE_T>;
+struct XgOffsetsEntry { std::vector<UINT32> values; UINT64 used=0; };
+std::mutex xg_offsets_cache_mutex;
+std::map<XgOffsetsKey,XgOffsetsEntry> xg_offsets_cache;
+SIZE_T xg_offsets_cache_bytes=0;
+UINT64 xg_offsets_cache_clock=0;
+bool restore_xg_offsets(XgTextureContext& context,UINT subresource) try {
+    if(context.volume || context.samples!=1 || context.block!=1 || context.htile.bytes)return false;
+    std::vector<UINT32> values;
+    {
+        std::lock_guard lock(xg_offsets_cache_mutex);
+        auto found=xg_offsets_cache.find({context.modern,context.descriptor,subresource,context.bytes});
+        if(found==xg_offsets_cache.end())return false;
+        values=found->second.values;
+        found->second.used=++xg_offsets_cache_clock;
+    }
+    if(context.offsets_state.empty()) {
+        std::vector<std::vector<UINT32>> offsets(SIZE_T(context.mips)*context.arrays);
+        std::vector<unsigned char> states(offsets.size(),0);
+        offsets[subresource]=std::move(values);states[subresource]=2;
+        context.offsets.swap(offsets);context.offsets_state.swap(states);
+    } else {
+        context.offsets[subresource]=std::move(values);context.offsets_state[subresource]=2;
+    }
+    return true;
+} catch(const std::bad_alloc&) { return false; }
+void remember_xg_offsets(const XgTextureContext& context,UINT subresource) try {
+    constexpr SIZE_T budget=64u*1024*1024;
+    if(context.volume || context.samples!=1 || context.block!=1 || context.htile.bytes)return;
+    const auto& values=context.offsets[subresource];
+    const SIZE_T bytes=values.size()*sizeof(UINT32);
+    if(!bytes || bytes>budget)return;
+    const XgOffsetsKey key{context.modern,context.descriptor,subresource,context.bytes};
+    std::lock_guard lock(xg_offsets_cache_mutex);
+    if(xg_offsets_cache.contains(key))return;
+    XgOffsetsEntry entry{values,++xg_offsets_cache_clock};
+    while(!xg_offsets_cache.empty() && (xg_offsets_cache_bytes+bytes>budget || xg_offsets_cache.size()>=128)) {
+        auto oldest=std::min_element(xg_offsets_cache.begin(),xg_offsets_cache.end(),
+            [](const auto& a,const auto& b){return a.second.used<b.second.used;});
+        xg_offsets_cache_bytes-=oldest->second.values.size()*sizeof(UINT32);
+        xg_offsets_cache.erase(oldest);
+    }
+    xg_offsets_cache.emplace(key,std::move(entry));xg_offsets_cache_bytes+=bytes;
+} catch(const std::bad_alloc&) {}
 HRESULT xg_subresource_range(void* opaque,UINT subresource,TitleTextureRange* out) try {
     auto* context=static_cast<XgTextureContext*>(opaque);
     if(!context || !out || subresource>=context->mips*context->arrays)return E_INVALIDARG;
@@ -8543,10 +8592,12 @@ HRESULT copy_xg_texture(void* opaque, bool into_tiled, void* linear, void* tiled
         std::lock_guard lock(context->offsets_mutex);
         try {
             if (context->offsets_state.empty()) {
-                context->offsets_state.assign(SIZE_T(context->mips) * context->arrays, 0);
-                context->offsets.resize(context->offsets_state.size());
+                std::vector<std::vector<UINT32>> offsets(SIZE_T(context->mips)*context->arrays);
+                std::vector<unsigned char> states(offsets.size(),0);
+                context->offsets.swap(offsets);context->offsets_state.swap(states);
             }
             auto& state = context->offsets_state[subresource];
+            if(state<2)restore_xg_offsets(*context,subresource);
             if (state == 1) {
                 // Second use: derive offsets, then prove them against the original copy.
                 using Address = UINT64 (*)(void*, UINT, UINT, UINT64, UINT, UINT, UINT);
@@ -8570,6 +8621,7 @@ HRESULT copy_xg_texture(void* opaque, bool into_tiled, void* linear, void* tiled
                 }
                 if (valid) context->offsets[subresource] = std::move(offsets);
                 state = valid ? 2 : 3;
+                if(valid)remember_xg_offsets(*context,subresource);
                 if (!valid && graphics_diagnostics.load())
                     std::fprintf(stderr, "xone-era: XG offset table refused for subresource %u; using original copy\n", subresource);
             } else if (state == 0) state = 1;
@@ -8650,6 +8702,7 @@ HRESULT verified_xg_offsets(void* opaque,const UINT32** values,std::size_t* coun
     if(!context || context->volume || context->block!=1 || (context->bytes_per_block!=1 && context->bytes_per_block!=4) || context->samples!=1 ||
         context->mips!=1 || context->arrays!=1 || context->htile.bytes)return S_FALSE;
     std::lock_guard lock(context->offsets_mutex);
+    if(context->offsets_state.empty() || context->offsets_state[0]<2)restore_xg_offsets(*context,0);
     if(context->offsets_state.empty() || context->offsets_state[0]!=2)return S_FALSE;
     *values=context->offsets[0].data();*count=context->offsets[0].size();return S_OK;
 }
@@ -8765,6 +8818,7 @@ static HRESULT create_xg_texture_layout_impl(UINT width, UINT height, UINT depth
         HRESULT hr = create(desc.data(), &context->computer);
         if (FAILED(hr)) return hr;
         if (!context->computer) return E_UNEXPECTED;
+        context->descriptor=desc;
         const SIZE_T layout_bytes = context->modern ? 0x1740 : 0xd40;
         std::vector<std::uint8_t> layout_storage(layout_bytes + 16,0x5a);
         auto* layout = layout_storage.data();

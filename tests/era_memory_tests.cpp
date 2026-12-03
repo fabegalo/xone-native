@@ -658,6 +658,108 @@ int main(int argc, char** argv) {
     check(SUCCEEDED(hr) && static_cast<unsigned char*>(mapped)[0] == 0x41 &&
           static_cast<unsigned char*>(mapped)[63] == 0x41, "GPU reads original subcommit bytes");
     if (SUCCEEDED(hr)) readback->Unmap(0, nullptr);
+    {
+        TitleGpuResource output,reader;
+        D3D12_FEATURE_DATA_EXISTING_HEAPS heap_support{};
+        const bool imported=SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_EXISTING_HEAPS,&heap_support,sizeof heap_support)) && heap_support.Supported;
+        ComPtr<ID3D12Fence> publication_fence;
+        if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&publication_fence))))return 1;
+        auto* target=neighbor+16;
+        std::memset(neighbor,0x5b,128);
+        check(acquire_title_gpu_buffer(target,64,device.Get(),output,D3D12_RESOURCE_FLAG_NONE,true)==S_OK,
+            "aligned DDR output retains its parent registry range");
+        if(!output.resource || acquire_title_gpu_buffer(target,128,device.Get(),reader,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+        const auto observe=[&](TitleGpuResource& image,const BYTE* expected,UINT64* uploaded=nullptr) {
+            if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
+                begin_title_gpu_buffer(image,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true,queue.Get(),true,uploaded)!=S_OK)return false;
+            list->CopyBufferRegion(readback.Get(),0,image.resource,0,64);
+            if(end_title_gpu_buffer(image,list.Get())!=S_OK || FAILED(list->Close()))return false;
+            queue->ExecuteCommandLists(1,lists);const UINT64 next=publication_fence->GetCompletedValue()+1;
+            HANDLE ready=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!ready)return false;
+            HRESULT copied=queue->Signal(publication_fence.Get(),next);
+            if(SUCCEEDED(copied))copied=publication_fence->SetEventOnCompletion(next,ready);
+            const bool done=SUCCEEDED(copied) && WaitForSingleObject(ready,3000)==WAIT_OBJECT_0;CloseHandle(ready);
+            if(!done || complete_title_gpu_resource(image,publication_fence.Get(),next)!=S_OK)return false;
+            void* bytes=nullptr;const D3D12_RANGE range{0,64};
+            if(FAILED(readback->Map(0,&range,&bytes)))return false;
+            const bool exact=!std::memcmp(bytes,expected,64);readback->Unmap(0,nullptr);return exact;
+        };
+        std::array<BYTE,64> initial;initial.fill(0x5b);
+        if(!observe(reader,initial.data()))return 1;
+        MEMORY_BASIC_INFORMATION watched{};
+        check(VirtualQuery(target,&watched,sizeof watched) && watched.Protect==PAGE_READONLY,
+            "the overlapping DDR input arms real CPU write tracking before GPU publication");
+        for(UINT iteration=0;iteration<3;++iteration) {
+            if(iteration==2) {
+                check(virtual_free(neighbor,65536,MEM_DECOMMIT)!=FALSE,
+                    "completed DDR transport permits decommit while the aligned logical owner remains");
+                check(virtual_allocate(neighbor,65536,0x30001000,0x10004)==neighbor && neighbor[0]==0,
+                    "DDR transport recommit obtains fresh canonical backing");
+                std::memset(neighbor,0x5b,128);
+            }
+            if(iteration==1)target[8]=0x3c;
+            std::array<BYTE,64> before{};std::memcpy(before.data(),target,before.size());
+            auto expected=before;const UINT offset=iteration==1 ? 20:4;
+            std::fill(expected.begin()+offset,expected.begin()+offset+12,0xa7);
+            if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
+                begin_title_gpu_buffer(output,list.Get(),D3D12_RESOURCE_STATE_COPY_DEST)!=S_OK)return 1;
+            list->CopyBufferRegion(output.resource,offset,upload.Get(),0,12);
+            if(end_title_gpu_buffer(output,list.Get())!=S_OK || FAILED(list->Close()))return 1;
+            const UINT64 next=publication_fence->GetCompletedValue()+1;
+            check(complete_title_gpu_resource(output,publication_fence.Get(),next)==E_PENDING && !std::memcmp(target,before.data(),before.size()),
+                "DDR publication requires the real submission fence and preserves the canonical preimage");
+            check(!virtual_free(neighbor,65536,MEM_DECOMMIT) && GetLastError()==ERROR_BUSY,
+                "DDR backing cannot decommit during its active GPU interval");
+            queue->ExecuteCommandLists(1,lists);
+            HANDLE ready=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!ready)return 1;
+            hr=queue->Signal(publication_fence.Get(),next);if(SUCCEEDED(hr))hr=publication_fence->SetEventOnCompletion(next,ready);
+            const bool completed=SUCCEEDED(hr) && WaitForSingleObject(ready,3000)==WAIT_OBJECT_0;CloseHandle(ready);
+            if(!completed)return 1;
+            check(!std::memcmp(target,before.data(),before.size()),
+                "retired GPU rendering does not publish DDR bytes before the existing completion boundary");
+            check(complete_title_gpu_resource(output,publication_fence.Get(),next)==S_OK && !std::memcmp(target,expected.data(),expected.size()) &&
+                target[-1]==0x5b && target[64]==0x5b && neighbor[0]==0x5b,
+                "DDR GPU transport preserves partial writes, CPU edits and neighboring guards across reuse and recommit");
+            if(iteration==1){target[48]=0x6d;expected[48]=0x6d;}
+            UINT64 uploaded=UINT64_MAX;
+            check(observe(output,expected.data(),&uploaded) && (!imported || uploaded==(iteration==1 ? 64u:0u)),
+                "a DDR GPU-written image reuses unchanged native bytes and uploads a CPU edit before its first read");
+            check(observe(reader,expected.data()),
+                "GPU publication invalidates an overlapping cached input even though GPU writes do not cause CPU write faults");
+        }
+        if(release_title_gpu_resource(reader,publication_fence.Get(),publication_fence->GetCompletedValue())!=S_OK)return 1;
+        if(release_title_gpu_resource(output,publication_fence.Get(),publication_fence->GetCompletedValue())!=S_OK)return 1;
+        TitleGpuResource raw;
+        check(acquire_title_gpu_buffer(target,64,device.Get(),raw,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)==S_OK,
+            "an internal transport heap does not freeze the first guest raw binding's UAV capabilities");
+        if(!raw.resource || release_title_gpu_resource(raw,publication_fence.Get(),publication_fence->GetCompletedValue())!=S_OK)return 1;
+    }
+    {
+        constexpr UINT64 graphics_attributes=0x64804000;
+        auto* storage=static_cast<BYTE*>(allocate(65536,graphics_attributes));if(!storage)return 1;
+        std::memset(storage,0x39,128);TitleGpuResource pending;
+        ComPtr<ID3D12Fence> retired;
+        if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&retired))) ||
+            acquire_title_gpu_buffer(storage+16,64,device.Get(),pending,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK ||
+            FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
+            begin_title_gpu_buffer(pending,list.Get(),D3D12_RESOURCE_STATE_COPY_DEST)!=S_OK)return 1;
+        list->CopyBufferRegion(pending.resource,4,upload.Get(),0,12);
+        if(end_title_gpu_buffer(pending,list.Get())!=S_OK || FAILED(list->Close()))return 1;
+        release(storage,graphics_attributes);
+        TitleGpuResource denied;
+        check(FAILED(acquire_title_gpu_buffer(storage+16,64,device.Get(),denied,D3D12_RESOURCE_FLAG_NONE,true)),
+            "a retiring DDR allocation refuses new bindings while preserving its active owner");
+        queue->ExecuteCommandLists(1,lists);HANDLE ready=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!ready)return 1;
+        hr=queue->Signal(retired.Get(),1);if(SUCCEEDED(hr))hr=retired->SetEventOnCompletion(1,ready);
+        const bool done=SUCCEEDED(hr) && WaitForSingleObject(ready,3000)==WAIT_OBJECT_0;CloseHandle(ready);if(!done)return 1;
+        const auto published=complete_title_gpu_resource(pending,retired.Get(),1);
+        check(published==S_OK && storage[20]==0xa7 && storage[31]==0xa7 && storage[19]==0x39 && storage[32]==0x39,
+            "DDR publication completes a deferred free without rebinding or losing neighboring bytes");
+        if(FAILED(published) || release_title_gpu_resource(pending,retired.Get(),1)!=S_OK)return 1;
+        MEMORY_BASIC_INFORMATION gone{};
+        check(VirtualQuery(storage,&gone,sizeof gone) && gone.State==MEM_FREE,
+            "the final DDR GPU owner releases its deferred canonical allocation exactly once");
+    }
     check(virtual_free(chunk, 65536, MEM_DECOMMIT), "completed GPU span decommits");
     check(status().used == initial_used + (32u << 20) + 65536, "DDR decommit returns only its physical commitment");
     VirtualQuery(chunk, &info, sizeof info);
@@ -1477,6 +1579,41 @@ int main(int argc, char** argv) {
     linear_layout.resource_desc.DepthOrArraySize = 1; linear_layout.resource_desc.MipLevels = 3;
     linear_layout.resource_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; linear_layout.resource_desc.SampleDesc.Count = 1;
     check(texture_fixture(linear_layout, 1, 4, 7, linear_context.get()), "owned linear texture fixture completes");
+    if(original_xg) {
+        const auto recreated_layout=[&]() -> bool {
+            constexpr UINT width=37,height=19,pitch=width*4;
+            const UINT binds=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
+            TitleTextureLayout first;
+            if(FAILED(create_xg_texture_layout(width,height,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,UINT_MAX,first,binds)))return false;
+            const UINT32* offsets=nullptr;SIZE_T count=0;
+            check(first.offsets(first.context.get(),&offsets,&count)==S_FALSE,
+                "an unseen descriptor still requires original XG address verification");
+            std::vector<BYTE> tiled(first.bytes,0x5a),pixels(pitch*height),actual(pixels.size());
+            for(SIZE_T i=0;i<pixels.size();++i)pixels[i]=BYTE(i*37+11);
+            if(FAILED(first.copy(first.context.get(),true,pixels.data(),tiled.data(),0,pitch,UINT(pixels.size()),nullptr)) ||
+                FAILED(first.copy(first.context.get(),false,actual.data(),tiled.data(),0,pitch,UINT(pixels.size()),nullptr)) ||
+                actual!=pixels || first.offsets(first.context.get(),&offsets,&count)!=S_OK)return false;
+            const std::vector<UINT32> expected(offsets,offsets+count);
+            first.context.reset();
+            TitleTextureLayout second,different;
+            if(FAILED(create_xg_texture_layout(width,height,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,UINT_MAX,second,binds)))return false;
+            check(second.offsets(second.context.get(),&offsets,&count)==S_OK && count==expected.size() &&
+                std::equal(expected.begin(),expected.end(),offsets),
+                "recreated identical descriptor reuses original-verified addresses before its first pixel copy");
+            for(auto& pixel:pixels)pixel^=0xa7;
+            if(FAILED(second.copy(second.context.get(),true,pixels.data(),tiled.data(),0,pitch,UINT(pixels.size()),nullptr)) ||
+                FAILED(second.copy(second.context.get(),false,actual.data(),tiled.data(),0,pitch,UINT(pixels.size()),nullptr)) ||
+                actual!=pixels)return false;
+            if(FAILED(create_xg_texture_layout(height,width,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,UINT_MAX,different,binds)))return false;
+            check(different.offsets(different.context.get(),&offsets,&count)==S_FALSE,
+                "equal texel counts with different dimensions do not share verified addresses");
+            if(FAILED(create_xg_texture_layout(width,height,1,1,DXGI_FORMAT_R10G10B10A2_UNORM,UINT_MAX,different,binds)))return false;
+            check(different.offsets(different.context.get(),&offsets,&count)==S_FALSE,
+                "equal byte counts with different formats do not share verified addresses");
+            return true;
+        };
+        check(recreated_layout(),"immutable XG mapping reuse preserves fresh pixels after the original context is destroyed");
+    }
     if (original_xg && bgra_only) {
         TitleTextureLayout layout;
         hr = create_xg_texture_layout(32,16,1,1,DXGI_FORMAT_B8G8R8A8_UNORM,UINT_MAX,layout,

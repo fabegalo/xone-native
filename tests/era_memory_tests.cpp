@@ -3154,5 +3154,66 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             "stencil scatter preserves partial words and intervening depth words");
         transfer.readback()->Unmap(0,nullptr);
     }
+    if(!bgra_only) {
+        // Open-buffer batch token: clean reads skip dirty scans and stay valid until CPU write or release_dirty_pages.
+        constexpr SIZE_T bytes=16384;
+        auto* region=static_cast<BYTE*>(virtual_allocate(nullptr,65536,0x30002000,PAGE_READWRITE));
+        if(!region || virtual_allocate(region,65536,0x30001000,PAGE_READWRITE)!=region)return 1;
+        std::memset(region,0x42,bytes);
+        TitleGpuResource buf;
+        if(acquire_title_gpu_buffer(region,bytes,device.Get(),buf,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+        UINT64 uploaded=0;TitleGpuBufferToken token;
+        if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)))return 1;
+        check(begin_title_gpu_buffer(buf,list.Get(),D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,true,queue.Get(),true,&uploaded,&token)==S_OK &&
+            uploaded==bytes && token.can_stay_open && token.unchanged(),
+            "tracked read-only buffer returns a valid open-batch token after initial upload");
+        if(end_title_gpu_buffer(buf,list.Get())!=S_OK || FAILED(list->Close()))return 1;
+        std::shared_ptr<void> lease;
+        TitleGpuResource* resources[]{&buf};
+        if(prepare_title_gpu_submission(resources,lease)!=S_OK)return 1;
+        queue->ExecuteCommandLists(1,lists);
+        const UINT64 first_fence=fence->GetCompletedValue()+1;
+        if(FAILED(queue->Signal(fence.Get(),first_fence)) || publish_title_gpu_submission(lease,queue.Get(),fence.Get(),first_fence)!=S_OK)return 1;
+        // Wait for fence before reusing allocator.
+        HANDLE done=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!done)return 1;
+        const bool ok1=SUCCEEDED(fence->SetEventOnCompletion(first_fence,done)) && WaitForSingleObject(done,3000)==WAIT_OBJECT_0;
+        if(!ok1){CloseHandle(done);return 1;}
+        // Second clean begin: zero bytes uploaded, token stays unchanged.
+        TitleGpuBufferToken token2;uploaded=UINT64_MAX;
+        if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)))return 1;
+        check(begin_title_gpu_buffer(buf,list.Get(),D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,true,queue.Get(),true,&uploaded,&token2)==S_OK &&
+            uploaded==0 && token2.can_stay_open && token2.unchanged(),
+            "clean read-only buffer skips dirty upload via O(1) generation fast path");
+        // CPU write immediately invalidates the open token without taking any GPU lock.
+        region[8192]=0x77;
+        check(!token2.unchanged(),"CPU write fault immediately invalidates the open-buffer batch token");
+        if(end_title_gpu_buffer(buf,list.Get())!=S_OK || FAILED(list->Close()))return 1;
+        if(prepare_title_gpu_submission(resources,lease)!=S_OK)return 1;
+        queue->ExecuteCommandLists(1,lists);
+        const UINT64 second_fence=first_fence+1;
+        if(FAILED(queue->Signal(fence.Get(),second_fence)) || publish_title_gpu_submission(lease,queue.Get(),fence.Get(),second_fence)!=S_OK)return 1;
+        const bool ok2=SUCCEEDED(fence->SetEventOnCompletion(second_fence,done)) && WaitForSingleObject(done,3000)==WAIT_OBJECT_0;
+        if(!ok2){CloseHandle(done);return 1;}
+        // Next begin uploads only the single dirtied 4-KiB page (4096 bytes) and produces a fresh clean token.
+        TitleGpuBufferToken token3;uploaded=0;
+        if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)))return 1;
+        check(begin_title_gpu_buffer(buf,list.Get(),D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,true,queue.Get(),true,&uploaded,&token3)==S_OK &&
+            uploaded==4096 && token3.can_stay_open && token3.unchanged(),
+            "re-opened buffer uploads only the dirty 4-KiB page and refreshes its clean token");
+        // Kernel I/O preparation also invalidates the open token.
+        check(prepare_title_cpu_access(region+4096,16,true)==S_OK && !token3.unchanged(),
+            "prepare_title_cpu_access(write=true) invalidates the open-buffer batch token");
+        if(end_title_gpu_buffer(buf,list.Get())!=S_OK || FAILED(list->Close()))return 1;
+        if(prepare_title_gpu_submission(resources,lease)!=S_OK)return 1;
+        queue->ExecuteCommandLists(1,lists);
+        const UINT64 third_fence=second_fence+1;
+        if(FAILED(queue->Signal(fence.Get(),third_fence)) || publish_title_gpu_submission(lease,queue.Get(),fence.Get(),third_fence)!=S_OK)return 1;
+        const bool ok3=SUCCEEDED(fence->SetEventOnCompletion(third_fence,done)) && WaitForSingleObject(done,3000)==WAIT_OBJECT_0;
+        CloseHandle(done);
+        if(!ok3)return 1;
+        lease.reset();
+        check(release_title_gpu_resource(buf,fence.Get(),third_fence)==S_OK && virtual_free(region,0,MEM_RELEASE),
+            "open-buffer token fixture releases cleanly");
+    }
     return failures ? 1 : 0;
 }

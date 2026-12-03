@@ -2734,6 +2734,7 @@ int main(int argc, char** argv) {
                                             draw(batch_producer,3,0);
                                         }
                                         if(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**)>(vt(batch_producer)[114])(batch_producer,FALSE,&batch_list)!=S_OK || !batch_list)return 1;
+                                        BYTE* batch_canonical=nullptr;std::memcpy(&batch_canonical,static_cast<BYTE*>(batch_constants)+48,sizeof batch_canonical);
                                         reinterpret_cast<Count>(vt(batch_producer)[2])(batch_producer);
                                         reinterpret_cast<Count>(vt(batch_constants)[2])(batch_constants);reinterpret_cast<Count>(vt(batch_shader)[2])(batch_shader);
                                         for(UINT pass=0;pass<2;++pass) {
@@ -2741,6 +2742,16 @@ int main(int argc, char** argv) {
                                             const auto copied=pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr);
                                             check(SUCCEEDED(copied) && [&]{for(SIZE_T i=0;i<linear.size();++i)if(linear[i]!=((i%32)&1 ? 191:64))return false;return true;}(),
                                                 "tracked target preserves 43 aligned and unaligned constant windows, out-of-window zero reads and immutable snapshots across batch boundaries and list reuse");
+                                        }
+                                        {
+                                            // Verify batch.constant_cache clears between ExecuteCommandList replays and picks up updated canonical bytes.
+                                            const FLOAT updated=.375f,original=.25f;
+                                            std::memcpy(batch_canonical+168*16,&updated,4);std::memcpy(batch_canonical+160*16,&updated,4);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,batch_list,FALSE);
+                                            const auto copied=pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr);
+                                            check(SUCCEEDED(copied) && [&]{for(SIZE_T i=0;i<linear.size();++i)if(linear[i]!=((i%32)&1 ? 191:96))return false;return true;}(),
+                                                "replay constant cache clears across ExecuteCommandList calls and refreshes mutated canonical constants");
+                                            std::memcpy(batch_canonical+168*16,&original,4);std::memcpy(batch_canonical+160*16,&original,4);
                                         }
                                         std::fill(linear.begin(),linear.end(),0);
                                         check(pixels.copy(pixels.context.get(),true,linear.data(),queued_base,0,32,512,nullptr)==S_OK,
@@ -2793,6 +2804,29 @@ int main(int argc, char** argv) {
                                         reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(structured_producer)[9])(structured_producer,0,1,&structured_view);
                                         draw(structured_producer,3,0);
                                         if(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**)>(vt(structured_producer)[114])(structured_producer,FALSE,&structured_list)!=S_OK || !structured_list)return 1;
+                                        {
+                                            // Verify open_buffers keeps tracked read-only buffers open across batched draws and invalidates immediately on a mid-batch CPU write.
+                                            bind_targets(context,1,&queued_view,nullptr);
+                                            static_cast<BYTE*>(context)[0x390]=1;
+                                            std::memcpy(static_cast<char*>(context)+0x170,&topology,sizeof topology);
+                                            std::memcpy(static_cast<char*>(context)+0x178,&empty_layout,sizeof empty_layout);
+                                            std::memcpy(static_cast<char*>(context)+0x180,&shaders[0],sizeof(void*));
+                                            std::memcpy(static_cast<char*>(context)+0x188,&structured_shader,sizeof structured_shader);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(context)[9])(context,0,1,&structured_view);
+                                            const D3D11_VIEWPORT left{0,0,16,16,0,1},right{16,0,16,16,0,1};
+                                            const FLOAT first_v=.25f,second_v=.75f;
+                                            std::memcpy(structured_canonical+28,&first_v,4);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(context)[44])(context,1,&left);
+                                            draw(context,3,0);
+                                            std::memcpy(structured_canonical+28,&second_v,4);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(context)[44])(context,1,&right);
+                                            draw(context,3,0);
+                                            check(pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr)==S_OK &&
+                                                [&]{for(SIZE_T i=0;i<linear.size();++i)if(linear[i]!=((i%32)<16 ? 64:191))return false;return true;}(),
+                                                "open_buffers invalidates a tracked read-only buffer mid-batch on CPU write and preserves both halves");
+                                            void* null_srv=nullptr;
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(context)[9])(context,0,1,&null_srv);
+                                        }
                                         for(auto* object:{structured_producer,structured_view,structured_buffer,structured_shader})reinterpret_cast<Count>(vt(object)[2])(object);
                                         for(UINT pass=0;pass<2;++pass) {
                                             const FLOAT value=pass ? .75f:.25f;std::memcpy(structured_canonical+28,&value,4);

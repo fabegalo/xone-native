@@ -102,7 +102,16 @@ HRESULT can_begin_title_gpu_resource(TitleGpuResource& resource,ID3D12GraphicsCo
 // it skips redundant writeback, but retains exclusion and fence retirement.
 // cache_input validates read-only native contents against bounded cached CPU bytes.
 // Reuse across submissions requires actual publication; GPU writes invalidate the proof.
-HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state,bool read_only=false,ID3D12CommandQueue* ordered_queue=nullptr,bool cache_input=true,UINT64* uploaded_bytes=nullptr);
+struct TitleGpuBufferToken {
+    std::shared_ptr<const void> owner;
+    const std::atomic<UINT64>* fault_seq = nullptr;
+    UINT64 clean_seq = 0;
+    bool can_stay_open = false;
+    bool unchanged() const {
+        return can_stay_open && (!fault_seq || fault_seq->load(std::memory_order_acquire) == clean_seq);
+    }
+};
+HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state,bool read_only=false,ID3D12CommandQueue* ordered_queue=nullptr,bool cache_input=true,UINT64* uploaded_bytes=nullptr,TitleGpuBufferToken* open_token=nullptr);
 HRESULT end_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandList* list);
 // discard_contents requires a full overwrite: every aspect/subresource for COPY_DEST/RESOLVE_DEST,
 // or every aspect of a single-subresource texture for render/depth clears.

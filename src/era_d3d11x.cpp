@@ -43,6 +43,7 @@
 #include "era_shader_translation.h"
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <thread>
 #include <timeapi.h>
 #pragma comment(lib,"winmm.lib")
@@ -243,6 +244,63 @@ struct ValueWrites {
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     UINT64 issued=0;
 };
+struct Shader;
+struct GraphicsRootKey {
+    std::array<UINT64,3> shaders{};
+    bool operator==(const GraphicsRootKey&) const=default;
+};
+struct GraphicsRootKeyHash {
+    SIZE_T operator()(const GraphicsRootKey& k) const noexcept {
+        UINT64 h=k.shaders[0]*0x9e3779b97f4a7c15ull;
+        h^=(k.shaders[1]+0x517cc1b727220a95ull)+(h<<6)+(h>>2);
+        h^=(k.shaders[2]+0x94d049bb133111ebull)+(h<<6)+(h>>2);
+        return SIZE_T(h^(h>>33));
+    }
+};
+struct PrecomputedShaderTable {
+    std::vector<UINT> slots;
+    std::vector<D3D12_DESCRIPTOR_RANGE> ranges;
+    std::vector<UINT> reflected_indices; // Index into Shader::bindings for SRV/UAV null views.
+};
+struct GraphicsRootEntry {
+    struct Table {
+        UINT stage=0,kind=0,offset=0;
+        const PrecomputedShaderTable* source=nullptr;
+    };
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+    UINT table_count=0,resources=0,samplers=0;
+    std::array<Table,12> tables{};
+};
+struct GraphicsPipelineKey {
+    std::array<UINT64,3> shaders{};
+    UINT64 input_layout=0,blend=0,raster=0,depth=0;
+    UINT sample_mask=0,sample_count=0,sample_quality=0;
+    UINT8 primitive=0,strip_cut=0,num_rtvs=0,dsv_flags=0;
+    DXGI_FORMAT dsv_format=DXGI_FORMAT_UNKNOWN;
+    std::array<DXGI_FORMAT,8> rtv_formats{};
+    bool operator==(const GraphicsPipelineKey&) const=default;
+};
+struct GraphicsPipelineKeyHash {
+    SIZE_T operator()(const GraphicsPipelineKey& k) const noexcept {
+        const auto* bytes=reinterpret_cast<const BYTE*>(&k);
+        UINT64 h=14695981039346656037ull;
+        for(SIZE_T i=0;i<sizeof(k);++i){h^=bytes[i];h*=1099511628211ull;}
+        return SIZE_T(h^(h>>33));
+    }
+};
+struct ConstantCacheKey {
+    Buffer* buffer=nullptr;
+    UINT64 first=0,bytes=0;
+    bool operator==(const ConstantCacheKey&) const=default;
+};
+struct ConstantCacheKeyHash {
+    SIZE_T operator()(const ConstantCacheKey& k) const noexcept {
+        UINT64 h=reinterpret_cast<std::uintptr_t>(k.buffer)*0x9e3779b97f4a7c15ull;
+        h^=(k.first+0x517cc1b727220a95ull)+(h<<6)+(h>>2);
+        h^=(k.bytes+0x94d049bb133111ebull)+(h<<6)+(h>>2);
+        return SIZE_T(h^(h>>33));
+    }
+};
 struct Device : GraphicsObject {
     ID3D12Device* d3d12 = nullptr;
     ID3D12CommandQueue* queue = nullptr;
@@ -254,12 +312,12 @@ struct Device : GraphicsObject {
     std::mutex ownership;
     std::recursive_mutex list_execution;
     std::unique_ptr<GraphicsCallStream> call_stream;
-    std::vector<GraphicsSubmission> submissions;
+    std::deque<GraphicsSubmission> submissions;
     std::shared_ptr<VisibleHeapPool> visible_heaps=std::make_shared<VisibleHeapPool>();
     std::array<std::shared_ptr<CpuDescriptorPool>,D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES> cpu_descriptors{
         std::make_shared<CpuDescriptorPool>(),std::make_shared<CpuDescriptorPool>(),std::make_shared<CpuDescriptorPool>(),std::make_shared<CpuDescriptorPool>()};
     std::shared_ptr<ValueWrites> value_writes; // Pending writes keep it alive past the device.
-    std::array<GraphicsCommands,64> idle_commands;
+    std::array<GraphicsCommands,128> idle_commands;
     SIZE_T idle_command_count=0;
     std::vector<std::shared_ptr<ConstantPage>> constant_pages; // Back is the carve page.
     bool suspended = false; // One gate for all contexts and presentation on this device.
@@ -280,7 +338,8 @@ struct Device : GraphicsObject {
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
     };
-    std::map<std::vector<BYTE>,GraphicsPipeline> graphics_pipelines; // Immutable state, shared by contexts on this device.
+    std::unordered_map<GraphicsPipelineKey,GraphicsPipeline,GraphicsPipelineKeyHash> graphics_pipelines; // Immutable state, shared by contexts on this device.
+    std::unordered_map<GraphicsRootKey,std::shared_ptr<GraphicsRootEntry>,GraphicsRootKeyHash> graphics_roots; // Precomputed root signature + tables by shader triple.
     std::map<std::vector<UINT>,Microsoft::WRL::ComPtr<ID3DBlob>> graphics_root_layouts; // Serialized by descriptor-table layout.
     struct ComputePipeline {
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
@@ -347,6 +406,13 @@ struct alignas(64) Context : GraphicsObject {
     // Binding words (from render_targets) a deferred list set since it began. Native deferred
     // command buffers replay set calls only, so unset registers keep the executing context's state.
     std::bitset<2048> deferred_set;
+    // Active non-null binding bitmasks so capture/inherit/clear touch only populated slots.
+    std::array<std::array<UINT64,2>,6> srv_bound_mask{};
+    std::array<UINT16,6> cb_bound_mask{};
+    UINT32 vb_bound_mask = 0;
+    UINT16 ps_sampler_mask = 0, vs_sampler_mask = 0, gs_sampler_mask = 0, cs_sampler_mask = 0;
+    UINT64 cs_uav_mask = 0;
+    UINT8 ps_uav_mask = 0, rtv_bound_mask = 0;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> command_allocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list;
     Microsoft::WRL::ComPtr<ID3D12Fence> submission_fence;
@@ -359,15 +425,45 @@ struct alignas(64) Context : GraphicsObject {
     struct DrawBatch {
         bool enabled=false,flushing=false;
         UINT draws=0;
-        UINT64 input_bytes=0; // At most 8 MiB of immutable input snapshots per native batch.
+        UINT64 input_bytes=0; // At most 32 MiB of immutable input snapshots per native batch.
         std::atomic<bool> requested{false};
         std::vector<TitleGpuResource*> resources;
+        std::unordered_set<TitleGpuResource*> resource_set;
         std::vector<Microsoft::WRL::ComPtr<IUnknown>> owners; // Public handles until registry publication owns the native images.
+        std::unordered_set<IUnknown*> owner_set;
         std::vector<GraphicsSubmission> bindings;
-        // Reference 1401bdb60 transitions only on a state change. Textures keep their state
-        // until a changed use or batch closure; UAV writes still end for their ordering barrier.
-        struct OpenTexture {TitleGpuResource* gpu;D3D12_RESOURCE_STATES state;UINT first_mip;};
-        std::vector<OpenTexture> open_textures;
+        // Reference 1401bdb60 transitions only on a state change. Textures and tracked read-only
+        // buffers keep their state until a changed use or batch closure; UAV writes still end for their ordering barrier.
+        struct OpenTexture {D3D12_RESOURCE_STATES state;UINT first_mip;};
+        std::unordered_map<TitleGpuResource*,OpenTexture> open_textures;
+        struct OpenBuffer {D3D12_RESOURCE_STATES state;TitleGpuBufferToken token;};
+        std::unordered_map<TitleGpuResource*,OpenBuffer> open_buffers;
+        // Per-replay-batch deduplication of copied constant windows (cleared on batch flush and list exit).
+        struct CachedConstant {D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};std::shared_ptr<ConstantPage> page;};
+        std::unordered_map<ConstantCacheKey,CachedConstant,ConstantCacheKeyHash> constant_cache;
+        // Cached D3D12 command-list state to skip redundant Set* calls within an open batch.
+        struct CommandState {
+            bool valid=false;
+            ID3D12PipelineState* pso=nullptr;
+            ID3D12RootSignature* root=nullptr;
+            ID3D12DescriptorHeap* heaps[2]{};
+            UINT heap_count=0;
+            UINT rtv_count=0;
+            std::array<D3D12_CPU_DESCRIPTOR_HANDLE,D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> rtvs{};
+            D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
+            bool has_dsv=false;
+            UINT vp_count=0;
+            std::array<D3D12_VIEWPORT,D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> vps{};
+            UINT scissor_count=0;
+            std::array<D3D12_RECT,D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> scissors{};
+            std::array<FLOAT,4> blend_factor{};
+            UINT stencil_ref=0;
+            D3D_PRIMITIVE_TOPOLOGY topology=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+            UINT vb_count=0;
+            std::array<D3D12_VERTEX_BUFFER_VIEW,D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vbs{};
+            bool has_ib=false;
+            D3D12_INDEX_BUFFER_VIEW ib{};
+        } cmd_state;
     };
     std::unique_ptr<DrawBatch> draw_batch;
     ~Context();
@@ -435,6 +531,9 @@ struct Shader : GraphicsObject {
     // D3D12 consumes the validated DXBC after reference compatibility rewrites.
     std::vector<std::uint8_t> code;
     std::vector<D3D11_SHADER_INPUT_BIND_DESC> bindings;
+    std::array<PrecomputedShaderTable,4> precomputed_tables;
+    bool bindings_valid = true;
+    D3D11_SHADER_INPUT_BIND_DESC invalid_binding{};
     // Never reused: names the immutable code in pipeline keys instead of the whole bytecode.
     UINT64 identity = [] {static std::atomic<UINT64> next{0};return ++next;}();
 };
@@ -445,12 +544,14 @@ struct InputLayout : GraphicsObject {
     std::vector<std::string> semantics;
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
     std::vector<std::uint8_t> signature;
+    UINT64 identity = [] {static std::atomic<UINT64> next{0};return ++next;}();
 };
 struct DepthState : GraphicsObject {
     Device* device = nullptr;
     void* private_data = nullptr;
     D3D12_DEPTH_STENCIL_DESC desc{};
     std::array<UINT32, 13> key{};
+    UINT64 identity = [] {static std::atomic<UINT64> next{0};return ++next;}();
 };
 static_assert(sizeof(D3D12_DEPTH_STENCIL_DESC) == 52);
 struct alignas(16) Sampler : GraphicsObject {
@@ -470,6 +571,7 @@ struct BlendState : GraphicsObject {
     D3D11_BLEND_DESC desc{};
     D3D12_BLEND_DESC host{};
     std::array<UINT32, 66> key{};
+    UINT64 identity = [] {static std::atomic<UINT64> next{0};return ++next;}();
 };
 static_assert(sizeof(D3D11_BLEND_DESC) == 264);
 struct RasterState : GraphicsObject {
@@ -478,6 +580,7 @@ struct RasterState : GraphicsObject {
     D3D11_RASTERIZER_DESC desc{};
     D3D12_RASTERIZER_DESC host{};
     std::array<UINT32, 10> key{};
+    UINT64 identity = [] {static std::atomic<UINT64> next{0};return ++next;}();
 };
 static_assert(sizeof(D3D11_RASTERIZER_DESC) == 40);
 // Reference 14057faa0: CreateQuery serves EVENT, TIMESTAMP and TIMESTAMP_DISJOINT from queue fences and D3D12 timestamps.
@@ -950,7 +1053,7 @@ void retire_graphics_submissions(Device* device,bool wait) {
                 WaitForSingleObject(event.Get(),5000)!=WAIT_OBJECT_0)default_trap("graphics stream retirement",0);
         }
         auto retired=std::move(device->submissions.front());
-        device->submissions.erase(device->submissions.begin());
+        device->submissions.pop_front();
         if(device->idle_command_count<device->idle_commands.size()) {
             auto& idle=device->idle_commands[device->idle_command_count++];
             idle.allocator=std::move(retired.allocator);idle.list=std::move(retired.list);
@@ -965,7 +1068,6 @@ void reuse_graphics_commands(Context* self) {
 }
 HRESULT prepare_graphics_submission(Context* self,std::span<TitleGpuResource* const> resources,ID3D12Fence* fence,GraphicsSubmission& retained) try {
     const auto hr=prepare_title_gpu_submission(resources,retained.memory);if(hr!=S_OK)return hr;
-    self->device->submissions.reserve(self->device->submissions.size()+1);
     retained.allocator=self->command_allocator;retained.list=self->command_list;retained.fence=fence;
     return S_OK;
 } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
@@ -982,11 +1084,14 @@ void finish_draw_batch(Context* self) {
     if(!self->draw_batch) {set_title_gpu_batch_drain(nullptr,nullptr);return;}
     auto& batch=*self->draw_batch;
     if(batch.flushing)return;
-    if(!batch.draws) {set_title_gpu_batch_drain(nullptr,nullptr);return;}
+    if(!batch.draws) {batch.constant_cache.clear();batch.cmd_state.valid=false;set_title_gpu_batch_drain(nullptr,nullptr);return;}
     batch.flushing=true;
-    for(const auto& open:batch.open_textures)
-        if(FAILED(end_title_gpu_texture(*open.gpu,self->command_list.Get())))default_trap("GPU batch texture end",58);
+    for(const auto& [gpu,open]:batch.open_textures)
+        if(FAILED(end_title_gpu_texture(*gpu,self->command_list.Get())))default_trap("GPU batch texture end",58);
     batch.open_textures.clear();
+    for(const auto& [gpu,open]:batch.open_buffers)
+        if(FAILED(end_title_gpu_buffer(*gpu,self->command_list.Get())))default_trap("GPU batch buffer end",58);
+    batch.open_buffers.clear();
     auto hr=self->command_list->Close();GraphicsSubmission retained;
     if(SUCCEEDED(hr))hr=prepare_graphics_submission(self,batch.resources,self->submission_fence.Get(),retained);
     if(hr!=S_OK)default_trap("GPU batch retention",58);
@@ -1003,7 +1108,8 @@ void finish_draw_batch(Context* self) {
     static std::atomic<UINT> observations{0};
     if(frame_timing() && batch.draws>1 && observations.fetch_add(1)<16)
         std::fprintf(stderr,"xone-era: GPU batch draws=%u resources=%zu fence=%llu\n",batch.draws,batch.resources.size(),value);
-    batch.resources.clear();batch.draws=0;batch.input_bytes=0;batch.requested=false;batch.owners.clear();batch.flushing=false;
+    batch.resources.clear();batch.resource_set.clear();batch.draws=0;batch.input_bytes=0;batch.requested=false;
+    batch.owners.clear();batch.owner_set.clear();batch.constant_cache.clear();batch.cmd_state.valid=false;batch.flushing=false;
     set_title_gpu_batch_drain(nullptr,nullptr);
 }
 ULONG STDMETHODCALLTYPE device_add_ref(Device* self) { return add_ref(self); }
@@ -1253,6 +1359,41 @@ HRESULT STDMETHODCALLTYPE device_create_shader(Device* self, const void* bytecod
         shader->vtable = shader_vtable().data();
         shader->flags = self->legacy ? 1 : 0; shader->refcount = self->legacy ? 0 : 1;
         shader->device = self; shader->stage = Stage;
+        if constexpr (Stage < 3) {
+            constexpr D3D12_DESCRIPTOR_RANGE_TYPE types[]{D3D12_DESCRIPTOR_RANGE_TYPE_CBV,D3D12_DESCRIPTOR_RANGE_TYPE_SRV,D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,D3D12_DESCRIPTOR_RANGE_TYPE_UAV};
+            UINT counts[4]{};
+            std::array<std::array<bool,D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT>,4> used{};
+            std::array<std::array<UINT,D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT>,4> indices{};
+            for(UINT bi=0;bi<shader->bindings.size();++bi) {
+                const auto& binding=shader->bindings[bi];
+                UINT kind=0,limit=D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
+                if(binding.Type==D3D_SIT_TEXTURE || binding.Type==D3D_SIT_STRUCTURED || binding.Type==D3D_SIT_BYTEADDRESS) {kind=1;limit=D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;}
+                else if(binding.Type==D3D_SIT_SAMPLER) {kind=2;limit=D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;}
+                else if(binding.Type==D3D_SIT_UAV_RWTYPED || binding.Type==D3D_SIT_UAV_RWSTRUCTURED || binding.Type==D3D_SIT_UAV_RWBYTEADDRESS ||
+                    binding.Type==D3D_SIT_UAV_APPEND_STRUCTURED || binding.Type==D3D_SIT_UAV_CONSUME_STRUCTURED || binding.Type==D3D_SIT_UAV_RWSTRUCTURED_WITH_COUNTER) {
+                    if constexpr(Stage==0) {kind=3;limit=D3D11_PS_CS_UAV_REGISTER_COUNT;}
+                    else {shader->bindings_valid=false;shader->invalid_binding=binding;break;}
+                } else if(binding.Type!=D3D_SIT_CBUFFER) {
+                    shader->bindings_valid=false;shader->invalid_binding=binding;break;
+                }
+                if(!binding.BindCount || binding.BindPoint>=limit || binding.BindCount>limit-binding.BindPoint) {
+                    shader->bindings_valid=false;shader->invalid_binding=binding;break;
+                }
+                counts[kind]=(std::max)(counts[kind],binding.BindPoint+binding.BindCount);
+                for(UINT slot=binding.BindPoint;slot<binding.BindPoint+binding.BindCount;++slot) {
+                    used[kind][slot]=true;indices[kind][slot]=bi;
+                }
+            }
+            if(shader->bindings_valid) for(UINT kind=0;kind<4;++kind) if(counts[kind]) {
+                auto& table=shader->precomputed_tables[kind];
+                for(UINT slot=0;slot<counts[kind];++slot) if(used[kind][slot]) {
+                    if(!table.ranges.empty() && table.ranges.back().BaseShaderRegister+table.ranges.back().NumDescriptors==slot) ++table.ranges.back().NumDescriptors;
+                    else table.ranges.push_back({types[kind],1,slot,0,UINT(table.slots.size())});
+                    table.slots.push_back(slot);
+                    table.reflected_indices.push_back(indices[kind][slot]);
+                }
+            }
+        }
         retain_device(self);
         *out = shader.release();
         return S_OK;
@@ -3961,27 +4102,69 @@ const std::array<const void*, vtable_slots>& legacy_device_vtable() {
     }();
     return table;
 }
+template<class Mask> void set_mask_bit(Mask& mask,UINT slot,bool non_null) {
+    const Mask bit=Mask{1}<<slot;
+    if(non_null)mask|=bit;else mask&=~bit;
+}
+void set_srv_mask_bit(std::array<UINT64,2>& mask,UINT slot,bool non_null) {
+    set_mask_bit(mask[slot>>6],slot&63,non_null);
+}
+template<class T,std::size_t N>
+void update_context_slot_mask(Context* self,const std::array<T*,N>& current,UINT slot,bool non_null) {
+    if constexpr(std::is_same_v<T,BufferView> && N==D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT) {
+        for(UINT s=0;s<self->shader_resources.size();++s)if(&current==&self->shader_resources[s]){set_srv_mask_bit(self->srv_bound_mask[s],slot,non_null);return;}
+    } else if constexpr(std::is_same_v<T,Buffer> && N==D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) {
+        for(UINT s=0;s<self->constants.size();++s)if(&current==&self->constants[s]){set_mask_bit(self->cb_bound_mask[s],slot,non_null);return;}
+    } else if constexpr(std::is_same_v<T,Buffer> && N==D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) {
+        if(&current==&self->vertex_buffers)set_mask_bit(self->vb_bound_mask,slot,non_null);
+    } else if constexpr(std::is_same_v<T,Sampler> && N==D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT) {
+        if(&current==&self->pixel_samplers)set_mask_bit(self->ps_sampler_mask,slot,non_null);
+        else if(&current==&self->vertex_samplers)set_mask_bit(self->vs_sampler_mask,slot,non_null);
+        else if(&current==&self->geometry_samplers)set_mask_bit(self->gs_sampler_mask,slot,non_null);
+        else if(&current==&self->compute_samplers)set_mask_bit(self->cs_sampler_mask,slot,non_null);
+    } else if constexpr(std::is_same_v<T,BufferView> && N==64) {
+        if(&current==&self->compute_uavs)set_mask_bit(self->cs_uav_mask,slot,non_null);
+    } else if constexpr(std::is_same_v<T,BufferView> && N==D3D11_PS_CS_UAV_REGISTER_COUNT) {
+        if(&current==&self->pixel_uavs)set_mask_bit(self->ps_uav_mask,slot,non_null);
+    }
+}
+template<class T,std::size_t N,class Mask,class Release>
+void release_masked_slots(std::array<T*,N>& slots,Mask& mask,Release release) {
+    for(Mask m=mask;m;m&=m-1) {
+        const UINT i=UINT(std::countr_zero(m));
+        if(slots[i]){release(slots[i]);slots[i]=nullptr;}
+    }
+    mask=0;
+}
 void clear_context_bindings(Context* self,bool preserve_layout=false) {
-    for (auto*& view:self->render_targets) { if (view) view_release(view); view=nullptr; }
+    release_masked_slots(self->render_targets,self->rtv_bound_mask,view_release);
     if (self->depth_target) view_release(self->depth_target); self->depth_target=nullptr;
     if (self->raster_state) raster_state_release(self->raster_state); self->raster_state=nullptr;
     if (self->depth_state) depth_state_release(self->depth_state); self->depth_state=nullptr;
     if (self->blend_state) blend_state_release(self->blend_state); self->blend_state=nullptr;
     for (auto*& shader:self->shaders) { if (shader) shader_release(shader); shader=nullptr; }
     if(self->compute_shader) shader_release(self->compute_shader);self->compute_shader=nullptr;
-    for(auto*& sampler:self->compute_samplers) {if(sampler) sampler_release(sampler);sampler=nullptr;}
-    for(auto*& view:self->compute_uavs) {if(view) view_release(view);view=nullptr;}
-    for(auto*& view:self->pixel_uavs) {if(view) view_release(view);view=nullptr;}
+    release_masked_slots(self->compute_samplers,self->cs_sampler_mask,sampler_release);
+    release_masked_slots(self->compute_uavs,self->cs_uav_mask,view_release);
+    release_masked_slots(self->pixel_uavs,self->ps_uav_mask,view_release);
     if (!preserve_layout) { if (self->input_layout) input_layout_release(self->input_layout); self->input_layout=nullptr; }
-    for (auto*& sampler:self->pixel_samplers) { if (sampler) sampler_release(sampler); sampler=nullptr; }
-    for (auto*& sampler:self->vertex_samplers) { if (sampler) sampler_release(sampler); sampler=nullptr; }
-    for (auto*& sampler:self->geometry_samplers) { if (sampler) sampler_release(sampler); sampler=nullptr; }
-    for (auto& stage:self->shader_resources) for (auto*& view:stage) { if (view) view_release(view); view=nullptr; }
+    release_masked_slots(self->pixel_samplers,self->ps_sampler_mask,sampler_release);
+    release_masked_slots(self->vertex_samplers,self->vs_sampler_mask,sampler_release);
+    release_masked_slots(self->geometry_samplers,self->gs_sampler_mask,sampler_release);
+    for (UINT s=0;s<self->shader_resources.size();++s) {
+        for(UINT half=0;half<2;++half) {
+            for(UINT64 m=self->srv_bound_mask[s][half];m;m&=m-1) {
+                const UINT i=half*64+UINT(std::countr_zero(m));
+                if(self->shader_resources[s][i]){view_release(self->shader_resources[s][i]);self->shader_resources[s][i]=nullptr;}
+            }
+            self->srv_bound_mask[s][half]=0;
+        }
+    }
     self->srv_inheritance.clear();
     self->constant_inheritance.clear();
     self->constant_ranges={};
-    for (auto& stage:self->constants) for (auto*& buffer:stage) { if (buffer) buffer_release(buffer); buffer=nullptr; }
-    for (auto*& buffer:self->vertex_buffers) { if (buffer) buffer_release(buffer); buffer=nullptr; }
+    for (UINT s=0;s<self->constants.size();++s) release_masked_slots(self->constants[s],self->cb_bound_mask[s],buffer_release);
+    release_masked_slots(self->vertex_buffers,self->vb_bound_mask,buffer_release);
     if (self->index_buffer) buffer_release(self->index_buffer); self->index_buffer=nullptr;
 }
 Context::~Context() {
@@ -4003,7 +4186,11 @@ bool bind_range(Context* self,std::array<T*,N>& current,UINT start,UINT count,T*
     if(input && count && (!ReadProcessMemory(GetCurrentProcess(),input,next.data(),count*sizeof(T*),&read) || read!=count*sizeof(T*))) return false;
     for(UINT i=0;i<count;++i) if(next[i] && !valid(next[i])) return false;
     for(UINT i=0;i<count;++i) if(next[i]) {retain_recorded_binding(self,next[i]);add_ref(next[i]);}
-    for(UINT i=0;i<count;++i) {if(current[start+i]) release(current[start+i]);current[start+i]=next[i];}
+    for(UINT i=0;i<count;++i) {
+        if(current[start+i]) release(current[start+i]);
+        current[start+i]=next[i];
+        update_context_slot_mask(self,current,start+i,next[i]!=nullptr);
+    }
     mark_binding(self,current.data()+start,count);
     if constexpr(std::is_same_v<T,BufferView> && N==D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT) {
         // An explicit binding replaces any inheritance of the same slots.
@@ -4188,8 +4375,11 @@ template<UINT Stage,UINT Slot> void STDMETHODCALLTYPE context_constants1(Context
     for(UINT i=0;i<count;++i)self->constant_ranges[Stage][start+i]={offsets[i],lengths[i]};
 }
 HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_VIEW_DESC& out,
-                      std::vector<ConstantWindow>& windows) {
-    out={};auto* buffer=self->constants[stage][slot];if(!buffer)return S_OK;
+                      std::vector<ConstantWindow>& windows,
+                      std::vector<std::pair<ConstantCacheKey,D3D12_CONSTANT_BUFFER_VIEW_DESC>>* draw_cache=nullptr,
+                      bool* did_copy=nullptr) {
+    out={};if(did_copy)*did_copy=false;
+    auto* buffer=self->constants[stage][slot];if(!buffer)return S_OK;
     const auto range=self->constant_ranges[stage][slot];const UINT64 first=UINT64(range.first)*16;
     const UINT64 width=buffer->desc.standard.ByteWidth;
     if(first>=width)return S_OK; // The window has no overlap: reads zero.
@@ -4200,9 +4390,28 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
         if(buffer->gpu.offset+first+aligned>buffer->gpu.resource->GetDesc().Width)return E_INVALIDARG;
         out={buffer->gpu.resource->GetGPUVirtualAddress()+buffer->gpu.offset+first,aligned};return S_OK;
     }
+    const ConstantCacheKey key{buffer,first,bytes};
+    if(draw_cache) {
+        for(const auto& [cached_key,cached_desc]:*draw_cache) if(cached_key==key) {
+            out=cached_desc;
+            // Push a zero-size marker so caller knows a snapshot owns this input (page is already in windows).
+            windows.push_back({nullptr,0});
+            return S_OK;
+        }
+    }
+    const bool use_batch_cache=self->replaying && self->draw_batch && self->draw_batch->enabled;
+    if(use_batch_cache) {
+        const auto found=self->draw_batch->constant_cache.find(key);
+        if(found!=self->draw_batch->constant_cache.end()) {
+            out=found->second.desc;
+            windows.push_back({found->second.page,0});
+            if(draw_cache)draw_cache->emplace_back(key,out);
+            return S_OK;
+        }
+    }
     // Snapshot placement constants and partial windows (e.g. 168/7), so tiny aliases
     // share upload pages instead of each materializing a 64-KiB native allocation.
-    // Zero native CBV padding and retire prior GPU writes before a canonical map.
+    // Zero only native CBV tail padding and retire prior GPU writes before a canonical map.
     // shortcut: pages are never released while the device lives; upgrade if peak window use grows unbounded.
     constexpr UINT64 page_bytes=4u<<20;
     auto& pages=self->device->constant_pages;
@@ -4224,7 +4433,7 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
     }
     auto page=pages.back();const UINT64 at=page->used;page->used+=aligned;
     void* destination=page->mapped+at;HRESULT hr=S_OK;
-    std::memset(destination,0,aligned);
+    if(aligned>bytes)std::memset(static_cast<BYTE*>(destination)+bytes,0,SIZE_T(aligned-bytes));
     hr=copy_title_gpu_batch_input(buffer->gpu,SIZE_T(first),SIZE_T(bytes),destination);
     if(FAILED(hr))std::fprintf(stderr,"xone-era: TMPCB batch input failed 0x%08lX bytes=%llu width=%llu\n",hr,bytes,width);
     if(frame_timing()) {++self->device->timing.constant_copies;self->device->timing.constant_recording_copies+=hr==S_OK;}
@@ -4238,7 +4447,11 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
         if(FAILED(hr))std::fprintf(stderr,"xone-era: TMPCB map path failed 0x%08lX source=%p bytes=%llu width=%llu\n",hr,source,bytes,width);
     }
     if(FAILED(hr))return hr;
-    out={page->resource->GetGPUVirtualAddress()+at,UINT(aligned)};windows.push_back({std::move(page),aligned});return S_OK;
+    if(did_copy)*did_copy=true;
+    out={page->resource->GetGPUVirtualAddress()+at,UINT(aligned)};
+    if(use_batch_cache)self->draw_batch->constant_cache.emplace(key,Context::DrawBatch::CachedConstant{out,page});
+    if(draw_cache)draw_cache->emplace_back(key,out);
+    windows.push_back({std::move(page),aligned});return S_OK;
 }
 template<UINT Stage,UINT Slot> void STDMETHODCALLTYPE context_shader(Context* self,Shader* shader) {
     if(shader && (shader->vtable!=shader_vtable().data() || shader->device!=self->device || shader->stage!=Stage)) {default_trap("ID3D11DeviceContextX",Slot);return;}
@@ -4390,6 +4603,8 @@ void STDMETHODCALLTYPE context_set_render_targets(Context* self, UINT count, Buf
     for (auto* view : self->render_targets) if (view) view_release(view);
     if (self->depth_target) view_release(self->depth_target);
     self->render_targets = next; self->depth_target = depth;
+    self->rtv_bound_mask = 0;
+    for (UINT i = 0; i < next.size(); ++i) if (next[i]) self->rtv_bound_mask |= UINT8(1u << i);
     // Reference 1401e9910: a draw bundle (deferred flag 0x20000) keeps the binding locally but records no
     // target command, so replay draws into the executing context's targets.
     if(self->deferred && (self->creation_flags&0x20000))return;
@@ -4517,37 +4732,63 @@ std::unique_ptr<Context> capture_draw_state(Context* self) {
     state->device=self->device;
     state->inline_state=self->inline_state;
     const auto retain=[](auto* object) { if(object) add_ref(object);return object; };
-    const auto range=[&](auto& out,const auto& in) {
-        for(SIZE_T i=0;i<out.size();++i) out[i]=retain(in[i]);
+    const auto copy_masked=[&](auto& out,const auto& in,auto& out_mask,auto in_mask) {
+        out_mask=in_mask;
+        for(auto m=in_mask;m;m&=m-1) {
+            const UINT i=UINT(std::countr_zero(m));
+            out[i]=retain(in[i]);
+        }
     };
     std::unique_lock versions(renamed_buffers,std::defer_lock);if(!self->deferred)versions.lock();
+    const bool has_versions=!self->buffer_versions.empty();
     const auto retain_buffer=[&](Buffer* buffer) {
-        const auto version=self->buffer_versions.find(buffer);
-        if(version!=self->buffer_versions.end()) buffer=reinterpret_cast<Buffer*>(version->second.version.Get());
+        if(!buffer)return buffer;
+        if(has_versions) {
+            const auto version=self->buffer_versions.find(buffer);
+            if(version!=self->buffer_versions.end()) buffer=reinterpret_cast<Buffer*>(version->second.version.Get());
+        }
         return retain(buffer);
     };
-    range(state->render_targets,self->render_targets);
+    copy_masked(state->render_targets,self->render_targets,state->rtv_bound_mask,self->rtv_bound_mask);
     state->depth_target=retain(self->depth_target);
     state->viewports=self->viewports;state->viewport_count=self->viewport_count;
     state->scissors=self->scissors;state->scissor_count=self->scissor_count;state->deferred_set=self->deferred_set;
     state->raster_state=retain(self->raster_state);state->depth_state=retain(self->depth_state);
     state->blend_state=retain(self->blend_state);
     state->stencil_reference=self->stencil_reference;state->sample_mask=self->sample_mask;state->blend_factor=self->blend_factor;
-    range(state->shaders,self->shaders);state->input_layout=retain(self->input_layout);
+    for(SIZE_T i=0;i<state->shaders.size();++i) state->shaders[i]=retain(self->shaders[i]);
+    state->input_layout=retain(self->input_layout);
     state->compute_shader=retain(self->compute_shader);
-    range(state->compute_samplers,self->compute_samplers);range(state->compute_uavs,self->compute_uavs);
-    range(state->pixel_uavs,self->pixel_uavs);
-    range(state->pixel_samplers,self->pixel_samplers);
-    range(state->vertex_samplers,self->vertex_samplers);
-    range(state->geometry_samplers,self->geometry_samplers);
-    for(SIZE_T i=0;i<state->shader_resources.size();++i) range(state->shader_resources[i],self->shader_resources[i]);
+    copy_masked(state->compute_samplers,self->compute_samplers,state->cs_sampler_mask,self->cs_sampler_mask);
+    copy_masked(state->compute_uavs,self->compute_uavs,state->cs_uav_mask,self->cs_uav_mask);
+    copy_masked(state->pixel_uavs,self->pixel_uavs,state->ps_uav_mask,self->ps_uav_mask);
+    copy_masked(state->pixel_samplers,self->pixel_samplers,state->ps_sampler_mask,self->ps_sampler_mask);
+    copy_masked(state->vertex_samplers,self->vertex_samplers,state->vs_sampler_mask,self->vs_sampler_mask);
+    copy_masked(state->geometry_samplers,self->geometry_samplers,state->gs_sampler_mask,self->gs_sampler_mask);
+    state->srv_bound_mask=self->srv_bound_mask;
+    for(UINT s=0;s<state->shader_resources.size();++s) for(UINT half=0;half<2;++half) {
+        for(UINT64 m=self->srv_bound_mask[s][half];m;m&=m-1) {
+            const UINT i=half*64+UINT(std::countr_zero(m));
+            state->shader_resources[s][i]=retain(self->shader_resources[s][i]);
+        }
+    }
     state->srv_inheritance=self->srv_inheritance;
     state->constant_inheritance=self->constant_inheritance;
-    state->constant_ranges=self->constant_ranges;
-    for(SIZE_T i=0;i<state->constants.size();++i) for(SIZE_T j=0;j<state->constants[i].size();++j)
-        state->constants[i][j]=retain_buffer(self->constants[i][j]);
-    for(SIZE_T i=0;i<state->vertex_buffers.size();++i) state->vertex_buffers[i]=retain_buffer(self->vertex_buffers[i]);
-    state->vertex_strides=self->vertex_strides;state->vertex_offsets=self->vertex_offsets;
+    state->cb_bound_mask=self->cb_bound_mask;
+    for(UINT s=0;s<state->constants.size();++s) {
+        for(UINT16 m=self->cb_bound_mask[s];m;m&=m-1) {
+            const UINT j=UINT(std::countr_zero(m));
+            state->constants[s][j]=retain_buffer(self->constants[s][j]);
+            state->constant_ranges[s][j]=self->constant_ranges[s][j];
+        }
+    }
+    state->vb_bound_mask=self->vb_bound_mask;
+    for(UINT32 m=self->vb_bound_mask;m;m&=m-1) {
+        const UINT i=UINT(std::countr_zero(m));
+        state->vertex_buffers[i]=retain_buffer(self->vertex_buffers[i]);
+        state->vertex_strides[i]=self->vertex_strides[i];
+        state->vertex_offsets[i]=self->vertex_offsets[i];
+    }
     state->index_buffer=retain_buffer(self->index_buffer);state->index_format=self->index_format;state->index_offset=self->index_offset;
     return state;
 }
@@ -4555,29 +4796,54 @@ std::unique_ptr<Context> capture_draw_state(Context* self) {
 void inherit_unset_bindings(Context& to,const Context& from) {
     const auto unset=[&](const auto* field){return !to.deferred_set.test(binding_word(to,field));};
     const auto take=[](auto*& bound,auto* value,auto release){if(value!=bound){if(value)add_ref(value);if(bound)release(bound);bound=value;}};
-    const auto slots=[&](auto& bound,const auto& value,auto release){for(SIZE_T i=0;i<bound.size();++i)if(unset(&bound[i]))take(bound[i],value[i],release);};
+    const auto slots_masked=[&](auto& bound,const auto& value,auto& to_mask,auto from_mask,auto release) {
+        for(auto m=static_cast<decltype(from_mask)>(to_mask|from_mask);m;m&=m-1) {
+            const UINT i=UINT(std::countr_zero(m));
+            if(unset(&bound[i])) {take(bound[i],value[i],release);set_mask_bit(to_mask,i,bound[i]!=nullptr);}
+        }
+    };
     if(unset(to.viewports.data())){to.viewports=from.viewports;to.viewport_count=from.viewport_count;}
     if(unset(to.scissors.data())){to.scissors=from.scissors;to.scissor_count=from.scissor_count;}
-    slots(to.render_targets,from.render_targets,view_release);
+    slots_masked(to.render_targets,from.render_targets,to.rtv_bound_mask,from.rtv_bound_mask,view_release);
     if(unset(&to.depth_target))take(to.depth_target,from.depth_target,view_release);
     if(unset(&to.raster_state))take(to.raster_state,from.raster_state,raster_state_release);
     if(unset(&to.depth_state)){take(to.depth_state,from.depth_state,depth_state_release);to.stencil_reference=from.stencil_reference;}
     if(unset(&to.blend_state)){take(to.blend_state,from.blend_state,blend_state_release);to.blend_factor=from.blend_factor;to.sample_mask=from.sample_mask;}
-    slots(to.shaders,from.shaders,shader_release);
+    for(SIZE_T i=0;i<to.shaders.size();++i)if(unset(&to.shaders[i]))take(to.shaders[i],from.shaders[i],shader_release);
     if(unset(&to.compute_shader))take(to.compute_shader,from.compute_shader,shader_release);
     if(unset(&to.input_layout))take(to.input_layout,from.input_layout,input_layout_release);
-    slots(to.compute_samplers,from.compute_samplers,sampler_release);
-    slots(to.pixel_samplers,from.pixel_samplers,sampler_release);
-    slots(to.vertex_samplers,from.vertex_samplers,sampler_release);
-    slots(to.geometry_samplers,from.geometry_samplers,sampler_release);
-    slots(to.compute_uavs,from.compute_uavs,view_release);
-    slots(to.pixel_uavs,from.pixel_uavs,view_release);
-    for(SIZE_T stage=0;stage<to.shader_resources.size();++stage)slots(to.shader_resources[stage],from.shader_resources[stage],view_release);
-    for(SIZE_T stage=0;stage<to.constants.size();++stage)for(SIZE_T i=0;i<to.constants[stage].size();++i)if(unset(&to.constants[stage][i])) {
-        take(to.constants[stage][i],from.constants[stage][i],buffer_release);to.constant_ranges[stage][i]=from.constant_ranges[stage][i];
+    slots_masked(to.compute_samplers,from.compute_samplers,to.cs_sampler_mask,from.cs_sampler_mask,sampler_release);
+    slots_masked(to.pixel_samplers,from.pixel_samplers,to.ps_sampler_mask,from.ps_sampler_mask,sampler_release);
+    slots_masked(to.vertex_samplers,from.vertex_samplers,to.vs_sampler_mask,from.vs_sampler_mask,sampler_release);
+    slots_masked(to.geometry_samplers,from.geometry_samplers,to.gs_sampler_mask,from.gs_sampler_mask,sampler_release);
+    slots_masked(to.compute_uavs,from.compute_uavs,to.cs_uav_mask,from.cs_uav_mask,view_release);
+    slots_masked(to.pixel_uavs,from.pixel_uavs,to.ps_uav_mask,from.ps_uav_mask,view_release);
+    for(UINT stage=0;stage<to.shader_resources.size();++stage) for(UINT half=0;half<2;++half) {
+        for(UINT64 m=to.srv_bound_mask[stage][half]|from.srv_bound_mask[stage][half];m;m&=m-1) {
+            const UINT i=half*64+UINT(std::countr_zero(m));
+            if(unset(&to.shader_resources[stage][i])) {
+                take(to.shader_resources[stage][i],from.shader_resources[stage][i],view_release);
+                set_srv_mask_bit(to.srv_bound_mask[stage],i,to.shader_resources[stage][i]!=nullptr);
+            }
+        }
     }
-    for(SIZE_T i=0;i<to.vertex_buffers.size();++i)if(unset(&to.vertex_buffers[i])) {
-        take(to.vertex_buffers[i],from.vertex_buffers[i],buffer_release);to.vertex_strides[i]=from.vertex_strides[i];to.vertex_offsets[i]=from.vertex_offsets[i];
+    for(UINT stage=0;stage<to.constants.size();++stage) {
+        for(UINT16 m=UINT16(to.cb_bound_mask[stage]|from.cb_bound_mask[stage]);m;m&=m-1) {
+            const UINT i=UINT(std::countr_zero(m));
+            if(unset(&to.constants[stage][i])) {
+                take(to.constants[stage][i],from.constants[stage][i],buffer_release);
+                set_mask_bit(to.cb_bound_mask[stage],i,to.constants[stage][i]!=nullptr);
+                to.constant_ranges[stage][i]=from.constant_ranges[stage][i];
+            }
+        }
+    }
+    for(UINT32 m=to.vb_bound_mask|from.vb_bound_mask;m;m&=m-1) {
+        const UINT i=UINT(std::countr_zero(m));
+        if(unset(&to.vertex_buffers[i])) {
+            take(to.vertex_buffers[i],from.vertex_buffers[i],buffer_release);
+            set_mask_bit(to.vb_bound_mask,i,to.vertex_buffers[i]!=nullptr);
+            to.vertex_strides[i]=from.vertex_strides[i];to.vertex_offsets[i]=from.vertex_offsets[i];
+        }
     }
     if(unset(&to.index_buffer)){take(to.index_buffer,from.index_buffer,buffer_release);to.index_format=from.index_format;to.index_offset=from.index_offset;}
 }
@@ -5076,10 +5342,13 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     const HRESULT refreshed=refresh_graphics_bindings(self);
     if(FAILED(refreshed)) return refreshed;
     if(self->deferred) {
-        const auto mapped=[&](Buffer* buffer) {const auto it=self->buffer_versions.find(buffer);return it!=self->buffer_versions.end() && it->second.mapped;};
-        if(mapped(self->index_buffer)) return DXGI_ERROR_INVALID_CALL;
-        for(auto* buffer:self->vertex_buffers) if(mapped(buffer)) return DXGI_ERROR_INVALID_CALL;
-        for(const auto& stage:self->constants) for(auto* buffer:stage) if(mapped(buffer)) return DXGI_ERROR_INVALID_CALL;
+        if(!self->buffer_versions.empty()) {
+            const auto mapped=[&](Buffer* buffer) {if(!buffer)return false;const auto it=self->buffer_versions.find(buffer);return it!=self->buffer_versions.end() && it->second.mapped;};
+            if(mapped(self->index_buffer)) return DXGI_ERROR_INVALID_CALL;
+            for(UINT32 m=self->vb_bound_mask;m;m&=m-1) if(mapped(self->vertex_buffers[std::countr_zero(m)])) return DXGI_ERROR_INVALID_CALL;
+            for(UINT s=0;s<self->constants.size();++s)
+                for(UINT16 m=self->cb_bound_mask[s];m;m&=m-1) if(mapped(self->constants[s][std::countr_zero(m)])) return DXGI_ERROR_INVALID_CALL;
+        }
         auto command=std::make_shared<RecordedCommand>();
         command->kind=indexed ? RecordedCommand::draw_indexed : RecordedCommand::draw;
         command->state=capture_draw_state(self);command->count=count;command->first=first;command->base=base;
@@ -5112,96 +5381,52 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     }
     const UINT index_bytes=self->index_format==DXGI_FORMAT_R16_UINT ? 2 : 4;
     if(indexed && !indirect && UINT64(first)+count>(self->index_buffer->desc.standard.ByteWidth-self->index_offset)/index_bytes) return E_INVALIDARG;
-    UINT counts[3][4]{}; // PS/VS/GS: CBV, SRV, sampler, UAV (PS only).
-    std::array<std::array<std::array<bool,D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT>,4>,3> used{};
-    std::array<std::array<const D3D11_SHADER_INPUT_BIND_DESC*,D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT>,3> reflected_views{};
-    std::array<const D3D11_SHADER_INPUT_BIND_DESC*,D3D11_PS_CS_UAV_REGISTER_COUNT> reflected_uavs{};
-    for(UINT stage=0;stage<3;++stage) {
-        if(!self->shaders[stage]) continue;
-        // Shader bytecode is an owned immutable copy validated at creation.
-        for(const auto& binding:self->shaders[stage]->bindings) {
-            UINT kind=0,limit=D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
-            // Structured and raw buffers are t# SRVs too; their views come from the same SRV path.
-            if(binding.Type==D3D_SIT_TEXTURE || binding.Type==D3D_SIT_STRUCTURED || binding.Type==D3D_SIT_BYTEADDRESS) {kind=1;limit=D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;}
-            else if(binding.Type==D3D_SIT_SAMPLER) {kind=2;limit=D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;}
-            else if(stage==0 && (binding.Type==D3D_SIT_UAV_RWTYPED || binding.Type==D3D_SIT_UAV_RWSTRUCTURED || binding.Type==D3D_SIT_UAV_RWBYTEADDRESS ||
-                binding.Type==D3D_SIT_UAV_APPEND_STRUCTURED || binding.Type==D3D_SIT_UAV_CONSUME_STRUCTURED || binding.Type==D3D_SIT_UAV_RWSTRUCTURED_WITH_COUNTER)) {
-                kind=3;limit=D3D11_PS_CS_UAV_REGISTER_COUNT;
-            }
-            else if(binding.Type!=D3D_SIT_CBUFFER) {
-                std::fprintf(stderr,"xone-era: draw unsupported shader binding stage=%u type=%u slot=%u count=%u dimension=%u\n",stage,binding.Type,binding.BindPoint,binding.BindCount,binding.Dimension);
-                return unsupported(__LINE__);
-            }
-            if(!binding.BindCount || binding.BindPoint>=limit || binding.BindCount>limit-binding.BindPoint) {
-                if(graphics_diagnostics.load()) std::fprintf(stderr,"xone-era: draw unsupported shader binding stage=%u type=%u slot=%u count=%u\n",stage,binding.Type,binding.BindPoint,binding.BindCount);
-                return unsupported(__LINE__);
-            }
-            counts[stage][kind]=(std::max)(counts[stage][kind],binding.BindPoint+binding.BindCount);
-            for(UINT slot=binding.BindPoint;slot<binding.BindPoint+binding.BindCount;++slot) {
-                used[stage][kind][slot]=true;
-                if(kind==1) reflected_views[stage][slot]=&binding;
-                if(kind==3) reflected_uavs[slot]=&binding;
-            }
-        }
-    }
-    struct Table {UINT stage,kind,offset;std::vector<UINT> slots;};
-    std::array<Table,12> tables{};
-    std::array<std::vector<D3D12_DESCRIPTOR_RANGE>,12> ranges{};
-    std::array<D3D12_ROOT_PARAMETER,12> parameters{};
-    UINT table_count=0,resources=0,samplers=0;
-    constexpr D3D12_DESCRIPTOR_RANGE_TYPE types[]{D3D12_DESCRIPTOR_RANGE_TYPE_CBV,D3D12_DESCRIPTOR_RANGE_TYPE_SRV,D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,D3D12_DESCRIPTOR_RANGE_TYPE_UAV};
-    for(UINT stage=0;stage<3;++stage) for(UINT kind=0;kind<4;++kind) if(counts[stage][kind]) {
-        auto& total=kind==2 ? samplers : resources;
-        auto& table=tables[table_count];table.stage=stage;table.kind=kind;table.offset=total;
-        auto& range=ranges[table_count];
-        for(UINT slot=0;slot<counts[stage][kind];++slot) if(used[stage][kind][slot]) {
-            if(!range.empty() && range.back().BaseShaderRegister+range.back().NumDescriptors==slot) ++range.back().NumDescriptors;
-            else range.push_back({types[kind],1,slot,0,UINT(table.slots.size())});
-            table.slots.push_back(slot);
-        }
-        total+=UINT(table.slots.size());
-        parameters[table_count].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        parameters[table_count].DescriptorTable={UINT(range.size()),range.data()};
-        parameters[table_count].ShaderVisibility=stage==2 ? D3D12_SHADER_VISIBILITY_GEOMETRY : stage==1 ? D3D12_SHADER_VISIBILITY_VERTEX : D3D12_SHADER_VISIBILITY_PIXEL;
-        ++table_count;
-    }
-    const D3D12_ROOT_SIGNATURE_DESC root_desc{table_count,parameters.data(),0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
-    std::vector<UINT> root_layout; // The tables and ranges fully determine root_desc.
-    for(UINT i=0;i<table_count;++i) {
-        root_layout.insert(root_layout.end(),{tables[i].stage,tables[i].kind,UINT(ranges[i].size())});
-        for(const auto& range:ranges[i])root_layout.insert(root_layout.end(),{range.BaseShaderRegister,range.NumDescriptors,range.OffsetInDescriptorsFromTableStart});
+    for(UINT stage=0;stage<3;++stage) if(self->shaders[stage] && !self->shaders[stage]->bindings_valid) {
+        const auto& b=self->shaders[stage]->invalid_binding;
+        std::fprintf(stderr,"xone-era: draw unsupported shader binding stage=%u type=%u slot=%u count=%u dimension=%u\n",stage,b.Type,b.BindPoint,b.BindCount,b.Dimension);
+        return unsupported(__LINE__);
     }
     HRESULT hr=S_OK;
-    auto& serialized=self->device->graphics_root_layouts[root_layout];
-    if(!serialized)hr=D3D12SerializeRootSignature(&root_desc,D3D_ROOT_SIGNATURE_VERSION_1,&serialized,nullptr);
-    Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
-    if(FAILED(hr)){serialized.Reset();return failed(hr,__LINE__);}
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{};
-    pipeline.pRootSignature=root.Get();
-    pipeline.VS={self->shaders[1]->code.data(),self->shaders[1]->code.size()};
-    if(self->shaders[0]) pipeline.PS={self->shaders[0]->code.data(),self->shaders[0]->code.size()};
-    if(self->shaders[2]) pipeline.GS={self->shaders[2]->code.data(),self->shaders[2]->code.size()};
-    if(self->input_layout) pipeline.InputLayout={self->input_layout->elements.data(),UINT(self->input_layout->elements.size())};
-    pipeline.SampleMask=self->sample_mask;pipeline.SampleDesc={1,0};
-    pipeline.PrimitiveTopologyType=primitive==D3D_PRIMITIVE_TOPOLOGY_POINTLIST ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    if(indexed && primitive == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)
-        pipeline.IBStripCutValue = self->index_format == DXGI_FORMAT_R16_UINT ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF : D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
-    for(auto& target : pipeline.BlendState.RenderTarget) target={FALSE,FALSE,D3D12_BLEND_ONE,D3D12_BLEND_ZERO,D3D12_BLEND_OP_ADD,
-        D3D12_BLEND_ONE,D3D12_BLEND_ZERO,D3D12_BLEND_OP_ADD,D3D12_LOGIC_OP_NOOP,D3D12_COLOR_WRITE_ENABLE_ALL};
-    if(self->blend_state) pipeline.BlendState=self->blend_state->host;
-    pipeline.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;pipeline.RasterizerState.CullMode=D3D12_CULL_MODE_BACK;
-    pipeline.RasterizerState.DepthClipEnable=TRUE;
-    if(self->raster_state) pipeline.RasterizerState=self->raster_state->host;
-    pipeline.DepthStencilState.DepthEnable=self->depth_target!=nullptr;
-    pipeline.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ALL;pipeline.DepthStencilState.DepthFunc=D3D12_COMPARISON_FUNC_LESS;
-    pipeline.DepthStencilState.StencilReadMask=pipeline.DepthStencilState.StencilWriteMask=0xff;
-    pipeline.DepthStencilState.FrontFace=pipeline.DepthStencilState.BackFace={D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_COMPARISON_FUNC_ALWAYS};
-    if(self->depth_state) pipeline.DepthStencilState=self->depth_state->desc;
-    if(!self->depth_target) pipeline.DepthStencilState.DepthEnable=FALSE;
-    const bool stencil_target=self->depth_target && self->depth_target->dsv_desc.Format==DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
-    if(!stencil_target) pipeline.DepthStencilState.StencilEnable=FALSE; // D32 has no stencil storage.
-    struct Use {TitleGpuResource* gpu;GraphicsObject* owner;bool texture;D3D12_RESOURCE_STATES state;UINT first_mip;};
-    std::vector<Use> uses;
+    const GraphicsRootKey root_key{{self->shaders[0] ? self->shaders[0]->identity:0,self->shaders[1] ? self->shaders[1]->identity:0,self->shaders[2] ? self->shaders[2]->identity:0}};
+    auto root_it=self->device->graphics_roots.find(root_key);
+    std::shared_ptr<GraphicsRootEntry> root_entry;
+    if(root_it!=self->device->graphics_roots.end()) {
+        root_entry=root_it->second;
+    } else {
+        auto built=std::make_shared<GraphicsRootEntry>();
+        std::array<D3D12_ROOT_PARAMETER,12> parameters{};
+        for(UINT stage=0;stage<3;++stage) if(auto* shader=self->shaders[stage]) {
+            for(UINT kind=0;kind<4;++kind) if(!shader->precomputed_tables[kind].slots.empty()) {
+                const auto& src=shader->precomputed_tables[kind];
+                auto& total=kind==2 ? built->samplers : built->resources;
+                auto& table=built->tables[built->table_count];
+                table={stage,kind,total,&src};
+                total+=UINT(src.slots.size());
+                parameters[built->table_count].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                parameters[built->table_count].DescriptorTable={UINT(src.ranges.size()),src.ranges.data()};
+                parameters[built->table_count].ShaderVisibility=stage==2 ? D3D12_SHADER_VISIBILITY_GEOMETRY : stage==1 ? D3D12_SHADER_VISIBILITY_VERTEX : D3D12_SHADER_VISIBILITY_PIXEL;
+                ++built->table_count;
+            }
+        }
+        const D3D12_ROOT_SIGNATURE_DESC root_desc{built->table_count,parameters.data(),0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+        std::vector<UINT> root_layout;
+        for(UINT i=0;i<built->table_count;++i) {
+            const auto& ranges=built->tables[i].source->ranges;
+            root_layout.insert(root_layout.end(),{built->tables[i].stage,built->tables[i].kind,UINT(ranges.size())});
+            for(const auto& range:ranges)root_layout.insert(root_layout.end(),{range.BaseShaderRegister,range.NumDescriptors,range.OffsetInDescriptorsFromTableStart});
+        }
+        auto& serialized=self->device->graphics_root_layouts[root_layout];
+        if(!serialized)hr=D3D12SerializeRootSignature(&root_desc,D3D_ROOT_SIGNATURE_VERSION_1,&serialized,nullptr);
+        if(FAILED(hr)){serialized.Reset();return failed(hr,__LINE__);}
+        hr=self->device->d3d12->CreateRootSignature(0,serialized->GetBufferPointer(),serialized->GetBufferSize(),IID_PPV_ARGS(&built->root));
+        if(FAILED(hr))return failed(hr,__LINE__);
+        root_entry=self->device->graphics_roots.emplace(root_key,std::move(built)).first->second;
+    }
+    const UINT table_count=root_entry->table_count,resources=root_entry->resources,samplers=root_entry->samplers;
+    const auto& tables=root_entry->tables;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> root=root_entry->root;
+    struct Use {TitleGpuResource* gpu;GraphicsObject* owner;bool texture;D3D12_RESOURCE_STATES state;UINT first_mip;TitleGpuBufferToken token{};};
+    std::vector<Use> uses;uses.reserve(24);
     const auto use=[&](GraphicsObject* object,bool texture,D3D12_RESOURCE_STATES state,UINT first_mip=0) {
         auto& gpu=texture ? static_cast<Texture*>(object)->gpu:static_cast<Buffer*>(object)->gpu;
         for(auto& existing : uses) if(existing.gpu==&gpu || (gpu.representation && existing.gpu->representation==gpu.representation)) {
@@ -5212,7 +5437,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
             if((UINT(existing.state|state)&writes) && existing.state!=state) return false;
             existing.state|=state;existing.first_mip=(std::min)(existing.first_mip,first_mip);return true;
         }
-        uses.push_back({&gpu,object,texture,state,first_mip});return true;
+        uses.push_back({&gpu,object,texture,state,first_mip,{}});return true;
     };
     if(indirect && !use(indirect,false,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT))return DXGI_ERROR_INVALID_CALL;
     ID3D12CommandSignature* signature=nullptr;
@@ -5224,58 +5449,99 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         if(!samples.Count)samples=current;
         return samples.Count==current.Count && samples.Quality==current.Quality;
     };
+    UINT num_rtvs=0;
+    std::array<DXGI_FORMAT,8> rtv_formats{};
     for(UINT i=0;i<self->render_targets.size();++i) if(auto* view=self->render_targets[i]) {
-        if(i!=pipeline.NumRenderTargets || view->resource->vtable!=texture_vtable().data()) return unsupported(__LINE__);
+        if(i!=num_rtvs || view->resource->vtable!=texture_vtable().data()) return unsupported(__LINE__);
         auto* texture=static_cast<Texture*>(view->resource);
         if(texture->volume || !same_samples(texture) || (!self->device->legacy && texture->desc.standard.ArraySize!=1)) return unsupported(__LINE__);
-        pipeline.RTVFormats[i]=view->rtv_desc.Format;++pipeline.NumRenderTargets;
+        rtv_formats[i]=view->rtv_desc.Format;++num_rtvs;
         if(!use(texture,true,D3D12_RESOURCE_STATE_RENDER_TARGET)) return DXGI_ERROR_INVALID_CALL;
+    }
+    const bool stencil_target=self->depth_target && self->depth_target->dsv_desc.Format==DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    DXGI_FORMAT dsv_format=DXGI_FORMAT_UNKNOWN;
+    UINT dsv_flags=0;
+    bool ds_depth_enable=self->depth_target!=nullptr;
+    D3D12_DEPTH_WRITE_MASK ds_depth_write_mask=D3D12_DEPTH_WRITE_MASK_ALL;
+    D3D12_COMPARISON_FUNC ds_depth_func=D3D12_COMPARISON_FUNC_LESS;
+    BOOL ds_stencil_enable=FALSE;
+    UINT8 ds_stencil_write_mask=0xff;
+    if(self->depth_state) {
+        ds_depth_enable=self->depth_target && self->depth_state->desc.DepthEnable;
+        ds_depth_write_mask=self->depth_state->desc.DepthWriteMask;
+        ds_depth_func=self->depth_state->desc.DepthFunc;
+        ds_stencil_enable=stencil_target ? self->depth_state->desc.StencilEnable : FALSE;
+        ds_stencil_write_mask=self->depth_state->desc.StencilWriteMask;
     }
     if(self->depth_target) {
         auto* texture=static_cast<Texture*>(self->depth_target->resource);
-        const UINT dsv_flags=self->depth_target->dsv_desc.Flags;
+        dsv_flags=self->depth_target->dsv_desc.Flags;
         if(!same_samples(texture) || (self->depth_target->dsv_desc.Format!=DXGI_FORMAT_D32_FLOAT && self->depth_target->dsv_desc.Format!=DXGI_FORMAT_D16_UNORM && !stencil_target) ||
             (dsv_flags&~(D3D11_DSV_READ_ONLY_DEPTH|D3D11_DSV_READ_ONLY_STENCIL))) {
             static std::atomic<UINT> observations{0};
             if(observations.fetch_add(1)<8) std::fprintf(stderr,"xone-era: draw unsupported depth samples=%u/%u format=%u flags=0x%X\n",texture->desc.standard.SampleDesc.Count,samples.Count,self->depth_target->dsv_desc.Format,self->depth_target->dsv_desc.Flags);
             return unsupported(__LINE__);
         }
-        pipeline.DSVFormat=self->depth_target->dsv_desc.Format;
-        // A read-only aspect drops its writes (D3D11 semantics); a fully read-only target may also be sampled.
-        auto& ds=pipeline.DepthStencilState;
-        if(dsv_flags&D3D11_DSV_READ_ONLY_DEPTH) ds.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ZERO;
-        if(dsv_flags&D3D11_DSV_READ_ONLY_STENCIL) ds.StencilWriteMask=0;
-        const bool stencil_writes=ds.StencilEnable && ds.StencilWriteMask;
-        const bool read_only=ds.DepthWriteMask==D3D12_DEPTH_WRITE_MASK_ZERO && !stencil_writes && (dsv_flags&D3D11_DSV_READ_ONLY_DEPTH);
+        dsv_format=self->depth_target->dsv_desc.Format;
+        if(dsv_flags&D3D11_DSV_READ_ONLY_DEPTH) ds_depth_write_mask=D3D12_DEPTH_WRITE_MASK_ZERO;
+        if(dsv_flags&D3D11_DSV_READ_ONLY_STENCIL) ds_stencil_write_mask=0;
+        const bool stencil_writes=ds_stencil_enable && ds_stencil_write_mask;
+        const bool read_only=ds_depth_write_mask==D3D12_DEPTH_WRITE_MASK_ZERO && !stencil_writes && (dsv_flags&D3D11_DSV_READ_ONLY_DEPTH);
         if(!use(texture,true,read_only ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE)) return DXGI_ERROR_INVALID_CALL;
     }
-    if(samples.Count)pipeline.SampleDesc=samples;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> compiled;
+    if(!samples.Count) samples={1,0};
     const auto prepared=measure ? timing_tick() : 0;
     // Reference 140205790: cache successful immutable pipelines by complete state, within the device.
-    std::vector<BYTE> pipeline_key;
-    const auto append=[&](const void* bytes,SIZE_T size) {
-        const auto* data=static_cast<const BYTE*>(bytes);pipeline_key.insert(pipeline_key.end(),data,data+size);
-    };
-    const auto block=[&](const void* data,SIZE_T size) {append(&size,sizeof size);if(size)append(data,size);};
-    auto fixed=pipeline;fixed.pRootSignature=nullptr;fixed.InputLayout={};
-    fixed.VS={};fixed.PS={};fixed.DS={};fixed.HS={};fixed.GS={};fixed.CachedPSO={};
-    append(&fixed,sizeof fixed);
-    block(serialized->GetBufferPointer(),serialized->GetBufferSize());
-    for(UINT stage=0;stage<3;++stage){const UINT64 identity=self->shaders[stage] ? self->shaders[stage]->identity:0;append(&identity,sizeof identity);}
-    append(&pipeline.InputLayout.NumElements,sizeof pipeline.InputLayout.NumElements);
-    for(UINT i=0;i<pipeline.InputLayout.NumElements;++i) {
-        auto element=pipeline.InputLayout.pInputElementDescs[i];const auto* name=element.SemanticName;element.SemanticName=nullptr;
-        append(&element,sizeof element);block(name,std::strlen(name));
-    }
-    const auto cached=self->device->graphics_pipelines.find(pipeline_key);
+    GraphicsPipelineKey pso_key{};
+    pso_key.shaders=root_key.shaders;
+    pso_key.input_layout=self->input_layout ? self->input_layout->identity:0;
+    pso_key.blend=self->blend_state ? self->blend_state->identity:0;
+    pso_key.raster=self->raster_state ? self->raster_state->identity:0;
+    pso_key.depth=self->depth_state ? self->depth_state->identity:0;
+    pso_key.sample_mask=self->sample_mask;
+    pso_key.sample_count=samples.Count;
+    pso_key.sample_quality=samples.Quality;
+    pso_key.primitive=primitive==D3D_PRIMITIVE_TOPOLOGY_POINTLIST ? 1:0;
+    pso_key.strip_cut=(indexed && primitive==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) ? (self->index_format==DXGI_FORMAT_R16_UINT ? 1:2) : 0;
+    pso_key.num_rtvs=UINT8(num_rtvs);
+    pso_key.dsv_flags=UINT8(dsv_flags);
+    pso_key.dsv_format=dsv_format;
+    pso_key.rtv_formats=rtv_formats;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> compiled;
+    const auto cached=self->device->graphics_pipelines.find(pso_key);
     const bool pipeline_cached=cached!=self->device->graphics_pipelines.end();
     if(pipeline_cached){root=cached->second.root;compiled=cached->second.pipeline;}
     else {
-        hr=self->device->d3d12->CreateRootSignature(0,serialized->GetBufferPointer(),serialized->GetBufferSize(),IID_PPV_ARGS(&root));
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{};
         pipeline.pRootSignature=root.Get();
-        if(SUCCEEDED(hr))hr=self->device->d3d12->CreateGraphicsPipelineState(&pipeline,IID_PPV_ARGS(&compiled));
-        if(SUCCEEDED(hr))self->device->graphics_pipelines.emplace(std::move(pipeline_key),Device::GraphicsPipeline{root,compiled});
+        pipeline.VS={self->shaders[1]->code.data(),self->shaders[1]->code.size()};
+        if(self->shaders[0]) pipeline.PS={self->shaders[0]->code.data(),self->shaders[0]->code.size()};
+        if(self->shaders[2]) pipeline.GS={self->shaders[2]->code.data(),self->shaders[2]->code.size()};
+        if(self->input_layout) pipeline.InputLayout={self->input_layout->elements.data(),UINT(self->input_layout->elements.size())};
+        pipeline.SampleMask=self->sample_mask;pipeline.SampleDesc=samples;
+        pipeline.PrimitiveTopologyType=pso_key.primitive ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        if(pso_key.strip_cut)
+            pipeline.IBStripCutValue=pso_key.strip_cut==1 ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF : D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
+        for(auto& target : pipeline.BlendState.RenderTarget) target={FALSE,FALSE,D3D12_BLEND_ONE,D3D12_BLEND_ZERO,D3D12_BLEND_OP_ADD,
+            D3D12_BLEND_ONE,D3D12_BLEND_ZERO,D3D12_BLEND_OP_ADD,D3D12_LOGIC_OP_NOOP,D3D12_COLOR_WRITE_ENABLE_ALL};
+        if(self->blend_state) pipeline.BlendState=self->blend_state->host;
+        pipeline.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;pipeline.RasterizerState.CullMode=D3D12_CULL_MODE_BACK;
+        pipeline.RasterizerState.DepthClipEnable=TRUE;
+        if(self->raster_state) pipeline.RasterizerState=self->raster_state->host;
+        pipeline.DepthStencilState.DepthEnable=self->depth_target!=nullptr;
+        pipeline.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ALL;pipeline.DepthStencilState.DepthFunc=D3D12_COMPARISON_FUNC_LESS;
+        pipeline.DepthStencilState.StencilReadMask=pipeline.DepthStencilState.StencilWriteMask=0xff;
+        pipeline.DepthStencilState.FrontFace=pipeline.DepthStencilState.BackFace={D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_COMPARISON_FUNC_ALWAYS};
+        if(self->depth_state) pipeline.DepthStencilState=self->depth_state->desc;
+        if(!self->depth_target) pipeline.DepthStencilState.DepthEnable=FALSE;
+        if(!stencil_target) pipeline.DepthStencilState.StencilEnable=FALSE;
+        if(dsv_flags&D3D11_DSV_READ_ONLY_DEPTH) pipeline.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ZERO;
+        if(dsv_flags&D3D11_DSV_READ_ONLY_STENCIL) pipeline.DepthStencilState.StencilWriteMask=0;
+        pipeline.NumRenderTargets=num_rtvs;
+        for(UINT i=0;i<num_rtvs;++i) pipeline.RTVFormats[i]=rtv_formats[i];
+        pipeline.DSVFormat=dsv_format;
+        hr=self->device->d3d12->CreateGraphicsPipelineState(&pipeline,IID_PPV_ARGS(&compiled));
+        if(SUCCEEDED(hr))self->device->graphics_pipelines.emplace(pso_key,Device::GraphicsPipeline{root,compiled});
         else {
             static std::atomic<UINT> observations{0};
             const auto& r=pipeline.RasterizerState;const auto& b=pipeline.BlendState;
@@ -5302,15 +5568,20 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     if(FAILED(hr)) return failed(hr,__LINE__);
     VisibleHeap resource_heap,sampler_heap;
     std::vector<ConstantWindow> constant_windows;
+    std::vector<std::pair<ConstantCacheKey,D3D12_CONSTANT_BUFFER_VIEW_DESC>> draw_constant_cache;
     if(resources) hr=acquire_visible_heap(self->device->d3d12,self->device->visible_heaps,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,resources,resource_heap);
     if(SUCCEEDED(hr) && samplers) hr=acquire_visible_heap(self->device->d3d12,self->device->visible_heaps,D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,samplers,sampler_heap);
     if(FAILED(hr)) return failed(hr,__LINE__);
     for(UINT t=0;t<table_count;++t) {
         const auto& table=tables[t];const auto type=table.kind==2 ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        const UINT step=self->device->d3d12->GetDescriptorHandleIncrementSize(type);
-        auto handle=(table.kind==2 ? sampler_heap : resource_heap).cpu();handle.ptr+=SIZE_T(table.offset)*step;
-        for(UINT at=0;at<table.slots.size();++at,handle.ptr+=step) {
-            const UINT i=table.slots[at];
+        const auto& heap_slice=(table.kind==2 ? sampler_heap : resource_heap);
+        const UINT step=heap_slice.step;
+        auto handle=heap_slice.cpu();handle.ptr+=SIZE_T(table.offset)*step;
+        const auto& slots=table.source->slots;
+        const auto& reflected_indices=table.source->reflected_indices;
+        const auto& shader_bindings=self->shaders[table.stage]->bindings;
+        for(UINT at=0;at<slots.size();++at,handle.ptr+=step) {
+            const UINT i=slots[at];
             if(table.kind==0) {
                 auto* buffer=self->constants[table.stage][i];if(!buffer) {
                     // An unbound D3D11 constant buffer reads zero (native 18001f6a0 null bindings).
@@ -5318,16 +5589,17 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
                 }
                 const auto copied=constant_windows.size();D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};
                 const auto TMPT0=measure ? timing_tick():0;
-                hr=constant_view(self,table.stage,i,desc,constant_windows);if(FAILED(hr))return failed(hr,__LINE__);
-                if(measure && copied!=constant_windows.size()) {auto& t=self->device->timing;t.TMPCB_time+=timing_tick()-TMPT0;
-                    t.TMPCB_aligned+=!(UINT64(self->constant_ranges[table.stage][i].first)*16%256);t.TMPCB_bytes+=desc.SizeInBytes;}
+                bool did_copy=false;
+                hr=constant_view(self,table.stage,i,desc,constant_windows,&draw_constant_cache,&did_copy);if(FAILED(hr))return failed(hr,__LINE__);
+                if(measure && did_copy) {auto& tm=self->device->timing;tm.TMPCB_time+=timing_tick()-TMPT0;
+                    tm.TMPCB_aligned+=!(UINT64(self->constant_ranges[table.stage][i].first)*16%256);tm.TMPCB_bytes+=desc.SizeInBytes;}
                 // A private window owns the GPU input; its canonical parent was synchronized during the copy.
                 if(copied==constant_windows.size() && desc.BufferLocation && !use(buffer,false,D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))return unsupported(__LINE__);
                 self->device->d3d12->CreateConstantBufferView(&desc,handle);
             } else if(table.kind==1) {
                 auto* view=self->shader_resources[table.stage==2 ? 3 : table.stage==1 ? 0 : 4][i];
                 if(!view) {
-                    if(!write_null_view(self->device,reflected_views[table.stage][i],false,handle)) return unsupported(__LINE__);
+                    if(!write_null_view(self->device,&shader_bindings[reflected_indices[at]],false,handle)) return unsupported(__LINE__);
                     continue;
                 }
                 if(!view->heap) return unsupported(__LINE__);
@@ -5344,7 +5616,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
             } else if(table.kind==3) {
                 auto* view=self->pixel_uavs[i];
                 if(!view) {
-                    if(!write_null_view(self->device,reflected_uavs[i],true,handle)) return unsupported(__LINE__);
+                    if(!write_null_view(self->device,&shader_bindings[reflected_indices[at]],true,handle)) return unsupported(__LINE__);
                     continue;
                 }
                 if(view->resource->vtable==texture_vtable().data()) {
@@ -5368,21 +5640,24 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     // Reference 1401fca90 clears unused VBVs and prepares only the input layout's slot mask.
     UINT vertex_slots=0;
     if(self->input_layout)for(const auto& element:self->input_layout->elements)vertex_slots|=1u<<element.InputSlot;
-    if(measure)for(UINT i=0;i<vertices.size();++i)if(!(vertex_slots&(1u<<i)) && self->vertex_buffers[i])
-        self->device->timing.unused_vertex_bytes+=self->vertex_buffers[i]->desc.standard.ByteWidth;
-    for(UINT i=0;i<vertices.size();++i) if((vertex_slots&(1u<<i)) && self->vertex_buffers[i]) {
+    if(measure)for(UINT32 m=self->vb_bound_mask&~vertex_slots;m;m&=m-1)
+        self->device->timing.unused_vertex_bytes+=self->vertex_buffers[std::countr_zero(m)]->desc.standard.ByteWidth;
+    for(UINT32 m=vertex_slots&self->vb_bound_mask;m;m&=m-1) {
+        const UINT i=UINT(std::countr_zero(m));
         auto* buffer=self->vertex_buffers[i];
         if(self->vertex_offsets[i]>buffer->desc.standard.ByteWidth || !use(buffer,false,D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)) return E_INVALIDARG;
         // Native IA bounds use the logical buffer extent, including its original layout/stride.
         vertices[i]={buffer->gpu.resource->GetGPUVirtualAddress()+buffer->gpu.offset+self->vertex_offsets[i],buffer->desc.standard.ByteWidth-self->vertex_offsets[i],self->vertex_strides[i]};
     }
+    const UINT vb_count=vertex_slots ? (32u-UINT(std::countl_zero(vertex_slots))) : 0u;
     // Zero-size VBVs preserve native null bindings (DirectX Resource Binding spec, transparent descriptors).
     bool trace_draw_state=graphics_diagnostics.load() && self->completed_draws<2;
+    const bool blend0_enable=self->blend_state && self->blend_state->host.RenderTarget[0].BlendEnable;
     if(graphics_diagnostics.load() && !trace_draw_state && indexed && !indirect && instances==1 && count>=3000 &&
-        self->shaders[0] && pipeline.NumRenderTargets && !pipeline.BlendState.RenderTarget[0].BlendEnable && pipeline.SampleDesc.Count>1 &&
-        self->viewport_count && self->viewports[0].Width>=1280 && pipeline.DepthStencilState.DepthEnable) {
+        self->shaders[0] && num_rtvs && !blend0_enable && samples.Count>1 &&
+        self->viewport_count && self->viewports[0].Width>=1280 && ds_depth_enable) {
         using Key=std::tuple<Shader*,Shader*,UINT,UINT>;
-        static std::vector<Key> observed;const Key key{self->shaders[1],self->shaders[0],pipeline.DepthStencilState.DepthWriteMask,pipeline.DepthStencilState.DepthFunc};
+        static std::vector<Key> observed;const Key key{self->shaders[1],self->shaders[0],UINT(ds_depth_write_mask),UINT(ds_depth_func)};
         if(observed.size()<12 && std::find(observed.begin(),observed.end(),key)==observed.end()) {
             observed.push_back(key);trace_draw_state=true;
         }
@@ -5393,12 +5668,15 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
             trace_draw_state=rgba_states.fetch_add(1)<2;
     }
     if (trace_draw_state) {
+        const D3D12_RASTERIZER_DESC diag_raster=self->raster_state ? self->raster_state->host : D3D12_RASTERIZER_DESC{D3D12_FILL_MODE_SOLID,D3D12_CULL_MODE_BACK,FALSE,0,0.f,0.f,TRUE,FALSE,FALSE,0,D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF};
+        const UINT8 diag_write_mask=self->blend_state ? self->blend_state->host.RenderTarget[0].RenderTargetWriteMask : D3D12_COLOR_WRITE_ENABLE_ALL;
         std::fprintf(stderr,"xone-era: draw state indexed=%u count=%u first=%u mask=0x%X targets=%u layout=%zu cull=%u blend=%u write=0x%X depth=%u\n",
-            indexed,count,first,pipeline.SampleMask,pipeline.NumRenderTargets,self->input_layout ? self->input_layout->elements.size() : 0,
-            pipeline.RasterizerState.CullMode,pipeline.BlendState.RenderTarget[0].BlendEnable,
-            pipeline.BlendState.RenderTarget[0].RenderTargetWriteMask,pipeline.DepthStencilState.DepthEnable);
-        const auto& ds=pipeline.DepthStencilState;
-        for(UINT i=0;i<counts[0][1];++i) {
+            indexed,count,first,self->sample_mask,num_rtvs,self->input_layout ? self->input_layout->elements.size() : 0,
+            diag_raster.CullMode,UINT(blend0_enable),diag_write_mask,UINT(ds_depth_enable));
+        D3D12_DEPTH_STENCIL_DESC ds{};ds.DepthEnable=ds_depth_enable;ds.DepthWriteMask=ds_depth_write_mask;ds.DepthFunc=ds_depth_func;
+        ds.StencilEnable=ds_stencil_enable;ds.StencilWriteMask=ds_stencil_write_mask;ds.StencilReadMask=self->depth_state ? self->depth_state->desc.StencilReadMask : 0xff;
+        if(self->depth_state){ds.FrontFace=self->depth_state->desc.FrontFace;ds.BackFace=self->depth_state->desc.BackFace;}
+        if(self->shaders[0]) for(const UINT i:self->shaders[0]->precomputed_tables[1].slots) {
             const auto* view=self->shader_resources[4][i];
             if(!view) {std::fprintf(stderr,"xone-era: draw composition SRV%u=null\n",i);continue;}
             if(view->resource->vtable==texture_vtable().data()) {
@@ -5408,7 +5686,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
             }
         }
         std::fprintf(stderr,"xone-era: draw composition base=%d rtv=%u samples=%u front_ccw=%u depth_func=%u stencil=%u ref=%u read=0x%X write=0x%X front=%u/%u/%u/%u back=%u/%u/%u/%u\n",
-            base,pipeline.RTVFormats[0],pipeline.SampleDesc.Count,pipeline.RasterizerState.FrontCounterClockwise,ds.DepthFunc,ds.StencilEnable,
+            base,rtv_formats[0],samples.Count,diag_raster.FrontCounterClockwise,ds.DepthFunc,ds.StencilEnable,
             self->stencil_reference,ds.StencilReadMask,ds.StencilWriteMask,ds.FrontFace.StencilFunc,ds.FrontFace.StencilFailOp,ds.FrontFace.StencilDepthFailOp,ds.FrontFace.StencilPassOp,
             ds.BackFace.StencilFunc,ds.BackFace.StencilFailOp,ds.BackFace.StencilDepthFailOp,ds.BackFace.StencilPassOp);
         for (UINT i=0;i<self->viewport_count;++i) {
@@ -5437,9 +5715,9 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         }
         for (UINT stage=0;stage<2;++stage) if(self->shaders[stage]) {
             diagnose_shader(reinterpret_cast<std::uintptr_t>(self->shaders[stage]->code.data()),self->shaders[stage]->code.size(),true);
-            for (UINT i=0;i<counts[stage][0];++i) {
+            for (const UINT i:self->shaders[stage]->precomputed_tables[0].slots) {
                 const auto* buffer=self->constants[stage][i];
-                if(!used[stage][0][i] || !buffer) continue;
+                if(!buffer) continue;
                 std::array<FLOAT,16> values{};SIZE_T read=0;
                 const auto& range=self->constant_ranges[stage][i];
                 const SIZE_T offset=SIZE_T(range.first)*16;
@@ -5464,8 +5742,9 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         const auto writes=D3D12_RESOURCE_STATE_RENDER_TARGET|D3D12_RESOURCE_STATE_DEPTH_WRITE|D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         return !(entry.state&writes) || (entry.texture && entry.gpu->composite);
     });
-    constexpr UINT64 batch_input_limit=8u<<20;
-    UINT64 input_bytes=0;for(const auto& entry:uses)if(!entry.texture)input_bytes+=(entry.gpu->size+65535)&~UINT64{65535};
+    constexpr UINT64 batch_input_limit=32u<<20;
+    UINT64 input_bytes=0;
+    if(measure) for(const auto& entry:uses)if(!entry.texture)input_bytes+=(entry.gpu->size+65535)&~UINT64{65535};
     // Only new snapshots occupy a batch: constant windows now, buffer uploads after ingress. A current
     // buffer is reused without a copy, so its size alone does not end the batch.
     UINT64 snapshot_bytes=0;for(const auto& window:constant_windows)snapshot_bytes+=window.size; // Page-carved, 256-byte aligned.
@@ -5478,7 +5757,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     if(graphics_diagnostics.load() && !batched && self->replaying) {
         static std::atomic<UINT> summaries{0};
         if(summaries.fetch_add(1)<8)std::fprintf(stderr,"xone-era: unbatched replay count=%u indexed=%u scope=%u queueable=%u targets=%u samples=%u\n",
-            count,UINT(indexed),UINT(self->draw_batch && self->draw_batch->enabled),UINT(queued),pipeline.NumRenderTargets,pipeline.SampleDesc.Count);
+            count,UINT(indexed),UINT(self->draw_batch && self->draw_batch->enabled),UINT(queued),num_rtvs,samples.Count);
         static std::vector<TitleGpuResource*> observed;
         for(const auto& entry:uses)if((entry.state&(D3D12_RESOURCE_STATE_RENDER_TARGET|D3D12_RESOURCE_STATE_DEPTH_WRITE|D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) &&
             (!entry.texture || !entry.gpu->composite) && observed.size()<8 && std::find(observed.begin(),observed.end(),entry.gpu)==observed.end()) {
@@ -5490,38 +5769,50 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     if(self->draw_batch && self->draw_batch->draws) {
         if(!batched || snapshot_bytes>batch_input_limit-self->draw_batch->input_bytes){++TMPFIN[batched ? 3:2];finish_draw_batch(self);}
         else for(const auto& entry:uses) {
-            const auto open=std::find_if(self->draw_batch->open_textures.begin(),self->draw_batch->open_textures.end(),[&](const auto& o){return o.gpu==entry.gpu;});
-            if(open!=self->draw_batch->open_textures.end()) {
-                if(entry.texture && open->state==entry.state && open->first_mip==entry.first_mip)continue;
-                // A changed use ends only this texture; its next begin resumes in the same list.
-                if(FAILED(end_title_gpu_texture(*open->gpu,self->command_list.Get()))) {finish_draw_batch(self);break;}
-                self->draw_batch->open_textures.erase(open);
+            if(entry.texture) {
+                const auto open=self->draw_batch->open_textures.find(entry.gpu);
+                if(open!=self->draw_batch->open_textures.end()) {
+                    if(open->second.state==entry.state && open->second.first_mip==entry.first_mip)continue;
+                    // A changed use ends only this texture; its next begin resumes in the same list.
+                    if(FAILED(end_title_gpu_texture(*entry.gpu,self->command_list.Get()))) {finish_draw_batch(self);break;}
+                    self->draw_batch->open_textures.erase(open);
+                }
+            } else {
+                const auto open=self->draw_batch->open_buffers.find(entry.gpu);
+                if(open!=self->draw_batch->open_buffers.end()) {
+                    if(open->second.state==entry.state && open->second.token.unchanged())continue;
+                    if(FAILED(end_title_gpu_buffer(*entry.gpu,self->command_list.Get()))) {finish_draw_batch(self);break;}
+                    self->draw_batch->open_buffers.erase(open);
+                }
             }
             const auto allowed=can_begin_title_gpu_resource(*entry.gpu,self->command_list.Get(),entry.state,self->device->queue,entry.first_mip);
             if(FAILED(allowed)) {++TMPFIN[4];finish_draw_batch(self);break;}
         }
     }
     if(!self->submission_fence) hr=self->device->d3d12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&self->submission_fence));
-    Microsoft::WRL::Wrappers::Event completed(CreateEventW(nullptr,FALSE,FALSE,nullptr));
-    if(!completed.IsValid()) return HRESULT_FROM_WIN32(GetLastError());
     if(SUCCEEDED(hr) && !self->command_allocator) hr=self->device->d3d12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&self->command_allocator));
     if(SUCCEEDED(hr)) {
-        if(!self->command_list) hr=self->device->d3d12->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,self->command_allocator.Get(),compiled.Get(),IID_PPV_ARGS(&self->command_list));
-        else if(!batched || !self->draw_batch->draws) {hr=self->command_allocator->Reset();if(SUCCEEDED(hr)) hr=self->command_list->Reset(self->command_allocator.Get(),compiled.Get());}
+        if(!self->command_list) {
+            hr=self->device->d3d12->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,self->command_allocator.Get(),compiled.Get(),IID_PPV_ARGS(&self->command_list));
+            if(self->draw_batch)self->draw_batch->cmd_state.valid=false;
+        } else if(!batched || !self->draw_batch->draws) {
+            hr=self->command_allocator->Reset();if(SUCCEEDED(hr)) hr=self->command_list->Reset(self->command_allocator.Get(),compiled.Get());
+            if(self->draw_batch)self->draw_batch->cmd_state.valid=false;
+        }
     }
     if(FAILED(hr)) return failed(hr,__LINE__);
     const auto ingress_started=measure ? timing_tick() : 0;
-    const auto open_texture=[&](const auto& entry) {
-        if(!batched || !entry.texture)return false;
-        const auto& open=self->draw_batch->open_textures;
-        return std::any_of(open.begin(),open.end(),[&](const auto& o){return o.gpu==entry.gpu;});
+    const auto is_open=[&](const Use& entry) {
+        if(!batched)return false;
+        return entry.texture ? self->draw_batch->open_textures.contains(entry.gpu) : self->draw_batch->open_buffers.contains(entry.gpu);
     };
     for(auto& entry : uses) {
         const bool read_only=!(entry.state&(D3D12_RESOURCE_STATE_RENDER_TARGET|D3D12_RESOURCE_STATE_DEPTH_WRITE|D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-        if(open_texture(entry))continue; // Already in this state in the batch's list.
+        if(is_open(entry))continue; // Already in this state in the batch's list.
+        if(entry.texture && self->draw_batch)self->draw_batch->cmd_state.valid=false; // MSAA/GPU-detile ingress may alter command list state.
         const auto entry_started=measure ? timing_tick() : 0;
         UINT64 uploaded_bytes=0;
-        hr=entry.texture ? begin_title_gpu_texture(*entry.gpu,self->command_list.Get(),entry.state,false,nullptr,read_only,queued || read_only ? self->device->queue:nullptr,entry.first_mip) : begin_title_gpu_buffer(*entry.gpu,self->command_list.Get(),entry.state,read_only,queued || read_only ? self->device->queue:nullptr,true,&uploaded_bytes);
+        hr=entry.texture ? begin_title_gpu_texture(*entry.gpu,self->command_list.Get(),entry.state,false,nullptr,read_only,queued || read_only ? self->device->queue:nullptr,entry.first_mip) : begin_title_gpu_buffer(*entry.gpu,self->command_list.Get(),entry.state,read_only,queued || read_only ? self->device->queue:nullptr,true,&uploaded_bytes,batched ? &entry.token:nullptr);
         snapshot_bytes+=(uploaded_bytes+65535)&~UINT64{65535};
         if(measure && !entry.texture && SUCCEEDED(hr)) {
             const auto flags=static_cast<Buffer*>(entry.owner)->desc.standard.BindFlags;
@@ -5552,7 +5843,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
             std::fprintf(stderr,"xone-era: draw resource ingress failed backing=%p format=%u samples=%u state=0x%X\n",
                 static_cast<std::uint8_t*>(entry.gpu->allocation)+entry.gpu->canonical_offset,entry.gpu->resource->GetDesc().Format,entry.gpu->resource->GetDesc().SampleDesc.Count,entry.state);
             std::fprintf(stderr,"xone-era: draw depth enabled=%u stencil=%u write=%u resource flags=0x%X %llux%u\n",
-                pipeline.DepthStencilState.DepthEnable,pipeline.DepthStencilState.StencilEnable,pipeline.DepthStencilState.DepthWriteMask,
+                UINT(ds_depth_enable),UINT(ds_stencil_enable),UINT(ds_depth_write_mask),
                 entry.gpu->resource->GetDesc().Flags,entry.gpu->resource->GetDesc().Width,entry.gpu->resource->GetDesc().Height);
             for(UINT stage=0;stage<self->shader_resources.size();++stage)for(UINT slot=0;slot<self->shader_resources[stage].size();++slot) {
                 auto* view=self->shader_resources[stage][slot];
@@ -5570,51 +5861,105 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
             [](void* p){static_cast<Device*>(p)->call_stream->request_drain();},self->device)))return failed(E_INVALIDARG,__LINE__);
     }
     if(measure)self->device->timing.ingress+=timing_tick()-ingress_started;
-    // MSAA ingress records its own draw and changes the command list's pipeline state.
-    self->command_list->SetPipelineState(compiled.Get());
-    self->command_list->SetGraphicsRootSignature(root.Get());
+    // MSAA ingress records its own draw and changes the command list's pipeline state; cmd_state.valid tracks this.
+    auto* cmd_state=batched ? &self->draw_batch->cmd_state : nullptr;
+    const bool valid_state=cmd_state && cmd_state->valid;
+    if(!valid_state || cmd_state->pso!=compiled.Get()) {
+        self->command_list->SetPipelineState(compiled.Get());
+        if(cmd_state)cmd_state->pso=compiled.Get();
+    }
+    if(!valid_state || cmd_state->root!=root.Get()) {
+        self->command_list->SetGraphicsRootSignature(root.Get());
+        if(cmd_state)cmd_state->root=root.Get();
+    }
     ID3D12DescriptorHeap* heaps[2]{};UINT heap_count=0;
     if(resource_heap) heaps[heap_count++]=resource_heap.Get();if(sampler_heap) heaps[heap_count++]=sampler_heap.Get();
-    if(heap_count) self->command_list->SetDescriptorHeaps(heap_count,heaps);
+    if(heap_count && (!valid_state || cmd_state->heap_count!=heap_count || cmd_state->heaps[0]!=heaps[0] || (heap_count>1 && cmd_state->heaps[1]!=heaps[1]))) {
+        self->command_list->SetDescriptorHeaps(heap_count,heaps);
+        if(cmd_state){cmd_state->heap_count=heap_count;cmd_state->heaps[0]=heaps[0];cmd_state->heaps[1]=heaps[1];}
+    }
     for(UINT t=0;t<table_count;++t) {
-        const auto& table=tables[t];const auto type=table.kind==2 ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        auto handle=(table.kind==2 ? sampler_heap : resource_heap).gpu();
-        handle.ptr+=UINT64(table.offset)*self->device->d3d12->GetDescriptorHandleIncrementSize(type);
+        const auto& table=tables[t];
+        const auto& heap_slice=(table.kind==2 ? sampler_heap : resource_heap);
+        auto handle=heap_slice.gpu();
+        handle.ptr+=UINT64(table.offset)*heap_slice.step;
         self->command_list->SetGraphicsRootDescriptorTable(t,handle);
     }
     std::array<D3D12_CPU_DESCRIPTOR_HANDLE,D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> outputs{};
-    for(UINT i=0;i<pipeline.NumRenderTargets;++i) outputs[i]=self->render_targets[i]->host;
-    self->command_list->OMSetRenderTargets(pipeline.NumRenderTargets,outputs.data(),FALSE,self->depth_target ? &self->depth_target->host : nullptr);
+    for(UINT i=0;i<num_rtvs;++i) outputs[i]=self->render_targets[i]->host;
+    const bool has_dsv=self->depth_target!=nullptr;
+    const D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle=has_dsv ? self->depth_target->host : D3D12_CPU_DESCRIPTOR_HANDLE{};
+    bool rt_changed=!valid_state || cmd_state->rtv_count!=num_rtvs || cmd_state->has_dsv!=has_dsv || (has_dsv && cmd_state->dsv.ptr!=dsv_handle.ptr);
+    for(UINT i=0;!rt_changed && i<num_rtvs;++i)if(cmd_state->rtvs[i].ptr!=outputs[i].ptr)rt_changed=true;
+    if(rt_changed) {
+        self->command_list->OMSetRenderTargets(num_rtvs,outputs.data(),FALSE,has_dsv ? &dsv_handle : nullptr);
+        if(cmd_state){cmd_state->rtv_count=num_rtvs;cmd_state->rtvs=outputs;cmd_state->has_dsv=has_dsv;cmd_state->dsv=dsv_handle;}
+    }
     std::array<D3D12_VIEWPORT,D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> viewports{};
     for(UINT i=0;i<self->viewport_count;++i) {const auto& v=self->viewports[i];viewports[i]={v.TopLeftX,v.TopLeftY,v.Width,v.Height,v.MinDepth,v.MaxDepth};}
-    self->command_list->RSSetViewports(self->viewport_count,viewports.data());
-    // Draws without color/depth attachments are valid; their shader outputs are discarded by the native pipeline.
-    auto* attachment=self->render_targets[0] ? self->render_targets[0] : self->depth_target;
-    D3D12_RECT scissor{LONG(D3D12_VIEWPORT_BOUNDS_MIN),LONG(D3D12_VIEWPORT_BOUNDS_MIN),LONG(D3D12_VIEWPORT_BOUNDS_MAX),LONG(D3D12_VIEWPORT_BOUNDS_MAX)};
-    if(attachment) {
-        const auto& extent=static_cast<Texture*>(attachment->resource)->desc.standard;
-        scissor={0,0,LONG(extent.Width),LONG(extent.Height)};
+    bool vp_changed=!valid_state || cmd_state->vp_count!=self->viewport_count ||
+        std::memcmp(cmd_state->vps.data(),viewports.data(),SIZE_T(self->viewport_count)*sizeof(D3D12_VIEWPORT))!=0;
+    if(vp_changed) {
+        self->command_list->RSSetViewports(self->viewport_count,viewports.data());
+        if(cmd_state){cmd_state->vp_count=self->viewport_count;std::memcpy(cmd_state->vps.data(),viewports.data(),SIZE_T(self->viewport_count)*sizeof(D3D12_VIEWPORT));}
     }
+    // Draws without color/depth attachments are valid; their shader outputs are discarded by the native pipeline.
+    std::array<D3D12_RECT,D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> effective_scissors{};
+    UINT effective_scissor_count=0;
     if(self->raster_state && self->raster_state->desc.ScissorEnable) {
-        if(self->scissor_count)self->command_list->RSSetScissorRects(self->scissor_count,self->scissors.data());
+        if(self->scissor_count){effective_scissor_count=self->scissor_count;std::copy_n(self->scissors.begin(),effective_scissor_count,effective_scissors.begin());}
         else {
             // Reference empty clip: a valid native rectangle outside every legal viewport.
-            decltype(self->scissors) empty;
             constexpr LONG edge=LONG(D3D12_VIEWPORT_BOUNDS_MAX);
-            empty.fill({edge,edge,edge+1,edge+1});
-            self->command_list->RSSetScissorRects((std::max)(1u,self->viewport_count),empty.data());
+            effective_scissor_count=(std::max)(1u,self->viewport_count);
+            std::fill_n(effective_scissors.begin(),effective_scissor_count,D3D12_RECT{edge,edge,edge+1,edge+1});
+        }
+    } else {
+        auto* attachment=self->render_targets[0] ? self->render_targets[0] : self->depth_target;
+        D3D12_RECT scissor{LONG(D3D12_VIEWPORT_BOUNDS_MIN),LONG(D3D12_VIEWPORT_BOUNDS_MIN),LONG(D3D12_VIEWPORT_BOUNDS_MAX),LONG(D3D12_VIEWPORT_BOUNDS_MAX)};
+        if(attachment) {
+            const auto& extent=static_cast<Texture*>(attachment->resource)->desc.standard;
+            scissor={0,0,LONG(extent.Width),LONG(extent.Height)};
+        }
+        effective_scissor_count=self->viewport_count;
+        std::fill_n(effective_scissors.begin(),effective_scissor_count,scissor);
+    }
+    bool scissor_changed=!valid_state || cmd_state->scissor_count!=effective_scissor_count ||
+        std::memcmp(cmd_state->scissors.data(),effective_scissors.data(),SIZE_T(effective_scissor_count)*sizeof(D3D12_RECT))!=0;
+    if(scissor_changed) {
+        self->command_list->RSSetScissorRects(effective_scissor_count,effective_scissors.data());
+        if(cmd_state){cmd_state->scissor_count=effective_scissor_count;std::memcpy(cmd_state->scissors.data(),effective_scissors.data(),SIZE_T(effective_scissor_count)*sizeof(D3D12_RECT));}
+    }
+    if(!valid_state || std::memcmp(cmd_state->blend_factor.data(),self->blend_factor.data(),sizeof self->blend_factor)!=0) {
+        self->command_list->OMSetBlendFactor(self->blend_factor.data());
+        if(cmd_state)cmd_state->blend_factor=self->blend_factor;
+    }
+    if(!valid_state || cmd_state->stencil_ref!=self->stencil_reference) {
+        self->command_list->OMSetStencilRef(self->stencil_reference);
+        if(cmd_state)cmd_state->stencil_ref=self->stencil_reference;
+    }
+    if(!valid_state || cmd_state->topology!=primitive) {
+        self->command_list->IASetPrimitiveTopology(primitive);
+        if(cmd_state)cmd_state->topology=primitive;
+    }
+    const UINT set_vb_count=(std::max)(vb_count,valid_state ? cmd_state->vb_count : 0u);
+    const bool vb_changed=!valid_state || cmd_state->vb_count!=vb_count ||
+        (set_vb_count && std::memcmp(cmd_state->vbs.data(),vertices.data(),SIZE_T(set_vb_count)*sizeof(D3D12_VERTEX_BUFFER_VIEW))!=0);
+    if(vb_changed) {
+        if(set_vb_count) self->command_list->IASetVertexBuffers(0,set_vb_count,vertices.data());
+        if(cmd_state) {
+            cmd_state->vb_count=vb_count;
+            if(set_vb_count)std::memcpy(cmd_state->vbs.data(),vertices.data(),SIZE_T(set_vb_count)*sizeof(D3D12_VERTEX_BUFFER_VIEW));
         }
     }
-    else {
-        decltype(self->scissors) unclipped;unclipped.fill(scissor);
-        self->command_list->RSSetScissorRects(self->viewport_count,unclipped.data());
+    if(!valid_state || cmd_state->has_ib!=indexed || (indexed && std::memcmp(&cmd_state->ib,&index,sizeof index)!=0)) {
+        self->command_list->IASetIndexBuffer(indexed ? &index : nullptr);
+        if(cmd_state){cmd_state->has_ib=indexed;cmd_state->ib=index;}
     }
-    self->command_list->OMSetBlendFactor(self->blend_factor.data());self->command_list->OMSetStencilRef(self->stencil_reference);
-    self->command_list->IASetPrimitiveTopology(primitive);
-    self->command_list->IASetVertexBuffers(0,UINT(vertices.size()),vertices.data());self->command_list->IASetIndexBuffer(indexed ? &index : nullptr);
+    if(cmd_state)cmd_state->valid=true;
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> probe_pipeline,probe_occlusion;
     Microsoft::WRL::ComPtr<ID3D12Resource> probe_output;
-    if(trace_draw_state && pipeline.SampleDesc.Count>1) {
+    if(trace_draw_state && samples.Count>1) {
         D3D12_QUERY_HEAP_DESC query{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,1,0};
         auto probe_hr=self->device->d3d12->CreateQueryHeap(&query,IID_PPV_ARGS(&probe_pipeline));
         query.Type=D3D12_QUERY_HEAP_TYPE_OCCLUSION;
@@ -5640,10 +5985,14 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         self->command_list->ResolveQueryData(probe_occlusion.Get(),D3D12_QUERY_TYPE_OCCLUSION,0,1,probe_output.Get(),sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
     }
     for(auto& entry : uses) {
-        if(open_texture(entry))continue;
+        if(is_open(entry))continue;
         if(batched && entry.texture && !(entry.state&D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) {
-            self->draw_batch->open_textures.push_back({entry.gpu,entry.state,entry.first_mip});continue;
+            self->draw_batch->open_textures.emplace(entry.gpu,Context::DrawBatch::OpenTexture{entry.state,entry.first_mip});continue;
         }
+        if(batched && !entry.texture && entry.token.can_stay_open) {
+            self->draw_batch->open_buffers.emplace(entry.gpu,Context::DrawBatch::OpenBuffer{entry.state,std::move(entry.token)});continue;
+        }
+        if(batched && (entry.state&D3D12_RESOURCE_STATE_UNORDERED_ACCESS))self->draw_batch->constant_cache.clear();
         hr=entry.texture ? end_title_gpu_texture(*entry.gpu,self->command_list.Get()) : end_title_gpu_buffer(*entry.gpu,self->command_list.Get());
         if(FAILED(hr)) return failed(hr,__LINE__);
     }
@@ -5652,17 +6001,16 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         auto& batch=*self->draw_batch;
         for(const auto& entry:uses) {
             auto* owner=reinterpret_cast<IUnknown*>(entry.owner);
-            if(std::none_of(batch.owners.begin(),batch.owners.end(),[owner](const auto& held){return held.Get()==owner;}))batch.owners.emplace_back(owner);
+            if(batch.owner_set.insert(owner).second)batch.owners.emplace_back(owner);
+            if(batch.resource_set.insert(entry.gpu).second)batch.resources.push_back(entry.gpu);
         }
-        for(const auto& entry:uses)if(std::find(batch.resources.begin(),batch.resources.end(),entry.gpu)==batch.resources.end())
-            batch.resources.push_back(entry.gpu);
         GraphicsSubmission bindings;bindings.resources=std::move(resource_heap);bindings.samplers=std::move(sampler_heap);
         bindings.root=root;bindings.pipeline=compiled;bindings.constant_windows=std::move(constant_windows);
         batch.bindings.push_back(std::move(bindings));++batch.draws;batch.input_bytes+=snapshot_bytes;
         set_title_gpu_batch_drain([](void* p){finish_draw_batch(static_cast<Context*>(p));},self);
-        // Reference 1401bc880/1401bfe90 retains a bounded command stream; native batches
-        // additionally cap draw count so a concurrent CPU observer can request prompt submission.
-        if(batch.draws>=32 || batch.input_bytes>=batch_input_limit || batch.requested.load()){++TMPFIN[batch.draws>=32 ? 5:batch.input_bytes>=batch_input_limit ? 6:7];finish_draw_batch(self);}
+        // Reference 1401fdbc0 submits up to 512 draws per batch; a concurrent CPU observer still triggers prompt submission via requested.
+        constexpr UINT max_batch_draws=512;
+        if(batch.draws>=max_batch_draws || batch.input_bytes>=batch_input_limit || batch.requested.load()){++TMPFIN[batch.draws>=max_batch_draws ? 5:batch.input_bytes>=batch_input_limit ? 6:7];finish_draw_batch(self);}
         submitted=retired=measure ? timing_tick():0;
     } else {
         hr=self->command_list->Close();if(FAILED(hr)) return failed(hr,__LINE__);
@@ -5679,7 +6027,12 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         ID3D12CommandList* lists[]{self->command_list.Get()};self->device->queue->ExecuteCommandLists(1,lists);
         const UINT64 value=++self->submission_value;
         hr=self->device->queue->Signal(self->submission_fence.Get(),value);
-        if(!asynchronous && SUCCEEDED(hr)) hr=self->submission_fence->SetEventOnCompletion(value,completed.Get());
+        Microsoft::WRL::Wrappers::Event completed;
+        if(!asynchronous && SUCCEEDED(hr)) {
+            completed.Attach(CreateEventW(nullptr,FALSE,FALSE,nullptr));
+            if(!completed.IsValid()) hr=HRESULT_FROM_WIN32(GetLastError());
+            else hr=self->submission_fence->SetEventOnCompletion(value,completed.Get());
+        }
         submitted=measure ? timing_tick():0;
         if(!asynchronous && SUCCEEDED(hr) && WaitForSingleObject(completed.Get(),5000)!=WAIT_OBJECT_0) hr=HRESULT_FROM_WIN32(ERROR_TIMEOUT);
         // Keep descriptors/PSO alive on every in-flight failure path.
@@ -5692,7 +6045,8 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     if(!batched)set_title_gpu_batch_drain(nullptr,nullptr);
     if(probe_output) {
         finish_draw_batch(self);
-        hr=self->submission_fence->SetEventOnCompletion(self->submission_value,completed.Get());
+        Microsoft::WRL::Wrappers::Event completed(CreateEventW(nullptr,FALSE,FALSE,nullptr));
+        hr=completed.IsValid() ? self->submission_fence->SetEventOnCompletion(self->submission_value,completed.Get()) : HRESULT_FROM_WIN32(GetLastError());
         if(FAILED(hr) || WaitForSingleObject(completed.Get(),5000)!=WAIT_OBJECT_0)default_trap("draw probe retirement",14);
         void* result=nullptr;const D3D12_RANGE read{0,sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS)+sizeof(UINT64)},unchanged{};
         hr=probe_output->Map(0,&read,&result);
@@ -5702,13 +6056,15 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
             probe_output->Unmap(0,&unchanged);
             std::fprintf(stderr,"xone-era: draw probe count=%u instances=%u vs=%llu clip_in=%llu clip_out=%llu ps=%llu passed_samples=%llu depth_func=%u depth_write=%u stencil=%u reference=%u\n",
                 count,instances,stats.VSInvocations,stats.CInvocations,stats.CPrimitives,stats.PSInvocations,samples_passed,
-                pipeline.DepthStencilState.DepthFunc,pipeline.DepthStencilState.DepthWriteMask,pipeline.DepthStencilState.StencilEnable,self->stencil_reference);
+                UINT(ds_depth_func),UINT(ds_depth_write_mask),UINT(ds_stencil_enable),self->stencil_reference);
         } else std::fprintf(stderr,"xone-era: draw probe read failed 0x%08lX\n",hr);
     }
     if(graphics_diagnostics.load()) if(auto* view=self->shader_resources[4][0];view && view->resource->vtable==texture_vtable().data()) {
         auto* texture=static_cast<Texture*>(view->resource);static std::atomic<UINT> observations{0};
         if(texture->desc.standard.Width>=1280 && texture->desc.standard.Format==DXGI_FORMAT_R8G8B8A8_UNORM && observations.fetch_add(1)<6) {
-            std::fprintf(stderr,"xone-era: RGBA draw pixels target=%p depth=%u func=%u blend=%u src=%u dst=%u count=%u\n",self->render_targets[0],pipeline.DepthStencilState.DepthEnable,pipeline.DepthStencilState.DepthFunc,pipeline.BlendState.RenderTarget[0].BlendEnable,pipeline.BlendState.RenderTarget[0].SrcBlend,pipeline.BlendState.RenderTarget[0].DestBlend,count);
+            const auto src_blend=self->blend_state ? self->blend_state->host.RenderTarget[0].SrcBlend : D3D12_BLEND_ONE;
+            const auto dst_blend=self->blend_state ? self->blend_state->host.RenderTarget[0].DestBlend : D3D12_BLEND_ZERO;
+            std::fprintf(stderr,"xone-era: RGBA draw pixels target=%p depth=%u func=%u blend=%u src=%u dst=%u count=%u\n",self->render_targets[0],UINT(ds_depth_enable),UINT(ds_depth_func),UINT(blend0_enable),UINT(src_blend),UINT(dst_blend),count);
             diagnose_presented_pixels(texture,self->completed_draws+1,"RGBA source");
             if(self->render_targets[0])diagnose_presented_pixels(static_cast<Texture*>(self->render_targets[0]->resource),self->completed_draws+1,"RGBA output");
         }
@@ -5723,7 +6079,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         timing_ms(retired-bound),timing_ms(timing_tick()-retired),timing_ms(timing_tick()-started),UINT(pipeline_cached),self->device->graphics_pipelines.size(),UINT(asynchronous),self->device->submissions.size());
     static std::atomic<UINT> replay_observations{0};
     if (graphics_diagnostics.load() && (self->completed_draws<8 || (self->replaying && replay_observations.fetch_add(1)<8))) {
-        for (UINT i=0;i<counts[0][1];++i) {
+        if(self->shaders[0]) for (const UINT i:self->shaders[0]->precomputed_tables[1].slots) {
             const auto* view=self->shader_resources[4][i];
             if (view && view->resource->vtable==texture_vtable().data()) {
                 auto* texture=static_cast<Texture*>(view->resource);
@@ -5862,8 +6218,6 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
         self->device->d3d12->CopyDescriptorsSimple(1,destination,sampler->host,D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     }
     if(!self->submission_fence) hr=self->device->d3d12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&self->submission_fence));
-    Microsoft::WRL::Wrappers::Event completed(CreateEventW(nullptr,FALSE,FALSE,nullptr));
-    if(!completed.IsValid()) return HRESULT_FROM_WIN32(GetLastError());
     if(SUCCEEDED(hr) && !self->command_allocator) hr=self->device->d3d12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&self->command_allocator));
     if(SUCCEEDED(hr)) {
         if(!self->command_list) hr=self->device->d3d12->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,self->command_allocator.Get(),pipeline.Get(),IID_PPV_ARGS(&self->command_list));
@@ -5917,7 +6271,12 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
     ID3D12CommandList* lists[]{self->command_list.Get()};self->device->queue->ExecuteCommandLists(1,lists);
     const UINT64 value=++self->submission_value;
     hr=self->device->queue->Signal(self->submission_fence.Get(),value);
-    if(!asynchronous && SUCCEEDED(hr)) hr=self->submission_fence->SetEventOnCompletion(value,completed.Get());
+    Microsoft::WRL::Wrappers::Event completed;
+    if(!asynchronous && SUCCEEDED(hr)) {
+        completed.Attach(CreateEventW(nullptr,FALSE,FALSE,nullptr));
+        if(!completed.IsValid()) hr=HRESULT_FROM_WIN32(GetLastError());
+        else hr=self->submission_fence->SetEventOnCompletion(value,completed.Get());
+    }
     if(!asynchronous && SUCCEEDED(hr) && WaitForSingleObject(completed.Get(),5000)!=WAIT_OBJECT_0) hr=HRESULT_FROM_WIN32(ERROR_TIMEOUT);
     if(FAILED(hr)) default_trap("compute submission retirement",41);
     if(asynchronous)publish_graphics_submission(self,std::move(retained),value);
@@ -6657,11 +7016,16 @@ HRESULT execute_command_list(Context* self,CommandList* list,const Context& inhe
         Context* context;
         explicit BatchScope(Context* value):context(value) {
             context->draw_batch->enabled=true;
+            context->draw_batch->constant_cache.clear();
             set_title_gpu_batch_drain([](void* p){finish_draw_batch(static_cast<Context*>(p));},context);
         }
         // Legacy immediate draws keep their batch open with its drain registered (execute_draw); list
         // boundaries do the same, so many small bundles share one submission until a CPU/fence/present drain.
-        ~BatchScope() {if(context->device->legacy)return;finish_draw_batch(context);context->draw_batch->enabled=false;set_title_gpu_batch_drain(nullptr,nullptr);}
+        ~BatchScope() {
+            context->draw_batch->constant_cache.clear();
+            if(context->device->legacy)return;
+            finish_draw_batch(context);context->draw_batch->enabled=false;set_title_gpu_batch_drain(nullptr,nullptr);
+        }
     } batch_scope(self);
     for(SIZE_T i=0;i<list->commands.size();++i) {
         auto& command=*list->commands[i];
@@ -6675,11 +7039,13 @@ HRESULT execute_command_list(Context* self,CommandList* list,const Context& inhe
                     auto* view=inherited.shader_resources[source_stage][source_slot];
                     auto*& bound=command.state->shader_resources[stage][slot];
                     if(view!=bound) {if(view)view_add_ref(view);if(bound)view_release(bound);bound=view;}
+                    set_srv_mask_bit(command.state->srv_bound_mask[stage],slot,bound!=nullptr);
                 }
                 for(const auto& [stage,slot,source_stage,source_slot]:command.state->constant_inheritance) {
                     auto* buffer=inherited.constants[source_stage][source_slot];
                     auto*& bound=command.state->constants[stage][slot];
                     if(buffer!=bound) {if(buffer)add_ref(buffer);if(bound)buffer_release(bound);bound=buffer;}
+                    set_mask_bit(command.state->cb_bound_mask[stage],slot,bound!=nullptr);
                     command.state->constant_ranges[stage][slot]=inherited.constant_ranges[source_stage][source_slot];
                 }
                 if(command.kind==RecordedCommand::execute_list)

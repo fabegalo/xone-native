@@ -87,11 +87,15 @@ struct BufferInputProof {
 // Reference 1401de050/1401ddea0 stamps CPU-written pages (write watch) so GPU inputs re-upload only
 // dirty pages. Graphics memory here is a file mapping without write watch, so armed pages are read-only
 // and the first write fault marks the page dirty and restores write access.
-struct DirtyPageVersion { UINT64 value=0;SIZE_T references=0,active=0; };
+struct DirtyPages;
+struct DirtyPageVersion { UINT64 value=0;SIZE_T references=0,active=0;std::vector<DirtyPages*> owners; };
 struct DirtyPages {
     std::uintptr_t base=0;
     std::vector<DirtyPageVersion*> pages; // Stable nodes in dirty_page_versions, one per 4-KiB page.
     std::vector<UINT64> observed;
+    std::atomic<UINT64> fault_seq{0};
+    UINT64 clean_seq=0;
+    UINT heavy_fault_streak=0;
     bool armed=false;
     bool published=false; // The native buffer image matches the armed pages outside dirty ones.
 };
@@ -105,6 +109,7 @@ struct GpuWindow {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     D3D12_RESOURCE_FLAGS native_flags=D3D12_RESOURCE_FLAG_NONE;
     std::shared_ptr<DirtyPages> dirty;
+    UINT dirty_backoff=0,dirty_backoff_limit=1;
     unsigned owners = 0;
     TitleGpuResource* active = nullptr;
     std::atomic<bool>* batch_request=nullptr;
@@ -2183,9 +2188,18 @@ HRESULT copy_title_gpu_batch_input(TitleGpuResource& resource,std::size_t offset
                 if(alias->cpu)return S_FALSE;
             }
             auto* source=static_cast<const BYTE*>(resource.allocation)+resource.canonical_offset+offset;
-            const auto synchronized=cpu_memory_access(source,bytes,false,false,false,false);
-            if(synchronized==E_PENDING)return S_FALSE;
-            if(FAILED(synchronized))return synchronized;
+            if(!watched_virtual.empty()) {
+                const auto start=reinterpret_cast<std::uintptr_t>(source);
+                if(bytes>UINTPTR_MAX-start)return E_INVALIDARG;
+                bool overlaps_watch=false;
+                for(auto current=watched_virtual.lower_bound(start&~std::uintptr_t(4095));current!=watched_virtual.end() && current->first<start+bytes;++current)
+                    if(current->second.first){overlaps_watch=true;break;}
+                if(overlaps_watch) {
+                    const auto synchronized=cpu_memory_access(source,bytes,false,false,false,false);
+                    if(synchronized==E_PENDING)return S_FALSE;
+                    if(FAILED(synchronized))return synchronized;
+                }
+            }
             std::memcpy(destination,source,bytes);
             return S_OK;
         }
@@ -2303,6 +2317,10 @@ static bool protect_pages(std::uintptr_t start,SIZE_T size,DWORD protection) {
     }
     return true;
 }
+static void bump_dirty_page(DirtyPageVersion& page) {
+    ++page.value;
+    for(auto* tracker:page.owners)tracker->fault_seq.fetch_add(1,std::memory_order_release);
+}
 LONG CALLBACK dirty_page_fault(EXCEPTION_POINTERS* exception) {
     const auto* record=exception->ExceptionRecord;
     if(record->ExceptionCode!=EXCEPTION_ACCESS_VIOLATION || record->NumberParameters<2 || record->ExceptionInformation[0]!=1)
@@ -2312,7 +2330,7 @@ LONG CALLBACK dirty_page_fault(EXCEPTION_POINTERS* exception) {
     std::lock_guard lock(dirty_mutex);
     const auto found=dirty_page_versions.find(page);
     const bool tracked=found!=dirty_page_versions.end() && found->second.active;
-    if(tracked)++found->second.value;
+    if(tracked)bump_dirty_page(found->second);
     DWORD previous=0;
     const bool writable=tracked && VirtualProtect(reinterpret_cast<void*>(page),4096,PAGE_READWRITE,&previous);
     SetLastError(last_error);
@@ -2324,7 +2342,7 @@ void release_dirty_pages(std::uintptr_t start,SIZE_T size) {
     for(auto at=dirty_page_versions.lower_bound(start&~std::uintptr_t(4095));at!=dirty_page_versions.end() && at->first<start+size;) {
         if(!at->second.active){++at;continue;}
         const auto first=at->first;auto end=first;
-        do {++at->second.value;end+=4096;++at;}
+        do {bump_dirty_page(at->second);end+=4096;++at;}
         while(at!=dirty_page_versions.end() && at->first==end && end<start+size && at->second.active);
         if(!protect_pages(first,end-first,PAGE_READWRITE)) {
             std::fputs("xone-era: buffer page watch could not restore CPU write access\n",stderr);
@@ -2340,6 +2358,7 @@ void disarm_dirty_pages(GpuWindow& window) {
     for(SIZE_T i=0;i<window.dirty->pages.size();++i) {
         auto* page=window.dirty->pages[i];
         if(window.dirty->armed)--page->active;
+        std::erase(page->owners,window.dirty.get());
         if(!--page->references)dirty_page_versions.erase(window.dirty->base+i*4096);
     }
     std::erase(dirty_trackers,window.dirty);window.dirty.reset();
@@ -2394,12 +2413,16 @@ static bool arm_dirty_pages(GpuWindow& window,std::uintptr_t start,SIZE_T size) 
         pages->pages.reserve((end-base)/4096);pages->observed.resize((end-base)/4096);
         try {
             for(auto page=base;page<end;page+=4096) {
-                auto& version=dirty_page_versions[page];++version.references;pages->pages.push_back(&version);
+                auto& version=dirty_page_versions[page];++version.references;
+                version.owners.push_back(pages.get());
+                pages->pages.push_back(&version);
             }
             dirty_trackers.push_back(pages);
         } catch(const std::bad_alloc&) {
-            for(SIZE_T i=0;i<pages->pages.size();++i)
+            for(SIZE_T i=0;i<pages->pages.size();++i) {
+                std::erase(pages->pages[i]->owners,pages.get());
                 if(!--pages->pages[i]->references)dirty_page_versions.erase(base+i*4096);
+            }
             throw;
         }
         window.dirty=std::move(pages);
@@ -2409,9 +2432,10 @@ static bool arm_dirty_pages(GpuWindow& window,std::uintptr_t start,SIZE_T size) 
     for(SIZE_T i=0;i<pages.pages.size();++i)pages.observed[i]=pages.pages[i]->value;
     if(protect_pages(base,end-base,PAGE_READONLY)) {
         if(!pages.armed)for(auto* page:pages.pages)++page->active;
+        pages.clean_seq=pages.fault_seq.load(std::memory_order_relaxed);
         pages.armed=true;return true;
     }
-    for(auto* page:pages.pages)++page->value;
+    for(auto* page:pages.pages)bump_dirty_page(*page);
     if(!protect_pages(base,end-base,PAGE_READWRITE)) {
         std::fputs("xone-era: buffer page watch protection recovery failed\n",stderr);
         RaiseFailFastException(nullptr,nullptr,0);std::abort();
@@ -2420,33 +2444,60 @@ static bool arm_dirty_pages(GpuWindow& window,std::uintptr_t start,SIZE_T size) 
     pages.armed=false;return false;
 } catch(const std::bad_alloc&) {return false;}
 // Uploads only the dirty pages of an armed buffer whose native image is otherwise current.
+// Returns S_FALSE if a thrashing dynamic buffer disarmed to back off from repeated write faults.
 static HRESULT upload_dirty_pages(GpuWindow& window,TitleGpuResource& buffer,ID3D12GraphicsCommandList* list,D3D12_RESOURCE_STATES state,UINT64* uploaded_bytes) try {
+    const UINT64 current_seq=window.dirty->fault_seq.load(std::memory_order_acquire);
+    if(current_seq==window.dirty->clean_seq) {
+        window.dirty->heavy_fault_streak=0;
+        window.dirty_backoff_limit=1;
+        gpu_transition(list,buffer.resource,D3D12_RESOURCE_STATE_COMMON,state);
+        return S_OK;
+    }
     const auto start=reinterpret_cast<std::uintptr_t>(buffer.allocation)+buffer.canonical_offset;
     std::vector<std::pair<SIZE_T,SIZE_T>> runs; // Buffer byte offset, length.
     std::vector<std::pair<SIZE_T,UINT64>> observed;
-    SIZE_T total=0;
+    SIZE_T total=0,dirty_page_count=0;
+    UINT64 observed_seq=current_seq;
+    bool thrashing=false;
     {
         std::lock_guard lock(dirty_mutex);
         auto& pages=*window.dirty;
-        for(SIZE_T i=0;i<pages.pages.size();) {
-            if(pages.observed[i]==pages.pages[i]->value){++i;continue;}
-            SIZE_T j=i;while(j<pages.pages.size() && pages.observed[j]!=pages.pages[j]->value)++j;
-            const auto first=(std::max)(pages.base+i*4096,start),last=(std::min)(pages.base+j*4096,start+buffer.size);
-            // Re-arm before copying: a racing write faults again and stays dirty.
-            if(!protect_pages(pages.base+i*4096,(j-i)*4096,PAGE_READONLY)){
-                {const DWORD TMPERR=GetLastError();MEMORY_BASIC_INFORMATION TMPI{};VirtualQuery(reinterpret_cast<void*>(pages.base+i*4096),&TMPI,sizeof TMPI);
-                std::fprintf(stderr,"xone-era: TMPDIRTY protect failed err=%lu at=%p size=%zu state=0x%lX protect=0x%lX region=%p+%zu buffer=%p+%zu\n",TMPERR,reinterpret_cast<void*>(pages.base+i*4096),SIZE_T((j-i)*4096),TMPI.State,TMPI.Protect,TMPI.BaseAddress,TMPI.RegionSize,reinterpret_cast<void*>(start),buffer.size);}
-                for(auto* page:pages.pages)--page->active;pages.armed=false;
-                for(auto* page:pages.pages)++page->value;
-                if(!protect_pages(pages.base,pages.pages.size()*4096,PAGE_READWRITE)) {
-                    std::fputs("xone-era: dirty upload protection recovery failed\n",stderr);
-                    RaiseFailFastException(nullptr,nullptr,0);std::abort();
-                }
-                return E_FAIL;}
-            for(SIZE_T page=i;page<j;++page)observed.emplace_back(page,pages.pages[page]->value);
-            if(first<last){runs.emplace_back(first-start,last-first);total+=last-first;}
-            i=j;
+        for(SIZE_T i=0;i<pages.pages.size();++i)
+            if(pages.observed[i]!=pages.pages[i]->value)++dirty_page_count;
+        if(dirty_page_count>=16 && dirty_page_count*2>=pages.pages.size() && buffer.size<=(8u<<20)) {
+            if(++pages.heavy_fault_streak>=8)thrashing=true;
+        } else if(!dirty_page_count) {
+            pages.heavy_fault_streak=0;window.dirty_backoff_limit=1;
+        } else pages.heavy_fault_streak=0;
+        if(!thrashing) {
+            for(SIZE_T i=0;i<pages.pages.size();) {
+                if(pages.observed[i]==pages.pages[i]->value){++i;continue;}
+                SIZE_T j=i;while(j<pages.pages.size() && pages.observed[j]!=pages.pages[j]->value)++j;
+                const auto first=(std::max)(pages.base+i*4096,start),last=(std::min)(pages.base+j*4096,start+buffer.size);
+                // Re-arm before copying: a racing write faults again and stays dirty.
+                if(!protect_pages(pages.base+i*4096,(j-i)*4096,PAGE_READONLY)){
+                    {const DWORD TMPERR=GetLastError();MEMORY_BASIC_INFORMATION TMPI{};VirtualQuery(reinterpret_cast<void*>(pages.base+i*4096),&TMPI,sizeof TMPI);
+                    std::fprintf(stderr,"xone-era: TMPDIRTY protect failed err=%lu at=%p size=%zu state=0x%lX protect=0x%lX region=%p+%zu buffer=%p+%zu\n",TMPERR,reinterpret_cast<void*>(pages.base+i*4096),SIZE_T((j-i)*4096),TMPI.State,TMPI.Protect,TMPI.BaseAddress,TMPI.RegionSize,reinterpret_cast<void*>(start),buffer.size);}
+                    for(auto* page:pages.pages)--page->active;pages.armed=false;
+                    for(auto* page:pages.pages)bump_dirty_page(*page);
+                    if(!protect_pages(pages.base,pages.pages.size()*4096,PAGE_READWRITE)) {
+                        std::fputs("xone-era: dirty upload protection recovery failed\n",stderr);
+                        RaiseFailFastException(nullptr,nullptr,0);std::abort();
+                    }
+                    return E_FAIL;}
+                for(SIZE_T page=i;page<j;++page)observed.emplace_back(page,pages.pages[page]->value);
+                if(first<last){runs.emplace_back(first-start,last-first);total+=last-first;}
+                i=j;
+            }
+            observed_seq=pages.fault_seq.load(std::memory_order_relaxed);
+            if(runs.empty())pages.clean_seq=observed_seq;
         }
+    }
+    if(thrashing) {
+        disarm_dirty_pages(window);
+        window.dirty_backoff=window.dirty_backoff_limit;
+        window.dirty_backoff_limit=(std::min)(window.dirty_backoff_limit*2,256u);
+        return S_FALSE;
     }
     gpu_transition(list,buffer.resource,D3D12_RESOURCE_STATE_COMMON,runs.empty() ? state : D3D12_RESOURCE_STATE_COPY_DEST);
     if(runs.empty())return S_OK;
@@ -2469,13 +2520,15 @@ static HRESULT upload_dirty_pages(GpuWindow& window,TitleGpuResource& buffer,ID3
     {
         std::lock_guard lock(dirty_mutex);
         for(const auto& [page,version]:observed)window.dirty->observed[page]=version;
+        window.dirty->clean_seq=observed_seq;
     }
     if(uploaded_bytes)*uploaded_bytes=total;
     return S_OK;
 } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
 } // namespace
-HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state,bool read_only,ID3D12CommandQueue* ordered_queue,bool cache_input,UINT64* uploaded_bytes) {
+HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state,bool read_only,ID3D12CommandQueue* ordered_queue,bool cache_input,UINT64* uploaded_bytes,TitleGpuBufferToken* open_token) {
     if(uploaded_bytes)*uploaded_bytes=0;
+    if(open_token)*open_token={};
     if(read_only && !gpu_read_only(state))return E_INVALIDARG;
     const auto TMP0=TMPNS();
     std::lock_guard lock(memory_mutex);
@@ -2489,6 +2542,17 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
     const HRESULT hr = claim_gpu_window(buffer, list, state, false, backing, window,ordered_queue);
     TMPING[10]+=TMPNS()-TMP1;
     if (FAILED(hr)) return hr;
+    const auto fill_token=[&] {
+        if(!open_token || !read_only || !ordered_queue)return;
+        if(window->dirty && window->dirty->armed) {
+            open_token->owner=window->dirty;
+            open_token->fault_seq=&window->dirty->fault_seq;
+            open_token->clean_seq=window->dirty->clean_seq;
+            open_token->can_stay_open=true;
+        } else if(esram_resident(buffer)) {
+            open_token->can_stay_open=true;
+        }
+    };
     // DDR has one guest virtual address; physical ESRAM aliases retain the existing transport.
     const bool tracked_input=cache_input && ordered_queue && read_only && buffer.composite &&
         std::none_of(window->physical_pages.begin(),window->physical_pages.end(),[](bool present){return present;});
@@ -2496,14 +2560,20 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
     if(tracked_input && window->dirty && window->dirty->armed && window->read_only && window->upload_snapshot &&
         (window->dirty->published || hr==S_FALSE)) {
         const auto updated=upload_dirty_pages(*window,buffer,list,state,uploaded_bytes);
-        if(SUCCEEDED(updated)) {
+        if(updated==S_OK) {
             ++TMPING[7];TMPING[8]+=uploaded_bytes ? *uploaded_bytes:0;
             if(uploaded_bytes && *uploaded_bytes)window->dirty->published=false;
+            fill_token();
             return S_OK;
         }
         if(updated==E_OUTOFMEMORY){release_physical(*window,&buffer,false);window->active=nullptr;window->list.Reset();return updated;}
     }
-    const bool armed=tracked_input && arm_dirty_pages(*window,reinterpret_cast<std::uintptr_t>(buffer.allocation)+buffer.canonical_offset,buffer.size);
+    bool try_arm=tracked_input;
+    if(try_arm && window->dirty_backoff) {
+        if(hr!=S_FALSE)--window->dirty_backoff;
+        try_arm=false;
+    }
+    const bool armed=try_arm && arm_dirty_pages(*window,reinterpret_cast<std::uintptr_t>(buffer.allocation)+buffer.canonical_offset,buffer.size);
     if(armed)cache_input=false; // Pages replace the byte proof.
     const auto TMP2=TMPNS();
     const auto proof=window->input_proof.lock();
@@ -2514,7 +2584,9 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
         (proof->published || hr==S_FALSE) && proof->bytes.size()==buffer.size &&
         // Reference 140570490: an ESRAM-resident buffer does not get CPU writes, so its published image stays current.
         (esram_resident(buffer) || [&]{TMPCmp c{TMP2};return !std::memcmp(proof->bytes.data(),static_cast<BYTE*>(buffer.allocation)+buffer.canonical_offset,buffer.size);}())) {
-        ++TMPING[3];touch_input_proof(proof);gpu_transition(list,buffer.resource,D3D12_RESOURCE_STATE_COMMON,state);return S_OK;
+        ++TMPING[3];touch_input_proof(proof);gpu_transition(list,buffer.resource,D3D12_RESOURCE_STATE_COMMON,state);
+        fill_token();
+        return S_OK;
     }
     window->input_proof.reset(); // Writers and abandoned recordings cannot validate an older native image.
     if(hr==S_FALSE && window->upload)window->recording_uploads.push_back(std::move(window->upload));
@@ -2535,6 +2607,7 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
         ++TMPING[4];TMPING[5]+=buffer.size;
         if(uploaded_bytes)*uploaded_bytes=buffer.size;
         gpu_transition(list, buffer.resource, D3D12_RESOURCE_STATE_COPY_DEST, state);
+        fill_token();
         return S_OK;
     }
     gpu_transition(list, backing->buffer.Get(), backing->initial_state, D3D12_RESOURCE_STATE_COPY_SOURCE);

@@ -5700,6 +5700,69 @@ int main(int argc, char** argv) {
         }
     }
     check(resolve_kernelx({"KERNELX.DLL", "GetTickCount64", 0}) != nullptr, "library name is case-insensitive");
+    {
+        const auto get=reinterpret_cast<decltype(&GetProcessAffinityMask)>(resolve_kernelx({"kernelx.dll","GetProcessAffinityMask",0}));
+        const auto process=reinterpret_cast<decltype(&SetProcessAffinityMask)>(resolve_kernelx({"kernelx.dll","SetProcessAffinityMask",0}));
+        const auto thread=reinterpret_cast<decltype(&SetThreadAffinityMask)>(resolve_kernelx({"kernelx.dll","SetThreadAffinityMask",0}));
+        const auto ideal=reinterpret_cast<decltype(&SetThreadIdealProcessorEx)>(resolve_kernelx({"kernelx.dll","SetThreadIdealProcessorEx",0}));
+        const bool owned=get && process && thread && ideal && get!=&GetProcessAffinityMask &&
+            process!=&SetProcessAffinityMask && thread!=&SetThreadAffinityMask && ideal!=&SetThreadIdealProcessorEx;
+        check(owned,"guest affinity uses the reference virtual placement contract instead of pinning host CPUs");
+        if(owned) {
+            DWORD_PTR host_process=0,host_system=0;GROUP_AFFINITY host_thread{};PROCESSOR_NUMBER host_ideal{};
+            check(GetProcessAffinityMask(GetCurrentProcess(),&host_process,&host_system) &&
+                GetThreadGroupAffinity(GetCurrentThread(),&host_thread) && GetThreadIdealProcessorEx(GetCurrentThread(),&host_ideal),
+                "host placement baseline is observable");
+            {
+                Image image;LoadResult result;
+                check(image.load(file,resolve_kernelx,result),"affinity fixture owns a real title lifecycle");
+                DWORD_PTR mask=0,system=0;
+                SetLastError(0x1357);
+                check(get(GetCurrentProcess(),&mask,&system) && mask==0x3f && system==0x3f && GetLastError()==0x1357,
+                    "six-core ERA affinity and successful last error follow the reference");
+                check(process(GetCurrentProcess(),0x15) && thread(GetCurrentThread(),0x5)==0x15,
+                    "process placement seeds thread state and returns the previous virtual mask");
+                PROCESSOR_NUMBER requested{0,2,0},previous{};
+                check(ideal(GetCurrentThread(),&requested,&previous) && previous.Group==0 && previous.Number==0,
+                    "ideal processor returns the previous guest processor");
+                requested.Number=0;
+                check(!ideal(GetCurrentThread(),&requested,reinterpret_cast<PPROCESSOR_NUMBER>(1)),
+                    "an inaccessible previous-processor output remains an error");
+                requested.Number=2;
+                check(ideal(GetCurrentThread(),&requested,&previous) && previous.Number==2,
+                    "failed processor output cannot commit a new ideal processor");
+                requested.Number=4;
+                check(ideal(GetCurrentThread(),&requested,&previous) && previous.Number==2,
+                    "a valid guest processor outside thread affinity preserves its ideal processor");
+                requested.Number=2;
+                check(ideal(GetCurrentThread(),&requested,&previous) && previous.Number==2 && thread(GetCurrentThread(),1)==5,
+                    "excluded ideal processor did not alter placement and affinity returns the prior mask");
+                check(ideal(GetCurrentThread(),&requested,&previous) && previous.Number==0,
+                    "restricting affinity selects its first remaining guest processor");
+                HANDLE worker=CreateThread(nullptr,0,[](void*)->DWORD{return 0;},nullptr,CREATE_SUSPENDED,nullptr);
+                check(worker && thread(worker,4)==0x15 && thread(GetCurrentThread(),4)==1,
+                    "distinct thread handles retain independent virtual masks");
+                if(worker){ResumeThread(worker);check(WaitForSingleObject(worker,3000)==WAIT_OBJECT_0,"placement worker retires");CloseHandle(worker);}
+                check(!process(GetCurrentProcess(),0) && GetLastError()==ERROR_INVALID_PARAMETER &&
+                    !thread(GetCurrentThread(),0x40) && GetLastError()==ERROR_INVALID_PARAMETER,
+                    "empty and out-of-profile guest masks remain errors");
+                requested.Group=1;
+                check(!ideal(GetCurrentThread(),&requested,nullptr) && GetLastError()==ERROR_INVALID_PARAMETER,
+                    "unsupported guest processor groups remain errors");
+                check(!thread(nullptr,1) && GetLastError()==ERROR_INVALID_HANDLE &&
+                    !get(nullptr,&mask,&system) && GetLastError()==ERROR_INVALID_HANDLE,
+                    "invalid native handles cannot acquire virtual placement state");
+                DWORD_PTR after_process=0,after_system=0;GROUP_AFFINITY after_thread{};PROCESSOR_NUMBER after_ideal{};
+                check(GetProcessAffinityMask(GetCurrentProcess(),&after_process,&after_system) && after_process==host_process && after_system==host_system &&
+                    GetThreadGroupAffinity(GetCurrentThread(),&after_thread) && after_thread.Mask==host_thread.Mask && after_thread.Group==host_thread.Group &&
+                    GetThreadIdealProcessorEx(GetCurrentThread(),&after_ideal) && !std::memcmp(&after_ideal,&host_ideal,sizeof host_ideal),
+                    "guest placement never changes the host process mask, thread mask or ideal processor");
+            }
+            DWORD_PTR mask=0,system=0;
+            check(get(GetCurrentProcess(),&mask,&system) && mask==0x3f && thread(GetCurrentThread(),1)==0x3f,
+                "title retirement resets placement instead of leaking masks into the next title");
+        }
+    }
     check(resolve_kernelx({"kernelx.dll", "AllocateTitlePhysicalPages", 0}) == nullptr,
           "Xbox-specific export is not faked by a host forward");
     {

@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <list>
 #include <atomic>
+#include <bit>
 #include <condition_variable>
 #include <chrono>
 #include <cstdio>
@@ -36,7 +37,7 @@ namespace {
 // Memory (Virtual*), device, file-deletion and Xbox-only exports are absent on
 // purpose: they need title-memory/storage contracts, not a host forward.
 constexpr std::string_view forwarded[]{
-    "GetProcessAffinityMask", "SetProcessAffinityMask", "SetThreadIdealProcessorEx", "SuspendThread",
+    "SuspendThread",
     "CreateFiber", "DeleteFiber", "ConvertThreadToFiber", "ConvertFiberToThread", "SwitchToFiber",
     "FindFirstFileExA", "FindNextFileA", "FindClose", "GetDiskFreeSpaceExW",
     "CompareFileTime", "CreateEventA", "CreateEventExW", "CreateIoCompletionPort", "CreateMutexA",
@@ -59,13 +60,88 @@ constexpr std::string_view forwarded[]{
     "OutputDebugStringW", "QueryPerformanceCounter", "QueryPerformanceFrequency", "ReleaseMutex",
     "ReleaseSRWLockExclusive", "ReleaseSRWLockShared", "ReleaseSemaphore", "ResetEvent", "ResumeThread",
     "RtlCaptureContext", "RtlLookupFunctionEntry", "RtlVirtualUnwind", "SetEvent", "SetLastError",
-    "SetThreadAffinityMask", "SetThreadPriority", "SetUnhandledExceptionFilter", "Sleep",
+    "SetThreadPriority", "SetUnhandledExceptionFilter", "Sleep",
     "SleepConditionVariableCS", "SleepConditionVariableSRW", "SleepEx", "SwitchToThread", "SystemTimeToFileTime",
     "TerminateProcess", "TlsAlloc", "TlsFree", "TlsGetValue", "TlsSetValue", "TryEnterCriticalSection",
     "UnhandledExceptionFilter", "WaitForMultipleObjects", "WaitForSingleObject", "WaitForSingleObjectEx",
     "WakeAllConditionVariable", "WakeConditionVariable"};
 
 std::atomic<HMODULE> title_module{nullptr};
+// Reference 140171750/140171860/1401719d0/140171ae0: guest placement never pins host CPUs.
+constexpr DWORD_PTR title_processor_mask=0x3f; // Verified six-core ERA profile; seventh-core profiles remain unsupported.
+std::mutex placement_mutex;
+DWORD_PTR process_placement=title_processor_mask;
+using PlacementThreadHandle=Microsoft::WRL::Wrappers::HandleT<Microsoft::WRL::Wrappers::HandleTraits::HANDLENullTraits>;
+struct ThreadPlacement {PlacementThreadHandle lifetime;DWORD_PTR mask;BYTE ideal;};
+std::unordered_map<DWORD,ThreadPlacement> thread_placements;
+bool own_process(HANDLE process) {
+    const auto id=GetProcessId(process);if(!id)return false;
+    if(id!=GetCurrentProcessId()){SetLastError(ERROR_ACCESS_DENIED);return false;}
+    return true;
+}
+DWORD own_thread(HANDLE thread) {
+    const auto id=GetThreadId(thread);if(!id)return 0;
+    const auto process=GetProcessIdOfThread(thread);if(!process)return 0;
+    if(process!=GetCurrentProcessId()){SetLastError(ERROR_ACCESS_DENIED);return 0;}
+    return id;
+}
+ThreadPlacement* thread_placement(DWORD id) {
+    auto found=thread_placements.find(id);
+    if(found!=thread_placements.end()) {
+        if(WaitForSingleObject(found->second.lifetime.Get(),0)!=WAIT_OBJECT_0)return &found->second;
+        thread_placements.erase(found); // A retired native thread ID may have been reused.
+    }
+    if(thread_placements.size()>=64)std::erase_if(thread_placements,[](const auto& entry){
+        return WaitForSingleObject(entry.second.lifetime.Get(),0)==WAIT_OBJECT_0;
+    });
+    PlacementThreadHandle lifetime(OpenThread(SYNCHRONIZE,FALSE,id));
+    if(!lifetime.IsValid())return nullptr;
+    return &thread_placements.emplace(id,ThreadPlacement{std::move(lifetime),process_placement,
+        BYTE(std::countr_zero(process_placement))}).first->second;
+}
+BOOL WINAPI era_GetProcessAffinityMask(HANDLE process,PDWORD_PTR mask,PDWORD_PTR system) {
+    const DWORD error=GetLastError();
+    if(!own_process(process))return FALSE;
+    if(!mask || !system){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
+    std::lock_guard lock(placement_mutex);SIZE_T written=0;
+    if(!WriteProcessMemory(GetCurrentProcess(),mask,&process_placement,sizeof process_placement,&written) || written!=sizeof process_placement ||
+        !WriteProcessMemory(GetCurrentProcess(),system,&title_processor_mask,sizeof title_processor_mask,&written) || written!=sizeof title_processor_mask)return FALSE;
+    SetLastError(error);return TRUE;
+}
+BOOL WINAPI era_SetProcessAffinityMask(HANDLE process,DWORD_PTR mask) {
+    const DWORD error=GetLastError();
+    if(!own_process(process))return FALSE;
+    if(!mask || (mask&~title_processor_mask)){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
+    std::lock_guard lock(placement_mutex);process_placement=mask;
+    for(auto& [id,placement]:thread_placements) {
+        placement.mask=mask;
+        if(!(mask&(DWORD_PTR{1}<<placement.ideal)))placement.ideal=BYTE(std::countr_zero(mask));
+    }
+    SetLastError(error);return TRUE;
+}
+DWORD_PTR WINAPI era_SetThreadAffinityMask(HANDLE thread,DWORD_PTR mask) try {
+    const DWORD error=GetLastError();const auto id=own_thread(thread);if(!id)return 0;
+    std::lock_guard lock(placement_mutex);
+    if(!mask || (mask&~process_placement)){SetLastError(ERROR_INVALID_PARAMETER);return 0;}
+    auto* placement=thread_placement(id);if(!placement)return 0;
+    const auto previous=placement->mask;placement->mask=mask;
+    if(!(mask&(DWORD_PTR{1}<<placement->ideal)))placement->ideal=BYTE(std::countr_zero(mask));
+    SetLastError(error);return previous;
+} catch(const std::bad_alloc&) {SetLastError(ERROR_NOT_ENOUGH_MEMORY);return 0;}
+BOOL WINAPI era_SetThreadIdealProcessorEx(HANDLE thread,PPROCESSOR_NUMBER requested,PPROCESSOR_NUMBER previous) try {
+    const DWORD error=GetLastError();PROCESSOR_NUMBER next{};SIZE_T read=0;
+    if(!requested){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
+    if(!ReadProcessMemory(GetCurrentProcess(),requested,&next,sizeof next,&read) || read!=sizeof next)return FALSE;
+    const auto id=own_thread(thread);if(!id)return FALSE;
+    if(next.Group || next.Number>=6){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
+    std::lock_guard lock(placement_mutex);auto* placement=thread_placement(id);if(!placement)return FALSE;
+    if(previous) {
+        const PROCESSOR_NUMBER old{0,placement->ideal,0};SIZE_T written=0;
+        if(!WriteProcessMemory(GetCurrentProcess(),previous,&old,sizeof old,&written) || written!=sizeof old)return FALSE;
+    }
+    if(placement->mask&(DWORD_PTR{1}<<next.Number))placement->ideal=next.Number;
+    SetLastError(error);return TRUE;
+} catch(const std::bad_alloc&) {SetLastError(ERROR_NOT_ENOUGH_MEMORY);return FALSE;}
 std::mutex storage_mutex;
 std::recursive_mutex memory_mutex;
 // Window representation -> backing, filled by successful gpu_window searches (memory_mutex). An entry dies
@@ -3809,7 +3885,11 @@ void unpin_title_audio_memory(void* address) {
     if (!--found->second.gpu_pins && found->second.retiring) (void)destroy_region(found);
 }
 
-void set_title_module(void* base) { title_module.store(static_cast<HMODULE>(base)); }
+void set_title_module(void* base) {
+    if(title_module.exchange(static_cast<HMODULE>(base))!=base) {
+        std::lock_guard lock(placement_mutex);thread_placements.clear();process_placement=title_processor_mask;
+    }
+}
 
 [[noreturn]] void WINAPI era_ExitProcess(UINT code) {
     std::fprintf(stderr,"xone-era: title ExitProcess code=0x%X caller=%p\n",code,_ReturnAddress());std::fflush(stderr);
@@ -3907,6 +3987,10 @@ void* resolve_kernelx(const ImportRequest& request) {
     if (same_library(request.library, "mfreadwrite.dll"))
         return request.name == "MFCreateSourceReaderFromURL" ? reinterpret_cast<void*>(&era_MFCreateSourceReaderFromURL) : nullptr;
     if (!same_library(request.library, "kernelx.dll") || request.name.empty()) return nullptr;
+    if(request.name=="GetProcessAffinityMask")return reinterpret_cast<void*>(&era_GetProcessAffinityMask);
+    if(request.name=="SetProcessAffinityMask")return reinterpret_cast<void*>(&era_SetProcessAffinityMask);
+    if(request.name=="SetThreadAffinityMask")return reinterpret_cast<void*>(&era_SetThreadAffinityMask);
+    if(request.name=="SetThreadIdealProcessorEx")return reinterpret_cast<void*>(&era_SetThreadIdealProcessorEx);
     if(request.name=="ExitProcess")return reinterpret_cast<void*>(&era_ExitProcess);
     if (request.name == "GetFileAttributesExA") return reinterpret_cast<void*>(&era_GetFileAttributesExA);
     if (request.name == "GetFileAttributesExW") return reinterpret_cast<void*>(&era_GetFileAttributesExW);

@@ -36,7 +36,9 @@ public:
         using Result=std::invoke_result_t<F>;
         std::packaged_task<Result()> task(std::forward<F>(operation));
         auto result=task.get_future();
-        std::packaged_task<void()> call([task=std::move(task)]() mutable {task();});
+        std::packaged_task<void()> call;
+        if constexpr(std::is_void_v<Result>)call=std::move(task);
+        else call=std::packaged_task<void()>([task=std::move(task)]() mutable {task();});
         {
             std::unique_lock lock(mutex_);
             space_.wait(lock,[this] {return closing_ || calls_.size()<256;});

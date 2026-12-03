@@ -184,6 +184,23 @@ HRESULT acquire_visible_heap(ID3D12Device* d3d12,const std::shared_ptr<VisibleHe
     out.size_class=size_class;out.step=kind.step;out.sampler=sampler;
     return S_OK;
 } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
+// Reference 1401faf90 collects descriptor sources before one native CopyDescriptors call.
+struct DescriptorCopies {
+    ID3D12Device* device;
+    D3D12_DESCRIPTOR_HEAP_TYPE type;
+    std::array<D3D12_CPU_DESCRIPTOR_HANDLE,128> destinations,sources;
+    UINT count=0;
+    DescriptorCopies(ID3D12Device* owner,D3D12_DESCRIPTOR_HEAP_TYPE kind):device(owner),type(kind) {}
+    void flush() {
+        if(count==1)device->CopyDescriptorsSimple(1,destinations[0],sources[0],type);
+        else if(count)device->CopyDescriptors(count,destinations.data(),nullptr,count,sources.data(),nullptr,type);
+        count=0;
+    }
+    void copy(D3D12_CPU_DESCRIPTOR_HANDLE destination,D3D12_CPU_DESCRIPTOR_HANDLE source) {
+        if(count==sources.size())flush();
+        destinations[count]=destination;sources[count++]=source;
+    }
+};
 // Views share large CPU heaps: the NVIDIA 617 driver refuses a device's 4096th descriptor heap with E_OUTOFMEMORY.
 struct CpuDescriptorPool {
     std::mutex lock;
@@ -312,6 +329,8 @@ struct Device : GraphicsObject {
     std::mutex ownership;
     std::recursive_mutex list_execution;
     std::unique_ptr<GraphicsCallStream> call_stream;
+    // Reference 1401c1410: immediate calls append without a context lock. Publish immutable worker identity once.
+    std::atomic<GraphicsCallStream*> published_call_stream{nullptr};
     std::deque<GraphicsSubmission> submissions;
     std::shared_ptr<VisibleHeapPool> visible_heaps=std::make_shared<VisibleHeapPool>();
     std::array<std::shared_ptr<CpuDescriptorPool>,D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES> cpu_descriptors{
@@ -1006,10 +1025,13 @@ template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_
     using Result=std::invoke_result_t<F>;
     HRESULT failure=E_OUTOFMEMORY;
     try {
-        GraphicsCallStream* stream;
-        {
+        auto* stream=device->published_call_stream.load(std::memory_order_acquire);
+        if(!stream) {
             std::lock_guard lock(device->ownership);
-            if(!device->call_stream)device->call_stream=std::make_unique<GraphicsCallStream>([] {drain_title_gpu_batch();});
+            if(!device->call_stream) {
+                device->call_stream=std::make_unique<GraphicsCallStream>([] {drain_title_gpu_batch();});
+                device->published_call_stream.store(device->call_stream.get(),std::memory_order_release);
+            }
             stream=device->call_stream.get();
         }
         const bool measure=frame_timing() && !stream->on_worker();
@@ -1028,12 +1050,12 @@ template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_
 }
 
 bool graphics_worker(Device* device) {
-    std::lock_guard lock(device->ownership);
-    return device->call_stream && device->call_stream->on_worker();
+    const auto* stream=device->published_call_stream.load(std::memory_order_acquire);
+    return stream && stream->on_worker();
 }
 bool graphics_producer(Device* device) {
-    std::lock_guard lock(device->ownership);
-    return device->call_stream && !device->call_stream->on_worker();
+    const auto* stream=device->published_call_stream.load(std::memory_order_acquire);
+    return stream && !stream->on_worker();
 }
 // Diagnostic for E_OUTOFMEMORY: GPU budgets, device state and process commit/handles.
 void log_memory_pressure(Device* device) {
@@ -1137,6 +1159,7 @@ ULONG STDMETHODCALLTYPE device_release(Device* self) {
     lock.unlock();
     if (destroy) {
         self->call_stream.reset(); // Drain calls before native fences, contexts or devices are destroyed.
+        self->published_call_stream.store(nullptr,std::memory_order_release);
         retire_graphics_submissions(self,true);
         // 6.2.11295 creation bit 26 disables the deferred-deletion worker.
         // Do not release GPU ownership until the queue has retired synchronously.
@@ -5668,6 +5691,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     if(FAILED(hr)) return failed(hr,__LINE__);
     for(UINT t=0;t<table_count;++t) {
         const auto& table=tables[t];const auto type=table.kind==2 ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        DescriptorCopies copies{self->device->d3d12,type};
         const auto& heap_slice=(table.kind==2 ? sampler_heap : resource_heap);
         const UINT step=heap_slice.step;
         auto handle=heap_slice.cpu();handle.ptr+=SIZE_T(table.offset)*step;
@@ -5706,7 +5730,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
                 } else if(view->resource->vtable==buffer_vtable().data()) {
                     if(!use(static_cast<Buffer*>(view->resource),false,state)) return unsupported(__LINE__);
                 } else return unsupported(__LINE__);
-                self->device->d3d12->CopyDescriptorsSimple(1,handle,view->host,type);
+                copies.copy(handle,view->host);
             } else if(table.kind==3) {
                 auto* view=self->pixel_uavs[i];
                 if(!view) {
@@ -5720,15 +5744,16 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
                     if(!use(static_cast<Buffer*>(view->resource),false,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) return DXGI_ERROR_INVALID_CALL;
                 } else return unsupported(__LINE__);
                 if(view->counter_buffer && !use(view->counter_buffer,false,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) return DXGI_ERROR_INVALID_CALL;
-                self->device->d3d12->CopyDescriptorsSimple(1,handle,view->host,type);
+                copies.copy(handle,view->host);
             } else {
                 auto* sampler=table.stage==2 ? self->geometry_samplers[i] : table.stage==1 ? self->vertex_samplers[i] : self->pixel_samplers[i];if(!sampler) {
                     if(graphics_diagnostics.load()) std::fprintf(stderr,"xone-era: draw missing sampler stage=%u slot=%u\n",table.stage,i);
                     return unsupported(__LINE__);
                 }
-                self->device->d3d12->CopyDescriptorsSimple(1,handle,sampler->host,type);
+                copies.copy(handle,sampler->host);
             }
         }
+        copies.flush();
     }
     std::array<D3D12_VERTEX_BUFFER_VIEW,D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertices{};
     // Reference 1401fca90 clears unused VBVs and prepares only the input layout's slot mask.
@@ -6271,6 +6296,7 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
     if(FAILED(hr)) return TMPFAIL(hr);
     const UINT resource_stride=self->device->d3d12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     const UINT sampler_stride=self->device->d3d12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    DescriptorCopies resource_copies{self->device->d3d12,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV};
     UINT offset=0;
     for(UINT kind=0;kind<3;++kind) for(UINT i=0;i<counts[kind];++i,++offset) {
         auto destination=resource_heap.cpu();destination.ptr+=SIZE_T(offset)*resource_stride;
@@ -6303,14 +6329,17 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
                 if(!use(static_cast<Buffer*>(view->resource)->gpu,false,state)) return unsupported(__LINE__);
             } else return unsupported(__LINE__);
             if(kind && view->counter_buffer && !use(view->counter_buffer->gpu,false,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) return unsupported(__LINE__);
-            self->device->d3d12->CopyDescriptorsSimple(1,destination,view->host,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            resource_copies.copy(destination,view->host);
         }
     }
+    resource_copies.flush();
+    DescriptorCopies sampler_copies{self->device->d3d12,D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER};
     for(UINT i=0;i<counts[3];++i) {
         auto* sampler=self->compute_samplers[i];if(!sampler) return unsupported(__LINE__);
         auto destination=sampler_heap.cpu();destination.ptr+=SIZE_T(i)*sampler_stride;
-        self->device->d3d12->CopyDescriptorsSimple(1,destination,sampler->host,D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        sampler_copies.copy(destination,sampler->host);
     }
+    sampler_copies.flush();
     if(!self->submission_fence) hr=self->device->d3d12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&self->submission_fence));
     if(SUCCEEDED(hr) && !self->command_allocator) hr=self->device->d3d12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&self->command_allocator));
     if(SUCCEEDED(hr)) {

@@ -288,6 +288,11 @@ int main(int argc, char** argv) {
             try {stream.invoke([]() -> int {throw std::runtime_error("graphics test failure");});}
             catch(const std::runtime_error& e){failed=std::string(e.what())=="graphics test failure";}
             check(failed && stream.invoke([] {return 9;})==9,"failed graphics calls propagate and leave the consumer usable");
+            failed=false;
+            try {stream.invoke([] {throw std::runtime_error("void graphics test failure");});}
+            catch(const std::runtime_error& e){failed=std::string(e.what())=="void graphics test failure";}
+            check(failed && stream.invoke([] {return 11;})==11,
+                "void graphics calls preserve their exception and the consumer remains usable");
             std::atomic<int> active{0},completed{0};std::atomic<bool> serialized{true};
             std::vector<std::thread> producers;
             for(int i=0;i<4;++i)producers.emplace_back([&] {
@@ -6188,6 +6193,17 @@ int main(int argc, char** argv) {
                 using Count = ULONG (STDMETHODCALLTYPE*)(void*);
                 using Flags = UINT (STDMETHODCALLTYPE*)(void*);
                 check(refs(device) == 1 && refs(context) == 1, "legacy inline counts match original initial values");
+                {
+                    using Flush=void(STDMETHODCALLTYPE*)(void*);
+                    const auto flush=reinterpret_cast<Flush>(vt(context)[111]);
+                    std::atomic<UINT> completed{0};std::vector<std::thread> producers;
+                    for(UINT i=0;i<4;++i)producers.emplace_back([&] {
+                        for(UINT n=0;n<32;++n){flush(context);++completed;}
+                    });
+                    for(auto& producer:producers)producer.join();
+                    check(completed==128 && refs(device)==1 && refs(context)==1,
+                        "concurrent first graphics calls publish one worker and preserve device/context ownership");
+                }
                 {
                     struct BufferDesc { D3D11_BUFFER_DESC standard; UINT64 extension; } desc{{72, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0}, 0};
                     static_assert(sizeof(BufferDesc) == 32);

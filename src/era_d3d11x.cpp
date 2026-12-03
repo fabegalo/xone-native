@@ -2016,6 +2016,14 @@ HRESULT STDMETHODCALLTYPE buffer_query(Buffer* self, REFIID iid, void** out) {
 ULONG STDMETHODCALLTYPE buffer_add_ref(Buffer* self) { return add_ref(self); }
 ULONG STDMETHODCALLTYPE buffer_release(Buffer* self) {
     OperationTiming timing(frame_timing() ? &buffer_release_ticks:nullptr);
+    auto* refs=counter(self);
+    LONG current=InterlockedCompareExchange(refs,0,0);
+    while(current>1) {
+        const LONG observed=InterlockedCompareExchange(refs,current-1,current);
+        if(observed==current)return ULONG(current-1);
+        current=observed;
+    }
+    // Only the last release can invalidate a placement-constant lookup under ownership.
     auto* device=self->device;
     std::unique_lock lock(device->ownership);
     const ULONG left = InterlockedDecrement(counter(self));

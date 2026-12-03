@@ -2100,6 +2100,18 @@ int main(int argc, char** argv) {
                 check(place_buffer(device,&placed,storage+256,nullptr)==S_FALSE,"placement buffer validation does not acquire backing ownership");
                 check(place_buffer(device,&placed,storage+256,&buffer)==S_OK && buffer,"placement constant buffer pins the supplied canonical range");
                 if (buffer) {
+                    std::atomic<bool> live{true};
+                    std::array<std::thread,4> users;
+                    for(auto& user:users)user=std::thread([&] {
+                        for(UINT i=0;i<1000;++i) {
+                            reinterpret_cast<Count>(vt(buffer)[1])(buffer);
+                            if(!reinterpret_cast<Count>(vt(buffer)[2])(buffer))live=false;
+                        }
+                    });
+                    for(auto& user:users)user.join();
+                    check(live && reinterpret_cast<Count>(vt(buffer)[1])(buffer)==2,
+                        "concurrent placement-buffer retains and releases preserve the original live owner");
+                    reinterpret_cast<Count>(vt(buffer)[2])(buffer);
                     void* base=nullptr;std::memcpy(&base,static_cast<char*>(buffer)+48,sizeof base);
                     std::array<UINT32,4> srd{};std::memcpy(srd.data(),static_cast<char*>(buffer)+32,sizeof srd);
                     check(base==storage+256 && (UINT64(srd[0])|(UINT64(srd[1]&255)<<32))==reinterpret_cast<std::uintptr_t>(base) &&

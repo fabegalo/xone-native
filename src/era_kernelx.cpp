@@ -103,8 +103,17 @@ std::mutex dirty_mutex; // Leaf lock: the fault handler takes only this one.
 std::vector<std::shared_ptr<DirtyPages>> dirty_trackers;
 std::map<std::uintptr_t,DirtyPageVersion> dirty_page_versions; // dirty_mutex; shared by overlapping inputs.
 std::array<std::atomic<UINT64>,8> TMPREQ{};
-std::array<std::atomic<UINT64>,14> TMPING{};
+std::array<std::atomic<UINT64>,22> TMPING{};
 inline UINT64 TMPNS(){return UINT64(std::chrono::steady_clock::now().time_since_epoch().count());}
+struct MemoryTiming {
+    UINT slot;UINT64 start=0;
+    explicit MemoryTiming(UINT value):slot(value) {
+        static const bool enabled=[] {const DWORD error=GetLastError();wchar_t value[2]{};
+            const bool result=GetEnvironmentVariableW(L"XONE_ERA_TIMING",value,2)==1 && value[0]==L'1';SetLastError(error);return result;}();
+        if(enabled){const DWORD error=GetLastError();start=TMPNS();SetLastError(error);}
+    }
+    ~MemoryTiming(){if(start){const DWORD error=GetLastError();++TMPING[slot];TMPING[slot+1]+=TMPNS()-start;SetLastError(error);}}
+};
 struct GpuWindow {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     D3D12_RESOURCE_FLAGS native_flags=D3D12_RESOURCE_FLAG_NONE;
@@ -146,7 +155,8 @@ struct GpuWindow {
     std::array<bool, 512> physical_pages{};
     bool tracked = false, resident = false, pending_cpu = false, reuse = false;
     bool watch_complete = false; // Partial registration failures retain the page-wise recovery path.
-    bool sealed = false, sealed_noaccess = false; // Aggregate invalidated by any watched-page protection change.
+    bool sealed = false; // Aggregate invalidated by any watched-page protection change.
+    DWORD sealed_access = 0;
     UINT first_mip=0; // Lowest mip covered by the tracked resident image.
     UINT resident_mip=0;
     UINT64 resident_generation=UINT64_MAX;
@@ -246,6 +256,7 @@ void mark_dirty_published(GpuWindow& window);
 HRESULT flush_gpu_window(GpuWindow& window,const char* reason="retire");
 HRESULT drain_pending_gpu_range(std::uintptr_t start,SIZE_T size);
 void detach_gpu_tracking(GpuWindow& window,int TMPWHY=0);
+HRESULT reset_gpu_windows(const std::vector<GpuWindow*>& affected);
 void forget_tracked_addresses(std::uintptr_t start,SIZE_T size);
 constexpr UINT64 title_budget = 0x140000000ull;
 UINT64 title_committed = 0; // Guarded by memory_mutex, including retiring allocations.
@@ -1638,17 +1649,25 @@ HRESULT wait_gpu_window(GpuWindow& window,bool wait=true) {
     window.queued_fence.Reset();window.ordered_queue.Reset();window.queued_value=0;
     return S_OK;
 }
+DWORD tracked_protection(const GpuWindow& window) {
+    if(window.pending_cpu || (window.active && !window.read_only))return PAGE_NOACCESS;
+    return window.resident || window.active || window.preparing || window.completing ? PAGE_READONLY:PAGE_READWRITE;
+}
 DWORD sealed_protection(const WatchedPage& page) {
-    if(page.windows.empty())return PAGE_READWRITE;
-    for(auto* window:page.windows)if(window->pending_cpu || (window->active && !window->read_only))return PAGE_NOACCESS;
-    return PAGE_READONLY;
+    DWORD protection=PAGE_READWRITE;
+    for(auto* window:page.windows) {
+        const auto required=tracked_protection(*window);
+        if(required==PAGE_NOACCESS)return required;
+        if(required==PAGE_READONLY)protection=required;
+    }
+    return protection;
 }
 HRESULT seal_watched(WatchedPage& page) {
     return protect_watched(page,sealed_protection(page));
 }
 HRESULT seal_tracked_window(GpuWindow& window) {
-    const bool noaccess=window.pending_cpu || (window.active && !window.read_only);
-    if(window.sealed && window.sealed_noaccess==noaccess)return S_OK;
+    const auto required=tracked_protection(window);
+    if(window.sealed && window.sealed_access==required)return S_OK;
     const DWORD last_error=GetLastError();
     static const bool timing=[] {wchar_t value[2]{};return GetEnvironmentVariableW(L"XONE_ERA_TIMING",value,2)==1 && value[0]==L'1';}();
     static unsigned observations=0;
@@ -1681,7 +1700,7 @@ HRESULT seal_tracked_window(GpuWindow& window) {
         if(page->protection!=protection)for(auto* alias:page->windows)alias->sealed=false;
         page->protection=protection;
     }
-    window.sealed=SUCCEEDED(hr);window.sealed_noaccess=noaccess;
+    window.sealed=SUCCEEDED(hr);window.sealed_access=required;
     if(timing && watched_protect_calls>before && window.watch_keys.size()>=4096 && observations<24) {
         ++observations;
         const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
@@ -1702,7 +1721,14 @@ HRESULT access_watched(WatchedPage& page,bool write,bool wait=true) {
         const HRESULT hr=flush_gpu_window(*window,write ? "cpu-write" : "cpu-read");if(FAILED(hr))return hr;
     }
     if(write) {
-        for(auto* window:page.windows) window->resident=false;
+        // Reference 1401de320 -> 1401de250 unseals the invalidated range, not one faulting page.
+        // Keep mapping/alias metadata for reuse, and preserve protection required by other pending images.
+        try {
+            const auto invalidated=page.windows;
+            for(auto* window:invalidated)window->resident=false;
+            for(auto* window:invalidated){const auto hr=seal_tracked_window(*window);if(FAILED(hr))return hr;}
+            if(!invalidated.empty())return S_OK;
+        } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
     }
     return protect_watched(page,write ? PAGE_READWRITE : PAGE_READONLY);
 }
@@ -1713,6 +1739,7 @@ LONG CALLBACK gpu_memory_fault(EXCEPTION_POINTERS* exception) {
     const auto* record=exception->ExceptionRecord;
     if(record->ExceptionCode!=EXCEPTION_ACCESS_VIOLATION || record->NumberParameters<2 || record->ExceptionInformation[0]>1)
         return EXCEPTION_CONTINUE_SEARCH;
+    MemoryTiming timing(16);
     const auto address=std::uintptr_t(record->ExceptionInformation[1])&~std::uintptr_t(4095);
     try {
         std::unique_lock lock(memory_mutex);
@@ -1974,6 +2001,7 @@ HRESULT drain_pending_gpu_range(std::uintptr_t start,SIZE_T size) {
 }
 HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait,bool drain_batch,bool retry_active) {
     if(!size)return S_OK;
+    MemoryTiming timing(20);
     const auto start=reinterpret_cast<std::uintptr_t>(address);if(size>UINTPTR_MAX-start)return E_INVALIDARG;
     if(drain_batch)drain_current_gpu_batch();
     if(write)release_dirty_pages(start,size); // Kernel-mode writes (ReadFile) cannot take the write fault.
@@ -2402,6 +2430,7 @@ LONG CALLBACK dirty_page_fault(EXCEPTION_POINTERS* exception) {
     if(record->ExceptionCode!=EXCEPTION_ACCESS_VIOLATION || record->NumberParameters<2 || record->ExceptionInformation[0]!=1)
         return EXCEPTION_CONTINUE_SEARCH;
     const DWORD last_error=GetLastError();
+    MemoryTiming timing(14);
     const auto page=std::uintptr_t(record->ExceptionInformation[1])&~std::uintptr_t(4095);
     std::lock_guard lock(dirty_mutex);
     const auto found=dirty_page_versions.find(page);
@@ -2467,9 +2496,14 @@ static bool arm_dirty_pages(GpuWindow& window,std::uintptr_t start,SIZE_T size) 
     static const PVOID handler=AddVectoredExceptionHandler(1,dirty_page_fault);
     if(!handler)return false;
     const auto base=start&~std::uintptr_t(4095),end=(start+size+4095)&~std::uintptr_t(4095);
-    // Pages watched for texture coherence keep that protocol.
-    for(auto watched=watched_virtual.lower_bound(base);watched!=watched_virtual.end() && watched->first<end;++watched)
-        if(watched->second.first)return false;
+    // Only invalidated idle textures may yield their guards to buffer tracking.
+    for(auto watched=watched_virtual.lower_bound(base);watched!=watched_virtual.end() && watched->first<end;++watched) {
+        if(!watched->second.first)continue;
+        const auto owners=watched_physical.at(watched->second).windows;
+        if(std::any_of(owners.begin(),owners.end(),[](const auto* image){return image->resident || image->pending_cpu ||
+            image->active || image->cpu || image->preparing || image->completing;}))return false;
+        if(FAILED(reset_gpu_windows(owners)))return false;
+    }
     std::lock_guard lock(dirty_mutex);
     // Do not replace guest/host guards or readonly permissions; readonly pages need an existing watch owner.
     for(auto cursor=base;cursor<end;) {
@@ -2994,6 +3028,7 @@ HRESULT capture_gpu_image(GpuWindow& window) {
     return hr;
 }
 HRESULT flush_gpu_window(GpuWindow& window,const char* reason) {
+    MemoryTiming operation_timing(18);
     const auto retired=wait_gpu_window(window);if(FAILED(retired))return retired;
     if(!window.pending_cpu)return S_OK;
     if(window.completing)return E_PENDING;

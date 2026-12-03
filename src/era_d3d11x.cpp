@@ -357,6 +357,7 @@ struct Device : GraphicsObject {
         std::array<UINT64,3> buffer_input{},buffer_uploaded{},buffer_reused{}; // CB / IA / other bind flags.
         UINT batch_max=0;
         LONGLONG draw=0,refresh=0,prepare=0,pipeline=0,bindings=0,record=0,ingress=0,wait=0,canonical=0,present=0,compute=0,clear=0,copy=0;
+        LONGLONG replay=0,batch=0,retirement=0;
         // Draw resource ingress by [buffer, texture] x [<0.1, <1, <5, >=5 ms].
         std::array<std::array<UINT64,4>,2> ingress_count{};std::array<std::array<LONGLONG,4>,2> ingress_time{};
     } timing;
@@ -738,10 +739,12 @@ double timing_ms(LONGLONG delta) {
     return double(delta)*1000/double(frequency);
 }
 struct OperationTiming {
-    LONGLONG* total;
+    LONGLONG* total=nullptr;
+    std::atomic<UINT64>* aggregate=nullptr;
     LONGLONG start;
     explicit OperationTiming(LONGLONG* value):total(value),start(value ? timing_tick():0) {}
-    ~OperationTiming(){if(total)*total+=timing_tick()-start;}
+    explicit OperationTiming(std::atomic<UINT64>* value):aggregate(value),start(value ? timing_tick():0) {}
+    ~OperationTiming(){if(total)*total+=timing_tick()-start;else if(aggregate)*aggregate+=timing_tick()-start;}
 };
 struct DrawTiming {
     Device::TimingWindow* window;
@@ -1042,6 +1045,7 @@ void log_memory_pressure(Device* device) {
         (status.ullTotalPageFile-status.ullAvailPageFile)>>20,status.ullTotalPageFile>>20);
 }
 void retire_graphics_submissions(Device* device,bool wait) {
+    OperationTiming timing(frame_timing() ? &device->timing.retirement:nullptr);
     while(!device->submissions.empty()) {
         const auto& first=device->submissions.front();
         const auto completed=first.fence->GetCompletedValue();
@@ -1079,7 +1083,11 @@ void publish_graphics_submission(Context* self,GraphicsSubmission&& retained,UIN
     self->command_allocator.Reset();self->command_list.Reset();
 }
 std::array<std::atomic<UINT64>,12> TMPFIN{};
+std::atomic<UINT64> fast_binding_calls{0},fast_binding_ticks{0};
+std::atomic<UINT64> snapshot_calls{0},snapshot_ticks{0},state_release_ticks{0},dma_ticks{0};
+std::atomic<UINT64> list_release_ticks{0},buffer_release_ticks{0},cached_release_ticks{0};
 void finish_draw_batch(Context* self) {
+    OperationTiming timing(frame_timing() ? &self->device->timing.batch:nullptr);
     if(self->draw_batch && self->draw_batch->draws)++TMPFIN[0];
     if(!self->draw_batch) {set_title_gpu_batch_drain(nullptr,nullptr);return;}
     auto& batch=*self->draw_batch;
@@ -1493,6 +1501,7 @@ HRESULT STDMETHODCALLTYPE depth_state_query(DepthState* self, REFIID iid, void**
 }
 ULONG STDMETHODCALLTYPE depth_state_add_ref(DepthState* self) { return add_ref(self); }
 ULONG STDMETHODCALLTYPE depth_state_release(DepthState* self) {
+    OperationTiming timing(frame_timing() ? &cached_release_ticks:nullptr);
     auto* device = self->device;
     std::unique_lock lock(device->ownership);
     const ULONG left = InterlockedDecrement(counter(self));
@@ -1561,6 +1570,7 @@ HRESULT STDMETHODCALLTYPE sampler_query(Sampler* self, REFIID iid, void** out) {
 }
 ULONG STDMETHODCALLTYPE sampler_add_ref(Sampler* self) { return add_ref(self); }
 ULONG STDMETHODCALLTYPE sampler_release(Sampler* self) {
+    OperationTiming timing(frame_timing() ? &cached_release_ticks:nullptr);
     auto* device = self->device;
     std::unique_lock lock(device->ownership);
     const ULONG left = InterlockedDecrement(counter(self));
@@ -1717,6 +1727,7 @@ HRESULT STDMETHODCALLTYPE blend_state_query(BlendState* self, REFIID iid, void**
 }
 ULONG STDMETHODCALLTYPE blend_state_add_ref(BlendState* self) { return add_ref(self); }
 ULONG STDMETHODCALLTYPE blend_state_release(BlendState* self) {
+    OperationTiming timing(frame_timing() ? &cached_release_ticks:nullptr);
     auto* device = self->device;
     std::unique_lock lock(device->ownership);
     const ULONG left = InterlockedDecrement(counter(self));
@@ -1804,6 +1815,7 @@ HRESULT STDMETHODCALLTYPE raster_state_query(RasterState* self, REFIID iid, void
 }
 ULONG STDMETHODCALLTYPE raster_state_add_ref(RasterState* self) { return add_ref(self); }
 ULONG STDMETHODCALLTYPE raster_state_release(RasterState* self) {
+    OperationTiming timing(frame_timing() ? &cached_release_ticks:nullptr);
     auto* device = self->device;
     std::unique_lock lock(device->ownership);
     const ULONG left = InterlockedDecrement(counter(self));
@@ -1995,6 +2007,7 @@ HRESULT STDMETHODCALLTYPE buffer_query(Buffer* self, REFIID iid, void** out) {
 }
 ULONG STDMETHODCALLTYPE buffer_add_ref(Buffer* self) { return add_ref(self); }
 ULONG STDMETHODCALLTYPE buffer_release(Buffer* self) {
+    OperationTiming timing(frame_timing() ? &buffer_release_ticks:nullptr);
     auto* device=self->device;
     std::unique_lock lock(device->ownership);
     const ULONG left = InterlockedDecrement(counter(self));
@@ -3219,6 +3232,7 @@ HRESULT dma_decompress(const DmaOperation& operation) try {
     return S_OK;
 } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
 HRESULT dma_submit_locked(Dma* self) {
+    OperationTiming timing(frame_timing() ? &dma_ticks:nullptr);
     std::size_t completed = 0;
     HRESULT hr = S_OK;
     for (const auto& operation : self->pending) {
@@ -3240,7 +3254,11 @@ HRESULT dma_submit_locked(Dma* self) {
                 if(FAILED(hr))break;
                 *operation.status_destination=self->status;
             }
-            else if (operation.fill) std::fill_n(operation.fill, operation.dwords, operation.pattern);
+            else if (operation.fill) {
+                hr=dma_cpu_access(operation.fill,operation.dwords*sizeof(UINT),true);
+                if(FAILED(hr))break;
+                std::fill_n(operation.fill,operation.dwords,operation.pattern);
+            }
             else {
                 // Reference 140574100 runs DMA CopyResource through the graphics copy; later packets of this
                 // queue wait for a graphics fence signaled after it.
@@ -3778,10 +3796,15 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
     if(present_started)self->device->timing.present+=timing_tick()-present_started;
     if(hr==S_OK && frame_timing() && self->timing_samples<128) {
         const auto now=timing_tick();
-        if(self->timing_tick && value%(value<=1800 ? 30 : 300)==0) {
+        if(self->timing_tick && (value%(value<=1800 ? 30 : 300)==0 || timing_ms(now-self->timing_tick)>=5000)) {
             std::fprintf(stderr,"xone-era: timing frame=%llu fps=%.2f interval=%u\n",value,
                 double(value-self->timing_frame)*1000/timing_ms(now-self->timing_tick),interval);
             const auto& t=self->device->timing;
+            std::fprintf(stderr,"xone-era: timing-executor replay=%.3f batch=%.3f retirement=%.3f ms (inclusive)\n",timing_ms(t.replay),timing_ms(t.batch),timing_ms(t.retirement));
+            std::fprintf(stderr,"xone-era: timing-fast-bind packets=%llu aggregate_ms=%.3f\n",fast_binding_calls.exchange(0),timing_ms(LONGLONG(fast_binding_ticks.exchange(0))));
+            std::fprintf(stderr,"xone-era: timing-host snapshots=%llu capture=%.3f release=%.3f dma=%.3f ms context_bytes=%zu\n",snapshot_calls.exchange(0),timing_ms(LONGLONG(snapshot_ticks.exchange(0))),timing_ms(LONGLONG(state_release_ticks.exchange(0))),timing_ms(LONGLONG(dma_ticks.exchange(0))),sizeof(Context));
+            std::fprintf(stderr,"xone-era: timing-release lists=%.3f buffers=%.3f cached_states=%.3f ms (inclusive)\n",timing_ms(LONGLONG(list_release_ticks.exchange(0))),timing_ms(LONGLONG(buffer_release_ticks.exchange(0))),timing_ms(LONGLONG(cached_release_ticks.exchange(0))));
+            std::fprintf(stderr,"xone-era: timing-memory dirty_handler=%llu/%.3f gpu_handler=%llu/%.3f flush=%llu/%.3f cpu_access=%llu/%.3f calls/ms\n",tmp_batch_request(22),double(tmp_batch_request(23))/1e6,tmp_batch_request(24),double(tmp_batch_request(25))/1e6,tmp_batch_request(26),double(tmp_batch_request(27))/1e6,tmp_batch_request(28),double(tmp_batch_request(29))/1e6);
             std::fprintf(stderr,"xone-era: timing-batches replay=%llu empty=%llu scope=%llu queueable=%llu draws=%llu submissions=%llu single=%llu max=%u constant_copies=%llu recording_copies=%llu\n",
                 t.replay_draws,t.empty_draws,t.batch_scope_draws,t.queueable_draws,t.batch_draws,t.batch_submissions,t.batch_single,t.batch_max,t.constant_copies,t.constant_recording_copies);
             std::fprintf(stderr,"xone-era: TMPCB aligned=%llu bytes=%llu ms=%.1f\n",t.TMPCB_aligned,t.TMPCB_bytes,timing_ms(t.TMPCB_time));
@@ -4168,6 +4191,7 @@ void clear_context_bindings(Context* self,bool preserve_layout=false) {
     if (self->index_buffer) buffer_release(self->index_buffer); self->index_buffer=nullptr;
 }
 Context::~Context() {
+    OperationTiming timing(frame_timing() ? &state_release_ticks:nullptr);
     for(auto& [buffer,version]:buffer_versions) if(version.mapped &&
         FAILED(unmap_title_gpu_resource(reinterpret_cast<Buffer*>(version.version.Get())->gpu)))
         default_trap("deferred map retirement",16);
@@ -4180,10 +4204,13 @@ void retain_recorded_binding(Context* self,GraphicsObject* object) {
     catch(const std::bad_alloc&) {self->recording_error=E_OUTOFMEMORY;}
 }
 template<class T,std::size_t N,class Valid,class Release>
-bool bind_range(Context* self,std::array<T*,N>& current,UINT start,UINT count,T* const* input,Valid valid,Release release) {
+bool bind_range(Context* self,std::array<T*,N>& current,UINT start,UINT count,T* const* input,Valid valid,Release release,bool staged=false) {
     if(start>N || count>N-start) return false;
     std::array<T*,N> next{}; SIZE_T read=0;
-    if(input && count && (!ReadProcessMemory(GetCurrentProcess(),input,next.data(),count*sizeof(T*),&read) || read!=count*sizeof(T*))) return false;
+    if(input && count) {
+        if(staged)std::copy_n(input,count,next.begin()); // Private parser staging already passed the guest-memory boundary.
+        else if(!ReadProcessMemory(GetCurrentProcess(),input,next.data(),count*sizeof(T*),&read) || read!=count*sizeof(T*))return false;
+    }
     for(UINT i=0;i<count;++i) if(next[i] && !valid(next[i])) return false;
     for(UINT i=0;i<count;++i) if(next[i]) {retain_recorded_binding(self,next[i]);add_ref(next[i]);}
     for(UINT i=0;i<count;++i) {
@@ -4261,9 +4288,24 @@ HRESULT resolve_offset_constants(Buffer* parent,UINT64 offset,Buffer*& out) {
     return S_OK;
 }
 HRESULT bind_fast_resources(Context* self,const void* begin,const void* end) {
+    struct BindingTiming {
+        LONGLONG start=frame_timing() ? timing_tick():0;
+        ~BindingTiming(){if(start){++fast_binding_calls;fast_binding_ticks+=timing_tick()-start;}}
+    } timing;
     auto cursor=reinterpret_cast<std::uintptr_t>(begin);
     const auto limit=reinterpret_cast<std::uintptr_t>(end);
     if(cursor>limit || (cursor&3) || (limit&3))return E_INVALIDARG;
+    // One maximum-sized packet fits on the stack; larger streams retain the bounded per-packet path.
+    std::array<UINT32,129> snapshot;
+    const bool local=limit-cursor<=sizeof snapshot;
+    if(local && cursor!=limit) {
+        SIZE_T read=0;const SIZE_T bytes=limit-cursor;
+        if(!ReadProcessMemory(GetCurrentProcess(),begin,snapshot.data(),bytes,&read) || read!=bytes)return E_INVALIDARG;
+    }
+    const auto read_packet=[&](void* destination,SIZE_T bytes) {
+        if(local){std::memcpy(destination,reinterpret_cast<const BYTE*>(snapshot.data())+(cursor-reinterpret_cast<std::uintptr_t>(begin)),bytes);return true;}
+        SIZE_T read=0;return ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(cursor),destination,bytes,&read) && read==bytes;
+    };
     auto resources=self->shader_resources;
     std::array samplers{self->pixel_samplers,self->vertex_samplers,self->geometry_samplers,self->compute_samplers};
     auto constants=self->constants;auto vertices=self->vertex_buffers;
@@ -4275,7 +4317,7 @@ HRESULT bind_fast_resources(Context* self,const void* begin,const void* end) {
     // Reference 1401db480: signed objects, shader-stage ranges and packed vertex stride/offset.
     while(cursor<limit) {
         UINT header=0;SIZE_T read=0;
-        if(limit-cursor<4 || !ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(cursor),&header,4,&read) || read!=4)return E_INVALIDARG;
+        if(limit-cursor<4 || !read_packet(&header,4))return E_INVALIDARG;
         cursor+=4;
         const UINT count=header&255,start=(header>>8)&255,stage=(header>>16)&15,kind=(header>>28)&7;
         const bool vertex=kind==1 && (header&0x0fff0000)==0x01060000;
@@ -4286,9 +4328,12 @@ HRESULT bind_fast_resources(Context* self,const void* begin,const void* end) {
         if(!vertex && kind==2 && slot_index>=4)return DXGI_ERROR_UNSUPPORTED; // HS/DS samplers remain unimplemented.
         const SIZE_T slots=vertex?vertices.size():kind==0?resources[stage].size():kind==1?constants[slot_index].size():samplers[slot_index].size();
         if(start>=slots || count>slots-start)return E_INVALIDARG;
+        // Reference 1401db480 consumes contiguous packet entries; snapshot their bounded span once.
+        std::array<std::array<UINT64,2>,32> entries;
+        const SIZE_T bytes=SIZE_T(count)*sizeof entries[0];
+        if(!read_packet(entries.data(),bytes))return E_INVALIDARG;
         for(UINT i=0;i<count;++i,cursor+=16) {
-            UINT64 entry[2]{};
-            if(!ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(cursor),entry,sizeof entry,&read) || read!=sizeof entry)return E_INVALIDARG;
+            const auto& entry=entries[i];
             if(vertex) {if((entry[1]&0xffffffffffffull)>UINT_MAX)return E_INVALIDARG;}
             else if(!placement && entry[1])return DXGI_ERROR_UNSUPPORTED;
             auto* object=reinterpret_cast<GraphicsObject*>(entry[0]);
@@ -4324,14 +4369,18 @@ HRESULT bind_fast_resources(Context* self,const void* begin,const void* end) {
     // Keep all staged objects alive before any old stage drops its last binding.
     constexpr SIZE_T capacity=6*D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT+4*D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT+
         6*D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT+D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
-    std::array<Microsoft::WRL::ComPtr<IUnknown>,capacity> pins{};SIZE_T retained=0;
-    const auto pin=[&](const auto& next,const Range& range){for(UINT i=range.first;i<range.last;++i)if(next[i])pins[retained++]=reinterpret_cast<IUnknown*>(next[i]);};
+    struct Pins {
+        std::array<IUnknown*,capacity> objects;SIZE_T count=0;
+        void add(IUnknown* object){object->AddRef();objects[count++]=object;}
+        ~Pins(){while(count)objects[--count]->Release();}
+    } pins; // Retain/destroy populated slots only; the unused bounded capacity contains no COM objects.
+    const auto pin=[&](const auto& next,const Range& range){for(UINT i=range.first;i<range.last;++i)if(next[i])pins.add(reinterpret_cast<IUnknown*>(next[i]));};
     for(UINT stage=0;stage<6;++stage)pin(resources[stage],resource_ranges[stage]);
     for(UINT stage=0;stage<4;++stage)pin(samplers[stage],sampler_ranges[stage]);
     for(UINT stage=0;stage<6;++stage)pin(constants[stage],constant_ranges[stage]);
     pin(vertices,vertex_range);
     const auto apply=[&](auto& current,const auto& next,const Range& range,auto valid,auto release) {
-        return range.first==UINT_MAX || bind_range(self,current,range.first,range.last-range.first,next.data()+range.first,valid,release);
+        return range.first==UINT_MAX || bind_range(self,current,range.first,range.last-range.first,next.data()+range.first,valid,release,true);
     };
     for(UINT stage=0;stage<6;++stage)if(!apply(self->shader_resources[stage],resources[stage],resource_ranges[stage],
         [&](BufferView* v){return v->vtable==srv_vtable().data() && v->device==self->device && v->view_type==2;},view_release))return E_INVALIDARG;
@@ -4343,7 +4392,7 @@ HRESULT bind_fast_resources(Context* self,const void* begin,const void* end) {
     // Gaps between packets keep their windows/inheritance; only explicitly written slots reset them.
     for(UINT stage=0;stage<6;++stage)for(UINT slot=0;slot<constants[stage].size();++slot)if((constant_slots[stage]>>slot)&1)
         if(!bind_range(self,self->constants[stage],slot,1,constants[stage].data()+slot,
-            [&](Buffer* v){return v->vtable==buffer_vtable().data() && v->device==self->device && (v->desc.standard.BindFlags&D3D11_BIND_CONSTANT_BUFFER);},buffer_release))return E_INVALIDARG;
+            [&](Buffer* v){return v->vtable==buffer_vtable().data() && v->device==self->device && (v->desc.standard.BindFlags&D3D11_BIND_CONSTANT_BUFFER);},buffer_release,true))return E_INVALIDARG;
     if(!apply(self->vertex_buffers,vertices,vertex_range,
         [&](Buffer* v){return v->vtable==buffer_vtable().data() && v->device==self->device && (v->desc.standard.BindFlags&D3D11_BIND_VERTEX_BUFFER);},buffer_release))return E_INVALIDARG;
     for(UINT i=vertex_range.first;i<vertex_range.last;++i){self->vertex_strides[i]=strides[i];self->vertex_offsets[i]=offsets[i];}
@@ -4728,6 +4777,8 @@ void STDMETHODCALLTYPE context_get_scissors(Context* self,UINT* count,D3D11_RECT
 }
 // Capture the same state consumed by execute_draw, retaining objects rather than pixel copies.
 std::unique_ptr<Context> capture_draw_state(Context* self) {
+    if(frame_timing())++snapshot_calls;
+    OperationTiming timing(frame_timing() ? &snapshot_ticks:nullptr);
     auto state=std::make_unique<Context>();
     state->device=self->device;
     state->inline_state=self->inline_state;
@@ -6443,6 +6494,7 @@ HRESULT STDMETHODCALLTYPE command_list_query(CommandList* self,REFIID iid,void**
 }
 ULONG STDMETHODCALLTYPE command_list_add_ref(CommandList* self) { return add_ref(self); }
 ULONG STDMETHODCALLTYPE command_list_release(CommandList* self) {
+    OperationTiming timing(frame_timing() ? &list_release_ticks:nullptr);
     const ULONG left=InterlockedDecrement(counter(self));
     if(!left) {
         auto* device=self->device;
@@ -7011,6 +7063,12 @@ void STDMETHODCALLTYPE context_execute_list(Context* self,CommandList* list,BOOL
     }
 }
 HRESULT execute_command_list(Context* self,CommandList* list,const Context& inherited,const CurrentVersions& versions) {
+    static thread_local UINT replay_depth=0;
+    struct ReplayTiming {
+        UINT& depth;OperationTiming timing;
+        ReplayTiming(UINT& value,Device* device):depth(value),timing(frame_timing() && !depth++ ? &device->timing.replay:nullptr) {}
+        ~ReplayTiming(){if(frame_timing())--depth;}
+    } replay_timing(replay_depth,self->device);
     std::lock_guard lock(self->device->list_execution);
     if(self->device->suspended) { (void)trap_slot<kind_context,58>(self); return DXGI_ERROR_INVALID_CALL; }
     if(!self->draw_batch)self->draw_batch=std::make_unique<Context::DrawBatch>();

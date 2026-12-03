@@ -1816,11 +1816,45 @@ int main(int argc, char** argv) {
                     fast(context,packet.data(),packet.data()+packet.size());
                     check(reinterpret_cast<Count>(vt(raw_view)[1])(raw_view)==3,"fast SRV rebinding balances ownership");
                     reinterpret_cast<Count>(vt(raw_view)[2])(raw_view);
+                    std::array<UINT32,129> full_packet{0x80040020};
+                    for(UINT slot=0;slot<32;++slot)std::memcpy(full_packet.data()+1+4*slot,&view_address,sizeof view_address);
+                    fast(context,full_packet.data(),full_packet.data()+full_packet.size());
+                    check(reinterpret_cast<Count>(vt(raw_view)[1])(raw_view)==34,"maximum fast packet retains all 32 independently bound SRV slots");
+                    reinterpret_cast<Count>(vt(raw_view)[2])(raw_view);
+                    std::array<UINT32,258> large_stream;
+                    std::copy(full_packet.begin(),full_packet.end(),large_stream.begin());
+                    std::copy(full_packet.begin(),full_packet.end(),large_stream.begin()+129);large_stream[129]=0x80042020;
+                    fast(context,large_stream.data(),large_stream.data()+large_stream.size());
+                    check(reinterpret_cast<Count>(vt(raw_view)[1])(raw_view)==66,"large fast streams preserve both maximum-sized packets and all 64 slot references");
+                    reinterpret_cast<Count>(vt(raw_view)[2])(raw_view);
+                    large_stream.fill(0);large_stream[0]=0x80040020;large_stream[129]=0x80042020;
+                    fast(context,large_stream.data(),large_stream.data()+large_stream.size());
+                    fast(context,full_packet.data(),full_packet.data()+full_packet.size());
                     static unsigned rejections=0; rejections=0;
                     set_d3d11x_trap_handler([](const char* name,unsigned slot)->std::uintptr_t {
                         if(std::strcmp(name,"ID3D11DeviceContextX")==0 && slot==209) ++rejections;
                         return 0;
                     });
+                    auto* guarded=static_cast<BYTE*>(VirtualAlloc(nullptr,8192,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
+                    check(guarded!=nullptr,"fast packet guard allocation");
+                    if(guarded) {
+                        DWORD old=0;
+                        const bool protected_tail=VirtualProtect(guarded+4096,4096,PAGE_NOACCESS,&old)!=FALSE;
+                        check(protected_tail,"fast packet payload ends at an inaccessible page");
+                        auto* crossing=guarded+4096-sizeof packet;
+                        std::memcpy(crossing,packet.data(),sizeof packet);*reinterpret_cast<UINT32*>(crossing)=0x80040002;
+                        if(protected_tail) {
+                            fast(context,crossing,crossing+36);
+                            const auto guarded_refs=reinterpret_cast<Count>(vt(raw_view)[1])(raw_view);
+                            check(rejections==1 && guarded_refs==34,
+                                "a partially readable packet cannot publish its first entry or release existing slots");
+                            reinterpret_cast<Count>(vt(raw_view)[2])(raw_view);rejections=0;
+                        }
+                        VirtualFree(guarded,0,MEM_RELEASE);
+                    }
+                    full_packet.fill(0);full_packet[0]=0x80040020;
+                    fast(context,full_packet.data(),full_packet.data()+full_packet.size());
+                    fast(context,packet.data(),packet.data()+packet.size());
                     fast(context,packet.data(),packet.data()+4);
                     auto invalid=packet; invalid[3]=1;
                     fast(context,invalid.data(),invalid.data()+invalid.size());

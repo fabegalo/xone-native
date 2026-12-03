@@ -1130,14 +1130,19 @@ int main(int argc, char** argv) {
         if(FAILED(queue->Signal(tracking_fence.Get(),value)) || FAILED(tracking_fence->SetEventOnCompletion(value,nullptr)) ||
             complete_title_gpu_resource(watched,tracking_fence.Get(),value)!=S_OK || !read(buffered,0x31,UINT64_MAX))return 1;
         first[0]=0x73;
-        check(read(buffered,0x73,UINT64_MAX),"texture coherence faults cannot hide a CPU write from an overlapping buffer input");
+        check(read(buffered,0x73,bytes) && VirtualQuery(first,&protection,sizeof protection) && protection.Protect==PAGE_READONLY,
+            "invalidating a texture immediately rearms its overlapping buffer and uploads the CPU-written bytes");
         if(release_title_gpu_resource(watched,tracking_fence.Get(),tracking_fence->GetCompletedValue())!=S_OK)return 1;
+        UINT64 next_upload=0;
         if(bytes>8192) {
             first[8192]=0x7a;
             check(first[8192]==0x7a,"suspending a buffer tracker restores access outside the overlapping texture page too");
+            const auto dirty_start=reinterpret_cast<std::uintptr_t>(first+8192)&~std::uintptr_t(4095);
+            next_upload=(std::min)(dirty_start+4096,reinterpret_cast<std::uintptr_t>(first)+bytes)-
+                (std::max)(dirty_start,reinterpret_cast<std::uintptr_t>(first));
         }
-        check(read(buffered,0x73,bytes) && VirtualQuery(first,&protection,sizeof protection) && protection.Protect==PAGE_READONLY,
-            "retired texture watches do not prevent rearming a buffer input on the same pages");
+        check(read(buffered,0x73,next_upload) && VirtualQuery(first,&protection,sizeof protection) && protection.Protect==PAGE_READONLY,
+            "retiring an invalidated texture preserves the rearmed buffer and uploads only later CPU-written pages");
         if(bytes==127) {
             wchar_t temporary[MAX_PATH]{},name[MAX_PATH]{};
             if(!GetTempPathW(MAX_PATH,temporary) || !GetTempFileNameW(temporary,L"xbp",0,name))return 1;
@@ -2885,7 +2890,58 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         check(observed==expected[4096] && GetLastError()==0x2468 && !std::memcmp(canonical,expected.data(),expected.size()) &&
             !std::memcmp(alias,expected.data(),8192) && !context->uploads && !context->publications && canonical[-1]==0x5a && canonical[layout.bytes]==0x5a,
             "fault-driven publication preserves every page, physical alias, guard and last error across ESRAM/private views");
-        check(release_title_gpu_resource(texture,fence.Get(),value)==S_OK,"mixed-view tracked texture retires after its actual fence");
+        auto overlapping_context=std::make_shared<LinearTextureFixture>();overlapping_context->width=overlapping_context->height=32;
+        overlapping_context->offsets.resize(32*32);
+        for(UINT i=0;i<overlapping_context->offsets.size();++i)overlapping_context->offsets[i]=i*4;
+        auto overlapping_layout=layout;overlapping_layout.context=overlapping_context;overlapping_layout.bytes=4096;
+        overlapping_layout.resource_desc.Height=32;
+        TitleGpuResource overlapping;
+        if(acquire_title_gpu_texture(canonical+8192,overlapping_layout,device.Get(),overlapping)!=S_OK ||
+            FAILED(upload->Map(0,nullptr,&mapped)))return 1;
+        for(UINT y=0;y<32;++y)std::memset(static_cast<BYTE*>(mapped)+y*footprint.Footprint.RowPitch,0x72,128);
+        upload->Unmap(0,nullptr);
+        if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
+            begin_title_gpu_texture(overlapping,list.Get(),D3D12_RESOURCE_STATE_COPY_DEST)!=S_OK)return 1;
+        from={};from.pResource=upload.Get();from.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;from.PlacedFootprint=footprint;
+        from.PlacedFootprint.Footprint.Height=32;
+        to={};to.pResource=overlapping.resource;to.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+        if(end_title_gpu_texture(overlapping,list.Get())!=S_OK || FAILED(list->Close()))return 1;
+        queue->ExecuteCommandLists(1,lists);ready=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!ready)return 1;
+        hr=queue->Signal(fence.Get(),value+1);if(SUCCEEDED(hr))hr=fence->SetEventOnCompletion(value+1,ready);
+        const bool overlapping_done=SUCCEEDED(hr) && WaitForSingleObject(ready,3000)==WAIT_OBJECT_0;CloseHandle(ready);
+        if(!overlapping_done || complete_title_gpu_resource(overlapping,fence.Get(),value+1)!=S_OK)return 1;
+        SetLastError(0x1357);*static_cast<volatile BYTE*>(alias)=0x91;expected[0]=0x91;
+        bool writable=GetLastError()==0x1357;
+        for(auto* address:{canonical,canonical+4096,alias,alias+4096})
+            writable=writable && VirtualQuery(address,&state,sizeof state) && state.Protect==PAGE_READWRITE;
+        check(VirtualQuery(canonical+8192,&state,sizeof state) && state.Protect==PAGE_NOACCESS,
+            "bulk CPU unsealing preserves the guard of an unpublished overlapping GPU image on another page");
+        std::fill(expected.begin()+8192,expected.end(),0x72);
+        check(writable && !std::memcmp(canonical,expected.data(),expected.size()) && canonical[-1]==0x5a && canonical[layout.bytes]==0x5a,
+            "one CPU write unseals the entire invalidated texture across mixed views and aliases without losing GPU pixels or guards");
+        if(release_title_gpu_resource(overlapping,fence.Get(),value+1)!=S_OK)return 1;
+        if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
+            begin_title_gpu_texture(texture,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false,nullptr,true,queue.Get())!=S_OK)return 1;
+        bool rearmed=true;
+        for(auto* address:{canonical,canonical+4096,canonical+8192,alias,alias+4096})
+            rearmed=rearmed && VirtualQuery(address,&state,sizeof state) && state.Protect==PAGE_READONLY;
+        check(rearmed,"GPU reuse reseals every previously writable texture page and physical alias before recording");
+        from={};from.pResource=texture.resource;from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        to={};to.pResource=readback.Get();to.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;to.PlacedFootprint=footprint;
+        list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+        if(end_title_gpu_texture(texture,list.Get())!=S_OK || FAILED(list->Close()))return 1;
+        queue->ExecuteCommandLists(1,lists);ready=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!ready)return 1;
+        const UINT64 refreshed=value+2;
+        hr=queue->Signal(fence.Get(),refreshed);if(SUCCEEDED(hr))hr=fence->SetEventOnCompletion(refreshed,ready);
+        const bool refreshed_done=SUCCEEDED(hr) && WaitForSingleObject(ready,3000)==WAIT_OBJECT_0;CloseHandle(ready);
+        if(!refreshed_done || complete_title_gpu_resource(texture,fence.Get(),refreshed)!=S_OK || FAILED(readback->Map(0,nullptr,&mapped)))return 1;
+        bool exact=true;
+        for(UINT y=0;y<rows;++y)exact=exact && !std::memcmp(static_cast<BYTE*>(mapped)+footprint.Offset+SIZE_T(y)*footprint.Footprint.RowPitch,
+            expected.data()+y*row_bytes,SIZE_T(row_bytes));
+        readback->Unmap(0,nullptr);
+        check(exact,"GPU reuse after bulk CPU unsealing reloads the changed byte and preserves every untouched GPU-written pixel");
+        check(release_title_gpu_resource(texture,fence.Get(),refreshed)==S_OK,"mixed-view tracked texture retires after its actual fence");
         bool restored=true;
         for(auto* address:{canonical,canonical+4096,canonical+8192,alias,alias+4096})
             restored=restored && VirtualQuery(address,&state,sizeof state) && state.Protect==PAGE_READWRITE;

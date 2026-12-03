@@ -26,6 +26,7 @@ std::mutex input_mutex;
 std::atomic<DWORD> event_thread{0};
 UINT_PTR input_timer = 0;
 bool initialized = false;
+ULONGLONG last_poll = 0; // Connection discovery uses the existing 32-ms timer, not every dispatched message.
 std::array<bool, XUSER_MAX_COUNT> connected{};
 
 struct HostInput {
@@ -413,6 +414,8 @@ HRESULT poll_title_input() try {
         std::fprintf(stderr,"xone-era: input poll thread %lu differs from owner %lu\n",GetCurrentThreadId(),event_thread.load());
         return RPC_E_WRONG_THREAD;
     }
+    // Reference 1404b18c0 reads an already discovered pad; raw readings below still query live input.
+    if (initialized && GetTickCount64() - last_poll < 32) return S_OK;
     std::array<bool, XUSER_MAX_COUNT> current{};
     std::array<Controller*, XUSER_MAX_COUNT> changed{};
     {
@@ -426,7 +429,7 @@ HRESULT poll_title_input() try {
                 changed[index] = controller_objects[index];
             }
         }
-        connected = current; initialized = true;
+        connected = current; initialized = true; last_poll = GetTickCount64();
     }
     for (DWORD index = 0; index < XUSER_MAX_COUNT; ++index) if (changed[index]) {
         HRESULT hr = notify(current[index] ? added : removed, changed[index], current[index], false);
@@ -448,7 +451,7 @@ HRESULT start_title_input() {
 void stop_title_input() {
     if (event_thread && event_thread != GetCurrentThreadId()) return;
     if (input_timer && event_thread == GetCurrentThreadId()) KillTimer(nullptr,input_timer);
-    input_timer = 0; event_thread = 0; initialized = false;
+    input_timer = 0; event_thread = 0; initialized = false; last_poll = 0;
     added.clear(); removed.clear(); gamepad_added.clear(); gamepad_removed.clear(); pairing_changed.clear();
     std::lock_guard lock(input_mutex);
     for (auto*& controller : controller_objects) { if (controller) { controller->stop_vibration(); release(controller); } controller = nullptr; }

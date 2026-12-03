@@ -189,7 +189,7 @@ std::vector<std::shared_ptr<DirtyPages>> dirty_trackers;
 std::map<std::uintptr_t,DirtyPageVersion> dirty_page_versions; // dirty_mutex; shared by overlapping inputs.
 std::array<std::atomic<UINT64>,8> TMPREQ{};
 std::array<std::atomic<UINT64>,43> TMPING{};
-inline UINT64 TMPNS(){return UINT64(std::chrono::steady_clock::now().time_since_epoch().count());}
+inline UINT64 TMPNS();
 struct MemoryTiming {
     UINT slot,detail;UINT64 start=0;
     static bool enabled() {
@@ -204,6 +204,7 @@ struct MemoryTiming {
         ++TMPING[slot];TMPING[slot+1]+=elapsed;
         if(detail!=UINT_MAX){++TMPING[detail];TMPING[detail+1]+=elapsed;}SetLastError(error);}}
 };
+inline UINT64 TMPNS(){return MemoryTiming::enabled() ? UINT64(std::chrono::steady_clock::now().time_since_epoch().count()):0;}
 struct GpuWindow {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     D3D12_RESOURCE_FLAGS native_flags=D3D12_RESOURCE_FLAG_NONE;
@@ -1314,7 +1315,7 @@ void touch_input_proof(const std::shared_ptr<BufferInputProof>& proof) {
 }
 std::shared_ptr<BufferInputProof> capture_input_proof(ID3D12Device* device,const void* source,SIZE_T bytes) {
     if(bytes>(32u<<20))return {};
-    ++TMPING[6];
+    if(MemoryTiming::enabled())++TMPING[6];
     // Bounded across every buffer/device; expired weak proofs simply upload again.
     while(!input_proofs.empty() && (input_proofs.size()>=8192 || input_proof_bytes+bytes>(256u<<20))) {
         input_proof_bytes-=input_proofs.front()->bytes.size();input_proofs.front()->cached=false;input_proofs.pop_front();
@@ -2199,7 +2200,8 @@ void publish_pending_gpu_window(GpuWindow& window) {
 }
 HRESULT import_gpu_alias(GpuWindow& window,ID3D12CommandQueue* queue);
 HRESULT prepare_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,const TitleGpuClearState& clear,bool discard,std::span<const TitleTextureRange> access,ID3D12CommandQueue* queue,bool read_only) {
-    const auto TMP0=std::chrono::steady_clock::now();const bool TMPWAS=window.tracked;
+    const bool measure=MemoryTiming::enabled();
+    const auto TMP0=measure ? std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};const bool TMPWAS=window.tracked;
     const auto hr=initialize_gpu_tracking(resource,window,access);if(hr!=S_OK)return hr;
     if(read_only && !discard && !window.first_mip) {
         const auto imported=import_gpu_alias(window,queue);
@@ -2209,18 +2211,19 @@ HRESULT prepare_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,const 
             window.active_clear=clear;window.reuse=true;return S_OK;
         }
     }
-    const auto TMP1=std::chrono::steady_clock::now();
+    const auto TMP1=measure ? std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     const auto& TMPA=coherent_aliases(window);
-    const auto TMP2=std::chrono::steady_clock::now();
+    const auto TMP2=measure ? std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     double TMPF=0;UINT TMPN=0,TMPP=0;
     struct TMPG{const std::chrono::steady_clock::time_point& a;const std::chrono::steady_clock::time_point& b;const std::chrono::steady_clock::time_point& c;double& f;UINT& n;UINT& p;bool was;SIZE_T size;~TMPG(){
+        if(a==std::chrono::steady_clock::time_point{})return;
         const auto end=std::chrono::steady_clock::now();const auto ms=[&](auto x,auto y){return std::chrono::duration<double,std::milli>(y-x).count();};
         static std::atomic<UINT> count{0};
         if(ms(a,end)>=50 && count.fetch_add(1)<40)std::fprintf(stderr,"xone-era: TMPTRACK was=%u init=%.1f aliases=%.1f n=%u pending=%u flush=%.1f total=%.1f size=%zu\n",UINT(was),ms(a,b),ms(b,c),n,p,f,ms(a,end),size);}}
         TMPGUARD{TMP0,TMP1,TMP2,TMPF,TMPN,TMPP,TMPWAS,resource.size};
     for(auto* alias:TMPA) {
-        ++TMPN;TMPP+=alias->pending_cpu;const auto TMPF0=std::chrono::steady_clock::now();
-        struct TMPAdd{double& f;std::chrono::steady_clock::time_point s;~TMPAdd(){f+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-s).count();}} TMPADD{TMPF,TMPF0};
+        ++TMPN;TMPP+=alias->pending_cpu;const auto TMPF0=measure ? std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+        struct TMPAdd{double& f;std::chrono::steady_clock::time_point s;~TMPAdd(){if(s!=std::chrono::steady_clock::time_point{})f+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-s).count();}} TMPADD{TMPF,TMPF0};
         static const bool timing=[] {wchar_t value[2]{};return GetEnvironmentVariableW(L"XONE_ERA_TIMING",value,2)==1 && value[0]==L'1';}();
         static std::atomic<UINT> observations{0};
         if(timing && alias->pending_cpu && alias->texture.resource_desc.Width>=1280 && observations.fetch_add(1)<16) {
@@ -2295,9 +2298,9 @@ static HRESULT claim_gpu_window(TitleGpuResource& buffer, ID3D12GraphicsCommandL
     }
     if (texture && window->texture.resource_desc.SampleDesc.Count > 1 && list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
         return DXGI_ERROR_UNSUPPORTED;
-    const auto TMPC0=std::chrono::steady_clock::now();
+    const auto TMPC0=MemoryTiming::enabled() ? std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     struct TMPClaim{std::chrono::steady_clock::time_point t0;std::array<double,5> d{};UINT at=0;std::chrono::steady_clock::time_point last;bool texture;SIZE_T size;
-        void mark(UINT i){const auto now=std::chrono::steady_clock::now();d[at]+=std::chrono::duration<double,std::milli>(now-last).count();last=now;at=i;}
+        void mark(UINT i){if(t0==std::chrono::steady_clock::time_point{})return;const auto now=std::chrono::steady_clock::now();d[at]+=std::chrono::duration<double,std::milli>(now-last).count();last=now;at=i;}
         ~TMPClaim(){mark(at);double total=0;for(auto v:d)total+=v;
         static std::atomic<UINT> n{0};if(texture && total>=5 && n.fetch_add(1)<40)std::fprintf(stderr,"xone-era: TMPCLAIM start=%.1f wait=%.1f engaged=%.1f physical=%.1f tail=%.1f size=%zu\n",d[0],d[1],d[2],d[3],d[4],size);}} TMPCL{TMPC0,{},0,TMPC0,texture,buffer.size};
     if(window->queued_fence && (!ordered_queue || window->ordered_queue.Get()!=ordered_queue || (texture && !window->tracked))) {
@@ -2785,15 +2788,15 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
     if(read_only && !gpu_read_only(state))return E_INVALIDARG;
     const auto TMP0=TMPNS();
     std::lock_guard lock(memory_mutex);
-    const auto TMP1=TMPNS();TMPING[9]+=TMP1-TMP0;
-    struct TMPEnd{UINT64 t;~TMPEnd(){TMPING[13]+=TMPNS()-t;}} TMPE{TMP1};
+    const auto TMP1=TMPNS();if(TMP1)TMPING[9]+=TMP1-TMP0;
+    struct TMPEnd{UINT64 t;~TMPEnd(){if(t)TMPING[13]+=TMPNS()-t;}} TMPE{TMP1};
     GpuBacking* backing = nullptr; GpuWindow* window = nullptr;
     if(auto* pending=gpu_window(buffer,gpu_backing(buffer));pending && pending->active && pending->batch_request && (!read_only || !pending->read_only))return E_PENDING;
     if(ordered_queue && !read_only) {
         if(auto* previous=gpu_window(buffer,gpu_backing(buffer))) {const auto retired=wait_gpu_window(*previous);if(FAILED(retired))return retired;}
     }
     const HRESULT hr = claim_gpu_window(buffer, list, state, false, backing, window,ordered_queue);
-    TMPING[10]+=TMPNS()-TMP1;
+    if(TMP1)TMPING[10]+=TMPNS()-TMP1;
     if (FAILED(hr)) return hr;
     const auto fill_token=[&] {
         if(!open_token || !read_only || !ordered_queue)return;
@@ -2816,7 +2819,7 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
         const auto updated=upload_dirty_pages(*window,buffer,list,state,uploaded_bytes);
         if(updated==S_OK) {
             window->read_only=true;window->upload_snapshot=true;window->gpu_input_current=false;
-            ++TMPING[7];TMPING[8]+=uploaded_bytes ? *uploaded_bytes:0;
+            if(TMP1){++TMPING[7];TMPING[8]+=uploaded_bytes ? *uploaded_bytes:0;}
             if(uploaded_bytes && *uploaded_bytes)window->dirty->published=false;
             fill_token();
             return S_OK;
@@ -2832,14 +2835,14 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
     if(armed)cache_input=false; // Pages replace the byte proof.
     const auto TMP2=TMPNS();
     const auto proof=window->input_proof.lock();
-    struct TMPCmp{UINT64 t;~TMPCmp(){TMPING[11]+=TMPNS()-t;}};
-    if(cache_input && ordered_queue && read_only)++TMPING[proof ? 0:1];
-    if(cache_input && ordered_queue && read_only && proof && proof->bytes.size()==buffer.size){TMPING[2]+=buffer.size;}
+    struct TMPCmp{UINT64 t;~TMPCmp(){if(t)TMPING[11]+=TMPNS()-t;}};
+    if(TMP2 && cache_input && ordered_queue && read_only)++TMPING[proof ? 0:1];
+    if(TMP2 && cache_input && ordered_queue && read_only && proof && proof->bytes.size()==buffer.size){TMPING[2]+=buffer.size;}
     if(cache_input && ordered_queue && read_only && window->read_only && window->upload_snapshot && proof &&
         (proof->published || hr==S_FALSE) && proof->bytes.size()==buffer.size &&
         // Reference 140570490: an ESRAM-resident buffer does not get CPU writes, so its published image stays current.
         (esram_resident(buffer) || [&]{TMPCmp c{TMP2};return !std::memcmp(proof->bytes.data(),static_cast<BYTE*>(buffer.allocation)+buffer.canonical_offset,buffer.size);}())) {
-        ++TMPING[3];touch_input_proof(proof);gpu_transition(list,buffer.resource,D3D12_RESOURCE_STATE_COMMON,state);
+        if(TMP2)++TMPING[3];touch_input_proof(proof);gpu_transition(list,buffer.resource,D3D12_RESOURCE_STATE_COMMON,state);
         fill_token();
         return S_OK;
     }
@@ -2859,14 +2862,14 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
         const auto* canonical = static_cast<unsigned char*>(buffer.allocation) + buffer.canonical_offset;
         const auto TMP3=TMPNS();
         const HRESULT prepared = prepare_staged_buffer(*window, canonical, buffer.size,snapshot,cache_input);
-        TMPING[12]+=TMPNS()-TMP3;
+        if(TMP3)TMPING[12]+=TMPNS()-TMP3;
         if (FAILED(prepared)) {
             release_physical(*window, &buffer, false); window->active = nullptr; window->list.Reset();
             return prepared;
         }
         gpu_transition(list, buffer.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
         list->CopyBufferRegion(buffer.resource, 0, window->upload.Get(), 0, buffer.size);
-        ++TMPING[4];TMPING[5]+=buffer.size;
+        if(TMP3){++TMPING[4];TMPING[5]+=buffer.size;}
         if(uploaded_bytes)*uploaded_bytes=buffer.size;
         gpu_transition(list, buffer.resource, D3D12_RESOURCE_STATE_COPY_DEST, state);
         fill_token();

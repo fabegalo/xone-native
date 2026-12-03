@@ -747,11 +747,18 @@ std::mutex xg_module_mutex;
 std::atomic_flag diagnostic_gpu_stop = ATOMIC_FLAG_INIT;
 std::atomic<bool> graphics_diagnostics{false};
 std::atomic<bool> diagnostic_warp{false};
-// Opt-in bounded timings without pixel hashing or a trace buffer.
-bool frame_timing() {
-    static const bool enabled=[] {wchar_t value[2]{};return GetEnvironmentVariableW(L"XONE_ERA_TIMING",value,2)==1 && value[0]==L'1';}();
-    return enabled;
+// Existing timing control: 1 profiles operations; fps counts only retired presents.
+UINT frame_timing_level() {
+    static const UINT level=[] {
+        const DWORD error=GetLastError();wchar_t value[8]{};
+        const DWORD count=GetEnvironmentVariableW(L"XONE_ERA_TIMING",value,8);
+        const UINT result=count==1 && value[0]==L'1' ? 2u:
+            count==3 && value[0]==L'f' && value[1]==L'p' && value[2]==L's' ? 1u:0u;
+        SetLastError(error);return result;
+    }();
+    return level;
 }
+bool frame_timing() {return frame_timing_level()==2;}
 LONGLONG timing_tick() {LARGE_INTEGER value{};QueryPerformanceCounter(&value);return value.QuadPart;}
 double timing_ms(LONGLONG delta) {
     static const auto frequency=[] {LARGE_INTEGER value{};QueryPerformanceFrequency(&value);return value.QuadPart;}();
@@ -3842,11 +3849,12 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
     // DXGIXGetFrameStatistics remains unsupported rather than inventing timing.
     if(hr==S_OK) self->completed_present_cookie=cookie;
     if(present_started)self->device->timing.present+=timing_tick()-present_started;
-    if(hr==S_OK && frame_timing() && self->timing_samples<128) {
+    if(hr==S_OK && frame_timing_level() && self->timing_samples<128) {
         const auto now=timing_tick();
         if(self->timing_tick && (value%(value<=1800 ? 30 : 300)==0 || timing_ms(now-self->timing_tick)>=5000)) {
             std::fprintf(stderr,"xone-era: timing frame=%llu fps=%.2f interval=%u\n",value,
                 double(value-self->timing_frame)*1000/timing_ms(now-self->timing_tick),interval);
+            if(frame_timing()) {
             const auto& t=self->device->timing;
             log_memory_pressure(self->device);
             std::fprintf(stderr,"xone-era: timing-executor replay=%.3f batch=%.3f retirement=%.3f ms (inclusive)\n",timing_ms(t.replay),timing_ms(t.batch),timing_ms(t.retirement));
@@ -3885,6 +3893,7 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
                     t.ingress_count[kind][0],t.ingress_count[kind][1],t.ingress_count[kind][2],t.ingress_count[kind][3],
                     timing_ms(t.ingress_time[kind][0]),timing_ms(t.ingress_time[kind][1]),timing_ms(t.ingress_time[kind][2]),timing_ms(t.ingress_time[kind][3]));
             self->device->timing={};
+            }
             self->timing_tick=now;self->timing_frame=value;
             ++self->timing_samples;
         } else if(!self->timing_tick) {self->timing_tick=now;self->timing_frame=value;self->device->timing={};}

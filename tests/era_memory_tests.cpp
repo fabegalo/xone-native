@@ -3282,6 +3282,17 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             check(map_title_esram(1,esram_b,1,&phys_page)==S_OK && noaccess(esram_a) && noaccess(esram_b),
                 "remapping an external alias back reseals its newly mapped pages");
             check(tex_fix.publications==0,"alias remaps do not publish the unchanged native image to CPU memory");
+            if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
+                begin_title_gpu_texture(esram_tex,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false,nullptr,true,queue.Get())!=S_OK)return 1;
+            check(prepare_title_cpu_access(esram_b,1,false)==E_PENDING && tex_fix.publications==0,
+                "an active GPU reader does not expose stale canonical pixels from a preceding GPU writer");
+            if(end_title_gpu_texture(esram_tex,list.Get())!=S_OK || FAILED(list->Close()))return 1;
+            queue->ExecuteCommandLists(1,lists);
+            HANDLE prior_read=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!prior_read)return 1;
+            const bool prior_done=SUCCEEDED(queue->Signal(fence.Get(),tf+1)) &&
+                SUCCEEDED(fence->SetEventOnCompletion(tf+1,prior_read)) && WaitForSingleObject(prior_read,3000)==WAIT_OBJECT_0;
+            CloseHandle(prior_read);
+            if(!prior_done || complete_title_gpu_resource(esram_tex,fence.Get(),tf+1)!=S_OK)return 1;
             // Reading the newly mapped alias must fault through VEH, flush esram_tex, and observe 0xcd.
             const BYTE observed=esram_b[0];
             check(observed==0xcd && !noaccess(esram_a),
@@ -3294,13 +3305,39 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
                 "CPU write through a newly mapped alias invalidates the native image for its next GPU read");
             if(end_title_gpu_texture(esram_tex,list.Get())!=S_OK || FAILED(list->Close()))return 1;
             queue->ExecuteCommandLists(1,lists);
-            const UINT64 rf=tf+1;
+            const UINT64 rf=tf+2;
             HANDLE done=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!done)return 1;
             const bool read_done=SUCCEEDED(queue->Signal(fence.Get(),rf)) &&
                 SUCCEEDED(fence->SetEventOnCompletion(rf,done)) && WaitForSingleObject(done,3000)==WAIT_OBJECT_0;
             CloseHandle(done);if(!read_done)return 1;
             check(complete_title_gpu_resource(esram_tex,fence.Get(),rf)==S_OK,"aliased CPU update completes on the real GPU fence");
-            check(release_title_gpu_resource(esram_tex,fence.Get(),rf)==S_OK &&
+            ComPtr<ID3D12Fence> read_gate,read_fence;
+            if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&read_gate))) ||
+                FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&read_fence))) ||
+                FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)))return 1;
+            if(begin_title_gpu_texture(esram_tex,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false,nullptr,true,queue.Get())!=S_OK ||
+                end_title_gpu_texture(esram_tex,list.Get())!=S_OK || FAILED(list->Close()))return 1;
+            std::shared_ptr<void> read_lease;
+            if(prepare_title_gpu_submission(tex_res,read_lease)!=S_OK || FAILED(queue->Wait(read_gate.Get(),1)))return 1;
+            queue->ExecuteCommandLists(1,lists);
+            if(FAILED(queue->Signal(read_fence.Get(),1)) || publish_title_gpu_submission(read_lease,queue.Get(),read_fence.Get(),1)!=S_OK)return 1;
+            void* current_cpu=nullptr;
+            const auto read_map=map_title_gpu_resource(esram_tex,&current_cpu,false,false);
+            const bool current_pixels=read_map==S_OK && current_cpu==esram_a && *static_cast<BYTE*>(current_cpu)==0x7a;
+            if(read_map==S_OK && unmap_title_gpu_resource(esram_tex)!=S_OK)return 1;
+            void* blocked_write=nullptr;
+            const auto write_map=map_title_gpu_resource(esram_tex,&blocked_write,false,true);
+            if(write_map==S_OK && unmap_title_gpu_resource(esram_tex)!=S_OK)return 1;
+            check(current_pixels && read_fence->GetCompletedValue()==0,
+                "CPU read maps current canonical texture pixels without waiting for an in-flight GPU reader");
+            check(write_map==E_PENDING && !blocked_write && release_title_gpu_resource(esram_tex,read_fence.Get(),1)==E_PENDING,
+                "CPU writes and resource retirement still require the in-flight read fence");
+            if(FAILED(read_gate->Signal(1)))return 1;
+            HANDLE read_event=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!read_event)return 1;
+            const bool read_retired=SUCCEEDED(read_fence->SetEventOnCompletion(1,read_event)) && WaitForSingleObject(read_event,3000)==WAIT_OBJECT_0;
+            CloseHandle(read_event);if(!read_retired)return 1;
+            read_lease.reset();
+            check(release_title_gpu_resource(esram_tex,read_fence.Get(),1)==S_OK &&
                 map_title_esram(1,esram_b,1,nullptr)==S_OK && map_title_esram(1,esram_a,1,nullptr)==S_OK &&
                 virtual_free(esram_b,0,MEM_RELEASE) && virtual_free(esram_a,0,MEM_RELEASE),
                 "ESRAM alias-only remap fixture releases cleanly");

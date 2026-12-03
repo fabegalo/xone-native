@@ -134,6 +134,7 @@ HRESULT complete_title_gpu_resource(TitleGpuResource& buffer, ID3D12Fence* fence
 // E_PENDING means a GPU interval still needs its completion fence. Blocking maps
 // wait for another submission thread's retirement, with the normal 5 s deadline.
 // write=false publishes preceding GPU writes without invalidating unchanged native contents.
+// Current tracked canonical pixels can be read while a queued native image is only being read by the GPU.
 HRESULT map_title_gpu_resource(TitleGpuResource& buffer, void** address, bool wait=false,bool write=true);
 HRESULT unmap_title_gpu_resource(TitleGpuResource& buffer);
 // E_PENDING preserves the pin; a logical retained_owner may hand off to an existing queued lease.

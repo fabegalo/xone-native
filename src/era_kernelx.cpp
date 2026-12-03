@@ -1692,9 +1692,8 @@ HRESULT seal_tracked_window(GpuWindow& window) {
 }
 HRESULT access_watched(WatchedPage& page,bool write,bool wait=true) {
     for(auto* window:page.windows) {
-        // A CPU read cannot race an interval in which the GPU only reads; read-only protection still traps writes.
-        // Waiting there would deadlock when this thread's own unsubmitted draw holds the window.
-        if(!write && window->active && window->read_only && !window->completing)continue;
+        // Reference 1401ddfa0/1401de320 preserves clean CPU reads; prior GPU writes still need publication.
+        if(!write && window->read_only && !window->pending_cpu && !window->completing)continue;
         const auto retired=wait_gpu_window(*window,wait);if(FAILED(retired))return retired;
         if(window->active || window->preparing || window->completing) {
             window->request_batch(3);
@@ -3604,7 +3603,8 @@ static HRESULT map_title_gpu_resource_impl(TitleGpuResource& buffer,void** addre
             auto* backing = gpu_backing(buffer);
             auto* window = gpu_window(buffer, backing);
             if (!window || backing->retiring) return E_INVALIDARG;
-            if(window->texture.context || !window->read_only || !window->upload_snapshot) {
+            const bool current_texture_read=!write && window->tracked && window->read_only && !window->pending_cpu && !window->completing;
+            if(!current_texture_read && (window->texture.context || !window->read_only || !window->upload_snapshot)) {
                 const auto retired=wait_gpu_window(*window,wait);if(FAILED(retired))return retired;
             }
             const auto synchronized=cpu_memory_access(static_cast<unsigned char*>(buffer.allocation)+buffer.canonical_offset,buffer.size,write,wait,drain_batch,false);

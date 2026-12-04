@@ -85,6 +85,8 @@ struct GameInputHost {
             if(existing!=host.devices.end())return;
             const auto slot=std::find(host.devices.begin(),host.devices.end(),nullptr);if(slot==host.devices.end())return;
             auto pad=std::make_shared<HostGamepad>();pad->library=host.library;pad->device=device;*slot=std::move(pad);
+            std::fprintf(stderr,"xone-era: GameInput pad %zu connected rumble_motors=0x%X\n",SIZE_T(slot-host.devices.begin()),
+                UINT(device->GetDeviceInfo()->supportedRumbleMotors));
         }catch(const std::bad_alloc&){host.discovery_error=E_OUTOFMEMORY;}
     }
     GameInputHost() {
@@ -92,19 +94,29 @@ struct GameInputHost {
         library=std::shared_ptr<void>(module,[](void* p){FreeLibrary(static_cast<HMODULE>(p));});
         const auto create=reinterpret_cast<decltype(&GameInputCreate)>(GetProcAddress(module,"GameInputCreate"));
         HRESULT hr=create ? create(&api):HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
-        if(SUCCEEDED(hr))hr=api->RegisterDeviceCallback(nullptr,GameInputKindGamepad,GameInputDeviceConnected,
-            GameInputBlockingEnumeration,this,changed,&callback);
+        if(SUCCEEDED(hr))hr=start_callbacks();
         if(FAILED(hr)) {api.Reset();std::fprintf(stderr,"xone-era: GameInput unavailable 0x%08lX; XInput two-motor adapter retained\n",hr);}
         else std::fputs("xone-era: GameInput device adapter active; rumble requires reported motor capabilities\n",stderr);
     }
-    ~GameInputHost() {
+    HRESULT start_callbacks() {
+        if(!api || callback)return S_OK;
+        {std::lock_guard lock(mutex);devices={};}
+        discovery_error=S_OK;
+        return api->RegisterDeviceCallback(nullptr,GameInputKindGamepad,GameInputDeviceConnected,
+            GameInputBlockingEnumeration,this,changed,&callback);
+    }
+    void stop_callbacks() {
         if(api && callback) {
             api->StopCallback(callback);
             if(!api->UnregisterCallback(callback,5000000)) {
                 std::fputs("xone-era: GameInput callback did not retire before teardown\n",stderr);
                 RaiseFailFastException(nullptr,nullptr,0);
             }
+            callback=0;
         }
+    }
+    ~GameInputHost() {
+        stop_callbacks();
         devices={};api.Reset();
     }
     std::shared_ptr<HostGamepad> pad(DWORD index) {
@@ -576,23 +588,26 @@ HRESULT poll_title_input() try {
     return S_OK;
 } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
 HRESULT start_title_input() {
+    const auto discovery=host().native.start_callbacks();if(FAILED(discovery))return discovery;
     DWORD previous=0;
     if (!event_thread.compare_exchange_strong(previous,GetCurrentThreadId()))
         return previous==GetCurrentThreadId() ? S_OK : RPC_E_WRONG_THREAD;
     const HRESULT hr=poll_title_input();
-    if (FAILED(hr)) { event_thread=0;return hr; }
+    if (FAILED(hr)) { event_thread=0;host().native.stop_callbacks();return hr; }
     input_timer=SetTimer(nullptr,0,32,nullptr);
-    if (!input_timer) {event_thread=0;return HRESULT_FROM_WIN32(GetLastError());}
+    if (!input_timer) {const auto error=GetLastError();event_thread=0;host().native.stop_callbacks();return HRESULT_FROM_WIN32(error);}
     return S_OK;
 }
 void stop_title_input() {
     if (event_thread && event_thread != GetCurrentThreadId()) return;
+    const bool started=event_thread!=0;
     if (input_timer && event_thread == GetCurrentThreadId()) KillTimer(nullptr,input_timer);
     input_timer = 0; event_thread = 0; initialized = false; last_poll = 0;
     added.clear(); removed.clear(); gamepad_added.clear(); gamepad_removed.clear(); pairing_changed.clear();
     std::lock_guard lock(input_mutex);
     for (auto*& controller : controller_objects) { if (controller) { controller->stop_vibration(); release(controller); } controller = nullptr; }
     connected = {};connected_devices={};
+    if(started)host().native.stop_callbacks();
 }
 
 HRESULT xbox_controller_factory(REFIID iid, void** out) {

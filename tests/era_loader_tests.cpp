@@ -339,6 +339,44 @@ int main(int argc, char** argv) {
         return failures ? 1:0;
     }
 
+    if ((argc==3 || (argc==4 && std::string(argv[3])=="--rumble")) && std::string(argv[1])=="--host-input") {
+        using namespace xboxone::era;
+        std::cout<<std::unitbuf;
+        if(GetEnvironmentVariableW(L"XONE_ERA_AUTO_A",nullptr,0) || GetEnvironmentVariableW(L"XONE_ERA_TEST_DRIVE_MS",nullptr,0)) {
+            std::cerr<<"physical input validation refuses synthetic test-pad settings\n";return 2;
+        }
+        const auto initialized=RoInitialize(RO_INIT_MULTITHREADED);if(FAILED(initialized))return 1;
+        struct Cleanup {~Cleanup(){stop_title_input();RoUninitialize();}} cleanup;
+        if(FAILED(set_title_storage_root(std::filesystem::absolute(argv[2]).wstring())))return 1;
+        constexpr GUID statics_iid{0x8c4c1bcd,0xfdab,0x4bf8,{0xbd,0xe9,0xab,0xb2,0xb1,0xd6,0xfd,0xd3}};
+        Microsoft::WRL::ComPtr<IInspectable> factory,view;
+        if(FAILED(xbox_gamepad_factory(statics_iid,reinterpret_cast<void**>(factory.GetAddressOf()))))return 1;
+        const auto get_view=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,IInspectable**)>( (*reinterpret_cast<void***>(factory.Get()))[6]);
+        if(FAILED(get_view(factory.Get(),view.GetAddressOf())))return 1;
+        auto** table=*reinterpret_cast<void***>(view.Get());UINT count=0;
+        if(FAILED(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,UINT*)>(table[7])(view.Get(),&count)))return 1;
+        std::cout<<"physical gamepads="<<count<<'\n';if(!count)return 2;
+        Microsoft::WRL::ComPtr<IUnknown> pad;
+        if(FAILED(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,UINT,IUnknown**)>(table[6])(view.Get(),0,pad.GetAddressOf())))return 1;
+        auto** methods=*reinterpret_cast<void***>(pad.Get());RawGamepadReading reading{};
+        const auto read=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,RawGamepadReading*)>(methods[8]);
+        check(read(pad.Get(),&reading)==S_OK && reading.timestamp,"physical pad reads through the title ABI");
+        std::cout<<"buttons="<<reading.buttons<<" triggers="<<reading.left_trigger<<'/'<<reading.right_trigger<<'\n';
+        if(argc==4 && !failures) {
+            const auto vibrate=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const std::array<float,4>*)>(methods[6]);
+            const std::array<float,4> off{};
+            for(UINT motor=0;motor<5 && !failures;++motor) {
+                std::array<float,4> levels{};
+                if(motor<4)levels[motor]=.25f;else levels={0,.0475166f,0,.0321504f};
+                const auto hr=vibrate(pad.Get(),&levels);
+                std::cout<<"rumble "<<motor<<" HRESULT=0x"<<std::hex<<hr<<std::dec<<'\n';
+                if(SUCCEEDED(hr))Sleep(150);
+                check(vibrate(pad.Get(),&off)==S_OK,"physical motors stop after each bounded pulse");
+                check(hr==S_OK,"physical transport accepts the requested motor without adaptation");Sleep(100);
+            }
+        }
+        return failures ? 1:0;
+    }
     if (argc == 4 && std::string(argv[1]) == "--tls-modules") {
         using namespace xboxone::era;
         const auto module_file = read(argv[2]);

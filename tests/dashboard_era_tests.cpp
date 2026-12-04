@@ -217,6 +217,7 @@ int original_lifecycle(const fs::path& runtime, const fs::path& package, const f
     ui.launch(id);
     check(ui.session_title == id, "original launched by dashboard");
     const auto start = std::chrono::steady_clock::now();
+    std::cout << "original observation budget " << duration_ms << " ms\n" << std::flush;
     while (!ui.session_title.empty() && elapsed_ms(start) < duration_ms) {
         bool quit = false; check(presenter.pump_messages(quit, error) && !quit, "session window message pump");
         ui.tick(0.025); Sleep(25);
@@ -226,7 +227,14 @@ int original_lifecycle(const fs::path& runtime, const fs::path& package, const f
             ui.quit_title(); ui.quit_title(); break;
         }
     }
+    std::cout << "original observed " << elapsed_ms(start) << " ms; active=" << !ui.session_title.empty() << '\n' << std::flush;
     check(!ui.session_title.empty(), "original remains active until Guide quit");
+    if(ui.session_title.empty()) {
+        const auto output=read(root / "logs/last-session.log");
+        std::cerr.write(output.data(),static_cast<std::streamsize>(output.size()));
+        CoUninitialize();
+        return 1; // Preserve the first failure; later launch actions would overwrite its session log.
+    }
     ui.input(dashboard::Button::guide);
     check(ui.guide_open && ui.profile(), "Guide retains the session profile");
     capture("guide.bmp");

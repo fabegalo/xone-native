@@ -541,6 +541,7 @@ struct CommandList : GraphicsObject {
     UINT context_flags = 0;
     std::vector<std::shared_ptr<RecordedCommand>> commands;
     std::vector<Microsoft::WRL::ComPtr<IUnknown>> references;
+    bool queued_snapshot=false;
 };
 struct DmaOperation {
     ID3D12Fence* fence; UINT64 value; bool wait;
@@ -1037,6 +1038,7 @@ HRESULT STDMETHODCALLTYPE device_query(Device* self, REFIID riid, void** out) {
 }
 std::atomic<UINT64> graphics_calls{0},graphics_call_ticks{0},graphics_work_ticks{0};
 std::atomic<UINT64> graphics_queued_calls{0},graphics_guarded_sync{0};
+std::atomic<UINT64> graphics_queued_lists{0},graphics_large_lists{0},graphics_complex_lists{0},graphics_large_commands{0};
 template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_batch=false) -> std::invoke_result_t<F> {
     using Result=std::invoke_result_t<F>;
     HRESULT failure=E_OUTOFMEMORY;
@@ -3882,9 +3884,10 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
             const auto& t=self->device->timing;
             log_memory_pressure(self->device);
             std::fprintf(stderr,"xone-era: timing-executor replay=%.3f batch=%.3f retirement=%.3f ms (inclusive)\n",timing_ms(t.replay),timing_ms(t.batch),timing_ms(t.retirement));
-            std::fprintf(stderr,"xone-era: timing-stream calls=%llu producer=%.3f worker=%.3f ms (inclusive) queued=%llu guarded_sync=%llu\n",graphics_calls.exchange(0),
+            std::fprintf(stderr,"xone-era: timing-stream calls=%llu producer=%.3f worker=%.3f ms (inclusive) queued=%llu guarded_sync=%llu lists=%llu large=%llu complex=%llu large_commands=%llu\n",graphics_calls.exchange(0),
                 timing_ms(LONGLONG(graphics_call_ticks.exchange(0))),timing_ms(LONGLONG(graphics_work_ticks.exchange(0))),
-                graphics_queued_calls.exchange(0),graphics_guarded_sync.exchange(0));
+                graphics_queued_calls.exchange(0),graphics_guarded_sync.exchange(0),graphics_queued_lists.exchange(0),
+                graphics_large_lists.exchange(0),graphics_complex_lists.exchange(0),graphics_large_commands.exchange(0));
             std::fprintf(stderr,"xone-era: timing-fast-bind packets=%llu aggregate_ms=%.3f\n",fast_binding_calls.exchange(0),timing_ms(LONGLONG(fast_binding_ticks.exchange(0))));
             std::fprintf(stderr,"xone-era: timing-host snapshots=%llu capture=%.3f release=%.3f dma=%.3f ms context_bytes=%zu\n",snapshot_calls.exchange(0),timing_ms(LONGLONG(snapshot_ticks.exchange(0))),timing_ms(LONGLONG(state_release_ticks.exchange(0))),timing_ms(LONGLONG(dma_ticks.exchange(0))),sizeof(Context));
             std::fprintf(stderr,"xone-era: timing-dma ordered_ops=%llu cpu_drains=%llu\n",dma_ordered_ops.exchange(0),dma_cpu_drains.exchange(0));
@@ -5403,6 +5406,15 @@ HRESULT refresh_graphics_bindings(Context* self) {
     if(self->input_layout!=layout) context_input_layout(self,layout);
     return S_OK;
 }
+HRESULT refresh_compute_shader(Context* self) {
+    auto* shader=self->device->legacy && (self->inline_state[0x370]&2) ? self->compute_shader : context_state<Shader*,0x1f0>(self);
+    struct Prefix {const void* table;UINT refs,flags;Device* device;void* data;UINT native_flags,stage;} prefix{};
+    SIZE_T read=0;
+    if(!shader || !ReadProcessMemory(GetCurrentProcess(),shader,&prefix,sizeof prefix,&read) || read!=sizeof prefix ||
+        prefix.table!=shader_vtable().data() || prefix.device!=self->device || prefix.stage!=5)return E_INVALIDARG;
+    if(self->compute_shader!=shader)context_compute_shader(self,shader);
+    return S_OK;
+}
 HRESULT validate_indirect(Context* self,Buffer* buffer,UINT offset,UINT bytes) {
     struct Prefix {const void* table;UINT refs,flags;Device* device;} prefix{};SIZE_T read=0;
     if(!buffer || !ReadProcessMemory(GetCurrentProcess(),buffer,&prefix,sizeof prefix,&read) || read!=sizeof prefix ||
@@ -5449,6 +5461,85 @@ struct ReplaySubmission {
         set_title_gpu_batch_drain([](void* p){finish_draw_batch(static_cast<Context*>(p));},immediate);
     }
 };
+struct QueuedConstant {Context* context;Buffer* buffer;UINT stage,slot;};
+HRESULT prepare_queued_state(Context* state,bool preserve_batch,Buffer* indirect,std::vector<TitleGpuQueuedAccess>& access,
+                             std::vector<QueuedConstant>& constants,SIZE_T& bytes) {
+    if(bytes>(256u<<10))return S_FALSE; // State and constant payload share the existing 64-MiB queue bound.
+    state->immediate_snapshot=true;
+    for(UINT i=0;i<state->vertex_buffers.size();++i)if(auto* buffer=state->vertex_buffers[i];buffer && state->vertex_offsets[i]>buffer->desc.standard.ByteWidth)return S_FALSE;
+    std::array<UINT16,6> constant_slots{};
+    if(preserve_batch) {
+        for(UINT stage=0;stage<3;++stage)if(auto* shader=state->shaders[stage])for(UINT slot:shader->precomputed_tables[0].slots) {
+            if(slot>=state->constants[stage].size())return S_FALSE;
+            constant_slots[stage]|=UINT16(1u<<slot);
+        }
+    } else if(state->compute_shader) {
+        UINT count=0;
+        for(const auto& binding:state->compute_shader->bindings)if(binding.Type==D3D_SIT_CBUFFER)
+            count=(std::max)(count,binding.BindPoint+binding.BindCount);
+        if(count>state->constants[3].size())return S_FALSE;
+        constant_slots[3]=UINT16((1u<<count)-1);
+    }
+    for(UINT stage=0;stage<state->constants.size();++stage)for(UINT16 mask=constant_slots[stage];mask;mask&=mask-1)if(auto* buffer=state->constants[stage][std::countr_zero(mask)]) {
+        const auto range=state->constant_ranges[stage][std::countr_zero(mask)];
+        const UINT64 first=UINT64(range.first)*16,width=buffer->desc.standard.ByteWidth;
+        if(first<width)bytes+=((std::min)(width-first,range.count ? UINT64(range.count)*16:UINT64(65536))+255)&~SIZE_T(255);
+        if(bytes>(256u<<10))return S_FALSE;
+    }
+    for(UINT stage=0;stage<state->constants.size();++stage)for(UINT slot=0;slot<state->constants[stage].size();++slot)if((constant_slots[stage]&(1u<<slot)) && state->constants[stage][slot])
+        constants.push_back({state,state->constants[stage][slot],stage,slot});
+    const auto add=[&](TitleGpuResource* resource,bool write) {
+        if(!resource)return;
+        for(auto& entry:access)if(entry.resource==resource) {entry.write|=write;return;}
+        access.push_back({resource,write});
+    };
+    bool eligible=true;
+    const auto view=[&](BufferView* binding,bool write) {
+        if(!binding)return;
+        if(binding->resource->vtable==buffer_vtable().data()) {if(write)eligible=false;add(&static_cast<Buffer*>(binding->resource)->gpu,write);}
+        else if(binding->resource->vtable==texture_vtable().data())add(&static_cast<Texture*>(binding->resource)->gpu,write);
+        if(binding->metadata_texture)add(&binding->metadata_texture->gpu,false);
+        if(binding->counter_buffer) {if(write)eligible=false;add(&binding->counter_buffer->gpu,write);}
+    };
+    if(preserve_batch) {
+        for(auto* buffer:state->vertex_buffers)if(buffer)add(&buffer->gpu,false);
+        if(state->index_buffer)add(&state->index_buffer->gpu,false);
+    }
+    if(indirect)add(&indirect->gpu,false);
+    if(preserve_batch) {
+        for(UINT stage:{0u,3u,4u})for(auto* binding:state->shader_resources[stage])view(binding,false);
+        for(auto* binding:state->render_targets)view(binding,true);
+        view(state->depth_target,true);
+        for(auto* binding:state->pixel_uavs)view(binding,true);
+    } else {
+        for(auto* binding:state->shader_resources[5])view(binding,false);
+        for(auto* binding:state->compute_uavs)view(binding,true);
+    }
+    return eligible ? S_OK:S_FALSE;
+}
+HRESULT capture_queued_constants(std::span<const QueuedConstant> constants) {
+    for(const auto& entry:constants) {
+        Context::CapturedConstant captured;
+        const auto hr=constant_view(entry.context,entry.stage,entry.slot,captured.desc,captured.windows);if(FAILED(hr))return hr;
+        entry.context->captured_constants.emplace(std::pair{entry.stage,entry.slot},std::move(captured));
+    }
+    return S_OK;
+}
+template<class Run> void post_queued_graphics(GraphicsCallStream* stream,Run operation,std::shared_ptr<void> reservation,bool preserve_batch,LONGLONG started) {
+    const bool measure=started!=0;
+    // The callable handles failures before packaged_task can hide them in an unobserved future.
+    stream->submit([operation=std::move(operation),reservation=std::move(reservation),preserve_batch,measure]() mutable noexcept {
+        OperationTiming worker(measure ? &graphics_work_ticks:nullptr);
+        try {
+            if(!preserve_batch)drain_title_gpu_batch();
+            const auto hr=operation();reservation.reset();
+            if(SUCCEEDED(hr))return;
+            std::fprintf(stderr,"xone-era: queued graphics operation failed 0x%08lX\n",hr);
+        } catch(...) {std::fputs("xone-era: queued graphics operation raised an exception\n",stderr);}
+        default_trap("queued graphics operation",0);
+    });
+    if(measure) {++graphics_calls;++graphics_queued_calls;graphics_call_ticks+=timing_tick()-started;}
+}
 // Capture the producer's bindings, then register the operation on the existing ordered worker.
 template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run run,bool preserve_batch) {
     const bool measure=frame_timing();const auto started=measure ? timing_tick():0;
@@ -5479,79 +5570,17 @@ template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run r
         auto* stream=self->device->published_call_stream.load(std::memory_order_acquire);
         if(!stream) {graphics_call(self->device,[] {});stream=self->device->published_call_stream.load(std::memory_order_acquire);}
         if(!stream || !self->device->legacy)return graphics_call(self->device,std::move(operation),preserve_batch);
-        for(UINT i=0;i<state->vertex_buffers.size();++i)if(auto* buffer=state->vertex_buffers[i];buffer && state->vertex_offsets[i]>buffer->desc.standard.ByteWidth)
-            return graphics_call(self->device,std::move(operation),preserve_batch);
-        // At most 256 KiB of constants per queued call / 64 MiB at the existing 256-call bound.
-        std::array<UINT16,6> constant_slots{};
-        if(preserve_batch) {
-            for(UINT stage=0;stage<3;++stage)if(auto* shader=state->shaders[stage])for(UINT slot:shader->precomputed_tables[0].slots) {
-                if(slot>=state->constants[stage].size())return graphics_call(self->device,std::move(operation),preserve_batch);
-                constant_slots[stage]|=UINT16(1u<<slot);
-            }
-        } else if(state->compute_shader) {
-            UINT count=0;
-            for(const auto& binding:state->compute_shader->bindings)if(binding.Type==D3D_SIT_CBUFFER)
-                count=(std::max)(count,binding.BindPoint+binding.BindCount);
-            if(count>state->constants[3].size())return graphics_call(self->device,std::move(operation),preserve_batch);
-            constant_slots[3]=UINT16((1u<<count)-1);
-        }
-        SIZE_T bytes=0;
-        for(UINT stage=0;stage<state->constants.size();++stage)for(UINT16 mask=constant_slots[stage];mask;mask&=mask-1)if(auto* buffer=state->constants[stage][std::countr_zero(mask)]) {
-            const auto range=state->constant_ranges[stage][std::countr_zero(mask)];
-            const UINT64 first=UINT64(range.first)*16,width=buffer->desc.standard.ByteWidth;
-            if(first<width)bytes+=((std::min)(width-first,range.count ? UINT64(range.count)*16:UINT64(65536))+255)&~SIZE_T(255);
-            if(bytes>(256u<<10))return graphics_call(self->device,std::move(operation),preserve_batch);
-        }
-        for(UINT stage=0;stage<state->constants.size();++stage)for(UINT slot=0;slot<state->constants[stage].size();++slot)if((constant_slots[stage]&(1u<<slot)) && state->constants[stage][slot]) {
-            Context::CapturedConstant captured;
-            const auto hr=constant_view(state.get(),stage,slot,captured.desc,captured.windows);if(FAILED(hr))return hr;
-            state->captured_constants.emplace(std::pair{stage,slot},std::move(captured));
-        }
-        std::vector<TitleGpuQueuedAccess> access;
-        const auto add=[&](TitleGpuResource* resource,bool write) {
-            if(!resource)return;
-            for(auto& entry:access)if(entry.resource==resource) {entry.write|=write;return;}
-            access.push_back({resource,write});
-        };
-        const auto view=[&](BufferView* binding,bool write) {
-            if(!binding)return;
-            if(binding->resource->vtable==buffer_vtable().data())add(&static_cast<Buffer*>(binding->resource)->gpu,write);
-            else if(binding->resource->vtable==texture_vtable().data())add(&static_cast<Texture*>(binding->resource)->gpu,write);
-            if(binding->metadata_texture)add(&binding->metadata_texture->gpu,false);
-            if(binding->counter_buffer)add(&binding->counter_buffer->gpu,write);
-        };
-        if(preserve_batch) {
-            for(auto* buffer:state->vertex_buffers)if(buffer)add(&buffer->gpu,false);
-            if(state->index_buffer)add(&state->index_buffer->gpu,false);
-        }
-        if(indirect)add(&indirect->gpu,false);
-        if(preserve_batch) {
-            for(UINT stage:{0u,3u,4u})for(auto* binding:state->shader_resources[stage])view(binding,false);
-            for(auto* binding:state->render_targets)view(binding,true);
-            view(state->depth_target,true);
-            for(auto* binding:state->pixel_uavs)view(binding,true);
-        } else {
-            for(auto* binding:state->shader_resources[5])view(binding,false);
-            for(auto* binding:state->compute_uavs)view(binding,true);
-        }
+        std::vector<TitleGpuQueuedAccess> access;std::vector<QueuedConstant> constants;
+        SIZE_T bytes=sizeof(Context);
+        const auto prepared=prepare_queued_state(state.get(),preserve_batch,indirect,access,constants,bytes);
+        if(prepared==S_FALSE) {if(measure)++graphics_guarded_sync;return graphics_call(self->device,std::move(operation),preserve_batch);}
+        if(FAILED(prepared))return prepared;
+        const auto captured=capture_queued_constants(constants);if(FAILED(captured))return captured;
         std::shared_ptr<void> reservation;
         const auto reserved=reserve_title_gpu_access(access,state,[](void* p){static_cast<GraphicsCallStream*>(p)->request_drain();},stream,reservation);
         if(reserved==S_FALSE) {if(measure)++graphics_guarded_sync;return graphics_call(self->device,std::move(operation),preserve_batch);}
         if(FAILED(reserved))return reserved;
-        // This callable cannot store an unseen exception in packaged_task. Draw/Dispatch are void
-        // guest APIs: a late failure uses the same explicit stop as their synchronous wrappers.
-        stream->submit([operation=std::move(operation),reservation=std::move(reservation),preserve_batch,measure]() mutable noexcept {
-            OperationTiming worker(measure ? &graphics_work_ticks:nullptr);
-            try {
-                if(!preserve_batch)drain_title_gpu_batch();
-                const auto hr=operation();
-                reservation.reset();
-                if(SUCCEEDED(hr))return;
-                std::fprintf(stderr,"xone-era: queued graphics operation failed 0x%08lX\n",hr);
-            } catch(...) {std::fputs("xone-era: queued graphics operation raised an exception\n",stderr);}
-            default_trap("queued graphics operation",0);
-        });
-        if(measure) {++graphics_calls;++graphics_queued_calls;graphics_call_ticks+=timing_tick()-started;}
+        post_queued_graphics(stream,std::move(operation),std::move(reservation),preserve_batch,started);
         return S_OK;
     } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
       catch(const std::system_error&) {return E_FAIL;}
@@ -5561,6 +5590,8 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     if(indirect){const auto hr=validate_indirect(self,indirect,argument_offset,indexed ? 20:16);if(FAILED(hr))return hr;}
     if(!self->deferred && !graphics_worker(self->device)) {
         const auto refreshed=refresh_graphics_bindings(self);if(FAILED(refreshed))return refreshed;
+        if((!indirect && (!count || !instances)) || !self->viewport_count)
+            return graphics_call(self->device,[=] {return execute_draw(self,count,first,base,indexed,instances,first_instance,indirect,argument_offset);},true);
         return queue_immediate(self,indirect,[=](Context* state) {return execute_draw(state,count,first,base,indexed,instances,first_instance,indirect,argument_offset);},true);
     }
     if(self->device->legacy && !self->deferred && !self->replaying) {
@@ -6354,7 +6385,12 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
         std::fprintf(stderr,"xone-era: compute unsupported at era_d3d11x.cpp:%u\n",line);
         return DXGI_ERROR_UNSUPPORTED;
     };
-    if(!self->deferred && !graphics_worker(self->device))return queue_immediate(self,indirect,[=](Context* state) {return execute_compute(state,x,y,z,indirect,argument_offset);},false);
+    if(!self->deferred && !graphics_worker(self->device)) {
+        if(self->device->suspended)return DXGI_ERROR_INVALID_CALL;
+        if(x>65535 || y>65535 || z>65535)return E_INVALIDARG;
+        const auto refreshed=refresh_compute_shader(self);if(FAILED(refreshed))return refreshed;
+        return queue_immediate(self,indirect,[=](Context* state) {return execute_compute(state,x,y,z,indirect,argument_offset);},false);
+    }
     std::unique_lock submission(self->device->list_execution,std::defer_lock);
     if(!self->deferred)submission.lock();
     if(!self->deferred)retire_graphics_submissions(self->device,self->device->submissions.size()>=64);
@@ -6362,12 +6398,8 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
     OperationTiming timing(frame_timing() && !self->deferred ? &self->device->timing.compute:nullptr);
     if(!self->deferred && self->device->suspended) return DXGI_ERROR_INVALID_CALL;
     if(x>65535 || y>65535 || z>65535) return E_INVALIDARG;
-    auto* shader=self->device->legacy && (self->inline_state[0x370]&2) ? self->compute_shader : context_state<Shader*,0x1f0>(self);
-    struct Prefix {const void* table;UINT refs,flags;Device* device;void* data;UINT native_flags,stage;} prefix{};
-    SIZE_T read=0;
-    if(!shader || !ReadProcessMemory(GetCurrentProcess(),shader,&prefix,sizeof prefix,&read) || read!=sizeof prefix ||
-        prefix.table!=shader_vtable().data() || prefix.device!=self->device || prefix.stage!=5) return E_INVALIDARG;
-    if(self->compute_shader!=shader) context_compute_shader(self,shader);
+    const auto refreshed=refresh_compute_shader(self);if(FAILED(refreshed))return refreshed;
+    auto* shader=self->compute_shader;
     if(self->deferred) {
         for(auto* buffer:self->constants[3]) {
             const auto version=self->buffer_versions.find(buffer);
@@ -7220,8 +7252,83 @@ void STDMETHODCALLTYPE context_copy_structure_count(Context* self,Buffer* destin
     }
 }
 // Immediate-context versions current when a list was appended (reference op 0x14 precedes op 0x28 in the stream).
+void resolve_command_bindings(Context& state,const Context& inherited) {
+    inherit_unset_bindings(state,inherited);
+    // Reference 14057d340: inherited slots take the executing context's view at execution time.
+    for(const auto& [stage,slot,source_stage,source_slot]:state.srv_inheritance) {
+        auto* view=inherited.shader_resources[source_stage][source_slot];
+        auto*& bound=state.shader_resources[stage][slot];
+        if(view!=bound) {if(view)view_add_ref(view);if(bound)view_release(bound);bound=view;}
+        set_srv_mask_bit(state.srv_bound_mask[stage],slot,bound!=nullptr);
+    }
+    for(const auto& [stage,slot,source_stage,source_slot]:state.constant_inheritance) {
+        auto* buffer=inherited.constants[source_stage][source_slot];
+        auto*& bound=state.constants[stage][slot];
+        if(buffer!=bound) {if(buffer)add_ref(buffer);if(bound)buffer_release(bound);bound=buffer;}
+        set_mask_bit(state.cb_bound_mask[stage],slot,bound!=nullptr);
+        state.constant_ranges[stage][slot]=inherited.constant_ranges[source_stage][source_slot];
+    }
+}
 using CurrentVersions=std::unordered_map<Buffer*,Microsoft::WRL::ComPtr<IUnknown>>;
 HRESULT execute_command_list(Context* self,CommandList* list,const Context& inherited,const CurrentVersions& versions);
+HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr<Context>& inherited,const std::shared_ptr<CurrentVersions>& versions) {
+    if(!self->device->legacy || self->device->suspended)return S_FALSE;
+    if(list->commands.size()>(256u<<10)/sizeof(Context)) {
+        if(frame_timing()) {++graphics_large_lists;graphics_large_commands+=list->commands.size();}return S_FALSE;
+    }
+    for(const auto& command:list->commands)if(command->kind!=RecordedCommand::draw && command->kind!=RecordedCommand::draw_indexed && command->kind!=RecordedCommand::dispatch) {
+        if(frame_timing())++graphics_complex_lists;return S_FALSE;
+    }
+    const auto started=frame_timing() ? timing_tick():0;
+    try {
+        auto* stream=self->device->published_call_stream.load(std::memory_order_acquire);
+        if(!stream) {graphics_call(self->device,[] {});stream=self->device->published_call_stream.load(std::memory_order_acquire);}
+        if(!stream)return E_FAIL;
+        auto prepared=std::make_shared<CommandList>();prepared->device=self->device;prepared->context_flags=list->context_flags;prepared->queued_snapshot=true;
+        prepared->references.emplace_back(reinterpret_cast<IUnknown*>(list));
+        std::vector<TitleGpuQueuedAccess> access;std::vector<QueuedConstant> constants;SIZE_T bytes=0;
+        const auto version=[&](Buffer*& slot) {
+            const auto found=versions->find(slot);if(found==versions->end())return;
+            auto* current=reinterpret_cast<Buffer*>(found->second.Get());if(current==slot)return;
+            if(current)add_ref(current);if(slot)buffer_release(slot);slot=current;
+        };
+        for(const auto& original:list->commands) {
+            auto command=std::make_shared<RecordedCommand>();command->kind=original->kind;
+            command->count=original->count;command->first=original->first;command->base=original->base;
+            command->instances=original->instances;command->first_instance=original->first_instance;
+            command->indirect_buffer=original->indirect_buffer;command->indirect_offset=original->indirect_offset;
+            command->state=capture_draw_state(original->state.get());auto* state=command->state.get();
+            resolve_command_bindings(*state,*inherited);
+            for(auto& stage:state->constants)for(auto& slot:stage)version(slot);
+            for(auto& slot:state->vertex_buffers)version(slot);version(state->index_buffer);
+            const bool draw=command->kind!=RecordedCommand::dispatch;
+            if(draw && FAILED(refresh_graphics_bindings(state)))return S_FALSE;
+            if(!draw && FAILED(refresh_compute_shader(state)))return S_FALSE;
+            auto* indirect=reinterpret_cast<Buffer*>(command->indirect_buffer.Get());
+            bytes+=sizeof(Context);
+            if(draw && ((!indirect && (!command->count || !command->instances)) || !state->viewport_count)) {
+                prepared->commands.push_back(std::move(command));continue;
+            }
+            const auto ready=prepare_queued_state(state,draw,indirect,access,constants,bytes);if(ready!=S_OK)return ready;
+            prepared->commands.push_back(std::move(command));
+        }
+        // A later draw may read a constant image written earlier inside this list. Such lists
+        // must retain execution-time capture, rather than snapshot that dependency prematurely.
+        for(const auto& constant:constants)for(const auto& entry:access)if(entry.write) {
+            bool overlap=false;const auto hr=title_gpu_resources_overlap(constant.buffer->gpu,*entry.resource,overlap);
+            if(FAILED(hr) || overlap)return S_FALSE;
+        }
+        const auto copied=capture_queued_constants(constants);if(FAILED(copied))return copied;
+        std::shared_ptr<void> reservation;
+        const auto reserved=reserve_title_gpu_access(access,prepared,[](void* p){static_cast<GraphicsCallStream*>(p)->request_drain();},stream,reservation);
+        if(reserved!=S_OK)return reserved;
+        post_queued_graphics(stream,[self,prepared,inherited,versions] {return execute_command_list(self,prepared.get(),*inherited,*versions);},
+            std::move(reservation),true,started);
+        if(frame_timing())++graphics_queued_lists;
+        return S_OK;
+    } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
+      catch(const std::system_error&) {return E_FAIL;}
+}
 // 18000b510 ignores RestoreContextState: normal lists call 1800466e0(...,0),
 // clearing tracked state; Draw Bundles preserve bindings and invalidate GPU caches.
 void finish_command_list_state(Context* self,const CommandList* list) {
@@ -7248,8 +7355,13 @@ void STDMETHODCALLTYPE context_execute_list(Context* self,CommandList* list,BOOL
         } catch(const std::bad_alloc&) {default_trap("command list submission",58);return;}
         if(graphics_worker(self->device))execute_command_list(self,list,*inherited,*versions);
         else {
-            add_ref(list);
-            graphics_call(self->device,[self,list,inherited,versions] {execute_command_list(self,list,*inherited,*versions);command_list_release(list);},self->device->legacy);
+            const auto queued=queue_command_list(self,list,inherited,versions);
+            if(FAILED(queued)) {std::fprintf(stderr,"xone-era: command list queue failed 0x%08lX\n",queued);default_trap("command list submission",58);}
+            if(queued==S_FALSE) {
+                if(frame_timing() && self->device->legacy)++graphics_guarded_sync;
+                add_ref(list);
+                graphics_call(self->device,[self,list,inherited,versions] {execute_command_list(self,list,*inherited,*versions);command_list_release(list);},self->device->legacy);
+            }
         }
         finish_command_list_state(self,list);
         return;
@@ -7296,24 +7408,14 @@ HRESULT execute_command_list(Context* self,CommandList* list,const Context& inhe
         HRESULT hr=E_OUTOFMEMORY;
         try {
             if(command.kind==RecordedCommand::draw || command.kind==RecordedCommand::draw_indexed || command.kind==RecordedCommand::dispatch || command.kind==RecordedCommand::execute_list) {
-                inherit_unset_bindings(*command.state,inherited);
-                // Reference 14057d340: inherited slots take the executing context's view at execution time.
-                for(const auto& [stage,slot,source_stage,source_slot]:command.state->srv_inheritance) {
-                    auto* view=inherited.shader_resources[source_stage][source_slot];
-                    auto*& bound=command.state->shader_resources[stage][slot];
-                    if(view!=bound) {if(view)view_add_ref(view);if(bound)view_release(bound);bound=view;}
-                    set_srv_mask_bit(command.state->srv_bound_mask[stage],slot,bound!=nullptr);
-                }
-                for(const auto& [stage,slot,source_stage,source_slot]:command.state->constant_inheritance) {
-                    auto* buffer=inherited.constants[source_stage][source_slot];
-                    auto*& bound=command.state->constants[stage][slot];
-                    if(buffer!=bound) {if(buffer)add_ref(buffer);if(bound)buffer_release(bound);bound=buffer;}
-                    set_mask_bit(command.state->cb_bound_mask[stage],slot,bound!=nullptr);
-                    command.state->constant_ranges[stage][slot]=inherited.constant_ranges[source_stage][source_slot];
-                }
+                if(!list->queued_snapshot)resolve_command_bindings(*command.state,inherited);
                 if(command.kind==RecordedCommand::execute_list)
                     hr=execute_command_list(self,reinterpret_cast<CommandList*>(command.update_resource.Get()),*command.state,versions);
                 else {
+                    if(list->queued_snapshot && frame_timing()) {
+                        self->device->timing.constant_copies+=command.state->captured_constant_copies;
+                        self->device->timing.constant_recording_copies+=command.state->captured_recording_copies;
+                    }
                     // Buffers the immediate context renamed read their current version for this execution only;
                     // the recorded state keeps its own references for later executions.
                     struct Versioned {
@@ -7325,7 +7427,7 @@ HRESULT execute_command_list(Context* self,CommandList* list,const Context& inhe
                         }
                         ~Versioned() {for(const auto& [slot,original]:replaced)*slot=original;}
                     } versioned;
-                    if(!versions.empty()) {
+                    if(!list->queued_snapshot && !versions.empty()) {
                         auto& state=*command.state;
                         for(auto& stage:state.constants)for(auto& slot:stage)versioned.use(slot,versions);
                         for(auto& slot:state.vertex_buffers)versioned.use(slot,versions);

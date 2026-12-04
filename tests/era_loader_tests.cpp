@@ -2853,6 +2853,34 @@ int main(int argc, char** argv) {
                                                 "replay constant cache clears across ExecuteCommandList calls and refreshes mutated canonical constants");
                                             std::memcpy(batch_canonical+168*16,&original,4);std::memcpy(batch_canonical+160*16,&original,4);
                                         }
+                                        {
+                                            // Reuse one small list without observing GPU output between submissions.
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);
+                                            void* queued_producer=nullptr;void* queued_list=nullptr;
+                                            if(reinterpret_cast<Deferred>(vt(device)[27])(device,0,&queued_producer)!=S_OK || !queued_producer)return 1;
+                                            bind_targets(queued_producer,1,&queued_view,nullptr);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(queued_producer)[44])(queued_producer,1,&viewport);
+                                            auto* queued_state=static_cast<char*>(queued_producer);queued_state[0x390]=1;
+                                            std::memcpy(queued_state+0x170,&topology,sizeof topology);std::memcpy(queued_state+0x178,&empty_layout,sizeof empty_layout);
+                                            std::memcpy(queued_state+0x180,&shaders[0],sizeof(void*));std::memcpy(queued_state+0x188,&batch_shader,sizeof batch_shader);
+                                            const UINT first_constant=168,constant_count=7;
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*,const UINT*)>(vt(queued_producer)[123])(
+                                                queued_producer,0,1,&batch_constants,&first_constant,&constant_count);
+                                            draw(queued_producer,3,0);
+                                            if(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**)>(vt(queued_producer)[114])(queued_producer,FALSE,&queued_list)!=S_OK || !queued_list)return 1;
+                                            reinterpret_cast<Count>(vt(queued_producer)[2])(queued_producer);
+                                            for(const FLOAT amount:{.25f,.75f,.375f}) {
+                                                std::memcpy(batch_canonical+168*16,&amount,4);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,queued_list,FALSE);
+                                            }
+                                            const FLOAT overwritten=0,restored=.25f;
+                                            std::memcpy(batch_canonical+168*16,&overwritten,4);
+                                            reinterpret_cast<Count>(vt(queued_list)[2])(queued_list);
+                                            const auto copied=pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr);
+                                            check(SUCCEEDED(copied) && std::all_of(linear.begin(),linear.end(),[](auto value){return value==96;}),
+                                                "queued ExecuteCommandList captures constants for each execution and retains its list after producer release and context clear");
+                                            std::memcpy(batch_canonical+168*16,&restored,4);
+                                        }
                                         std::fill(linear.begin(),linear.end(),0);
                                         check(pixels.copy(pixels.context.get(),true,linear.data(),queued_base,0,32,512,nullptr)==S_OK,
                                             "CPU overwrite invalidates the previously batched target before an immediate sequence");
@@ -4369,6 +4397,31 @@ int main(int argc, char** argv) {
                                         check(pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr)==S_OK &&
                                             std::all_of(linear.begin(),linear.end(),[](auto value){return value==64;}),
                                             "immediate Dispatch samples the original texture and writes every UAV pixel after a fence");
+                                        {
+                                            const char* inline_source="cbuffer C:register(b1){float amount;};RWTexture2D<float4> output:register(u0);[numthreads(1,1,1)]void main(uint3 id:SV_DispatchThreadID){output[id.xy]=amount;}";
+                                            Microsoft::WRL::ComPtr<ID3DBlob> inline_code;void* inline_shader=nullptr;void* inline_constants=nullptr;
+                                            const FLOAT amount[4]{.375f,0,0,0};const D3D11_SUBRESOURCE_DATA inline_data{amount,0,0};
+                                            check(SUCCEEDED(compile(inline_source,std::strlen(inline_source),nullptr,nullptr,nullptr,"main","cs_5_0",0,0,&inline_code,nullptr)) &&
+                                                reinterpret_cast<CreateShader>(vt(device)[18])(device,inline_code->GetBufferPointer(),inline_code->GetBufferSize(),nullptr,&inline_shader)==S_OK &&
+                                                reinterpret_cast<CreateDynamic>(vt(device)[3])(device,&constant_desc,&inline_data,&inline_constants)==S_OK,
+                                                "inline compute replacement creates a different constant register and fresh pipeline");
+                                            if(!inline_shader || !inline_constants)return 1;
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);
+                                            static_cast<BYTE*>(context)[0x390]=1;
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(context)[69])(context,compute_objects[0]);
+                                            std::memcpy(static_cast<char*>(context)+0x1f0,&inline_shader,sizeof inline_shader);
+                                            reinterpret_cast<BindCompute>(vt(context)[71])(context,1,1,&inline_constants);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(context)[68])(context,0,1,&compute_objects[3],nullptr);
+                                            reinterpret_cast<Dispatch>(vt(context)[41])(context,color.standard.Width,color.standard.Height,1);
+                                            void* canonical=nullptr;std::memcpy(&canonical,static_cast<char*>(inline_constants)+48,sizeof canonical);
+                                            const FLOAT overwritten=0;std::memcpy(canonical,&overwritten,4);
+                                            check(pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr)==S_OK &&
+                                                std::all_of(linear.begin(),linear.end(),[](auto value){return value==96;}),
+                                                "inline CS replacement selects its real constant register before returning the producer's Dispatch");
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);
+                                            reinterpret_cast<Count>(vt(inline_constants)[2])(inline_constants);reinterpret_cast<Count>(vt(inline_shader)[2])(inline_shader);
+                                            bind_compute(context);
+                                        }
                                         {
                                             std::string changed=compute_source;const auto at=changed.find("+amount:0");
                                             check(at!=std::string::npos,"compute replacement fixture locates its output expression");

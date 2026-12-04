@@ -2157,8 +2157,11 @@ HRESULT create_buffer(Device* self, const LegacyBufferDesc* input, const D3D11_S
             if (!buffer->allocation_start) return E_OUTOFMEMORY;
             buffer->allocation_owner=own_graphics_allocation(buffer->allocation_start,buffer_graphics_attributes);
         }
-        if (initial && (!ReadProcessMemory(GetCurrentProcess(), data.pSysMem, buffer->allocation_start, d.ByteWidth, &read) || read != d.ByteWidth))
-            return E_INVALIDARG;
+        if (initial) {
+            hr=prepare_title_cpu_access(data.pSysMem,d.ByteWidth,false);if(FAILED(hr))return hr;
+            hr=prepare_title_cpu_access(buffer->allocation_start,d.ByteWidth,true);if(FAILED(hr))return hr;
+            if(!ReadProcessMemory(GetCurrentProcess(),data.pSysMem,buffer->allocation_start,d.ByteWidth,&read) || read!=d.ByteWidth)return E_INVALIDARG;
+        }
         hr = acquire_title_gpu_buffer(buffer->allocation_start, d.ByteWidth, self->d3d12, buffer->gpu,
             d.BindFlags & D3D11_BIND_UNORDERED_ACCESS ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE, true,
             placement && d.BindFlags==D3D11_BIND_CONSTANT_BUFFER);

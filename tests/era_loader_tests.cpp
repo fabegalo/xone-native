@@ -147,6 +147,15 @@ using GraphicsFree = void (WINAPI*)(void*, ULONGLONG);
 GraphicsAllocate graphics_default_allocate = nullptr;
 GraphicsFree graphics_default_free = nullptr;
 unsigned graphics_hook_allocations = 0, graphics_hook_frees = 0, graphics_hook_wrong_allocator = 0;
+void* graphics_suballocation = nullptr;
+bool graphics_suballocation_released = false;
+void* WINAPI shared_page_allocate_hook(SIZE_T size,ULONGLONG attributes) {
+    return size==2256 ? graphics_suballocation : graphics_default_allocate(size,attributes);
+}
+void WINAPI shared_page_free_hook(void* memory,ULONGLONG attributes) {
+    if(memory==graphics_suballocation)graphics_suballocation_released=true;
+    else graphics_default_free(memory,attributes);
+}
 unsigned esram_cpu_allocations = 0, esram_ddr_allocations = 0;
 void* WINAPI esram_allocate_hook(SIZE_T size, ULONGLONG attributes) {
     if ((attributes>>29)&15) ++esram_ddr_allocations;
@@ -2825,6 +2834,25 @@ int main(int argc, char** argv) {
                                             draw(context,3,0);
                                             // Unchanged draws reuse their window; the next CPU mutation must replace it.
                                             for(UINT repeat=0;repeat<3;++repeat)draw(context,3,0);
+                                            if(i==0) {
+                                                // A legitimate suballocator shares a protected page with the constant window at +2304.
+                                                using Hooks=void(WINAPI*)(GraphicsAllocate,GraphicsFree);
+                                                const auto hooks=reinterpret_cast<Hooks>(resolve_kernelx({"kernelx.dll","XMemSetAllocationHooks",0}));
+                                                graphics_default_allocate=reinterpret_cast<GraphicsAllocate>(resolve_kernelx({"kernelx.dll","XMemAllocDefault",0}));
+                                                graphics_default_free=reinterpret_cast<GraphicsFree>(resolve_kernelx({"kernelx.dll","XMemFreeDefault",0}));
+                                                graphics_suballocation=batch_canonical;graphics_suballocation_released=false;
+                                                const BatchBufferDesc suballocation_desc{{2256,D3D11_USAGE_DEFAULT,D3D11_BIND_VERTEX_BUFFER,0,0,0},0};
+                                                std::array<BYTE,2256> initial_bytes{};initial_bytes.fill(0x39);
+                                                const D3D11_SUBRESOURCE_DATA suballocation_data{initial_bytes.data(),0,0};void* suballocation_buffer=nullptr;
+                                                hooks(shared_page_allocate_hook,shared_page_free_hook);
+                                                const auto created=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[3])(
+                                                    device,&suballocation_desc,&suballocation_data,&suballocation_buffer);
+                                                if(suballocation_buffer)reinterpret_cast<Count>(vt(suballocation_buffer)[2])(suballocation_buffer);
+                                                hooks(nullptr,nullptr);
+                                                check(created==S_OK && graphics_suballocation_released && !std::memcmp(batch_canonical,initial_bytes.data(),initial_bytes.size()) &&
+                                                    batch_canonical[2256]==0,"buffer initialization synchronizes a shared protected constant page and preserves adjacent bytes");
+                                                graphics_suballocation=nullptr;
+                                            }
                                             if(i==12) {
                                                 const auto observed=pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr);
                                                 check(observed==S_OK && [&]{for(SIZE_T at=0;at<linear.size();++at)

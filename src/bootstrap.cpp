@@ -183,6 +183,9 @@ bool read_profile(const fs::path& path, Profile& profile, std::string& error) {
         } else if (command == "entry" && !entry) {
             row >> std::quoted(candidate.entry);
             entry = true;
+        } else if (command == "desktop_gui_audit" && candidate.desktop_gui_audit.empty()) {
+            row >> std::quoted(candidate.desktop_gui_audit);
+            valid = !candidate.desktop_gui_audit.empty();
         } else if (command == "artifact") {
             Artifact a;
             std::string file, role;
@@ -223,7 +226,8 @@ bool read_profile(const fs::path& path, Profile& profile, std::string& error) {
         if (row >> extra) valid = false;
         if (!valid) { error = "invalid manifest record at line " + std::to_string(number); return false; }
     }
-    if (input.bad() || !header || !identity || !entry || (lifecycle && candidate.appmodel.manifest.empty())) {
+    if (input.bad() || !header || !identity || !entry || (lifecycle && candidate.appmodel.manifest.empty()) ||
+        (!candidate.desktop_gui_audit.empty() && !candidate.appmodel.manifest.empty())) {
         error = "incomplete manifest (header, profile and entry required)";
         return false;
     }
@@ -243,7 +247,9 @@ bool Session::prepare(const Profile& profile) {
     report_.origin = profile.origin;
     report_.source_sha256 = profile.source_sha256;
     const bool packaged = !profile.appmodel.manifest.empty();
-    report_.execution_model = packaged ? "appmodel" : "win32";
+    report_.execution_model = packaged ? "appmodel" : profile.desktop_gui_audit.empty() ? "win32" : "desktop_gui_audit";
+    if(packaged && !profile.desktop_gui_audit.empty())
+        block(report_, "invalid_execution_model", profile.id, "AppModel and desktop GUI auditing are distinct activation contracts");
     if (packaged) report_.appmodel_lifecycle = profile.appmodel.lifecycle == AppModelActivation::Lifecycle::owned_fixture ?
         "owned_fixture" : "process_exit";
     if (!token(profile.id) || profile.version.empty() || !digest(profile.source_sha256) ||
@@ -334,8 +340,8 @@ bool Session::prepare(const Profile& profile) {
         const auto& pe = image.pe;
         if (pe.subsystem == 1 || (pe.characteristics & 0x1000))
             block(report_, "needs_nt_kernel", a.id, "native subsystem/system image needs an unimplemented kernel contract; execution backend undecided");
-        else if (pe.subsystem != 3 && !(packaged && pe.subsystem == 2))
-            block(report_, "activation_model_unsupported", a.id, "only audited Win32 console activation is implemented");
+        else if (pe.subsystem != 3 && !((packaged || !profile.desktop_gui_audit.empty()) && pe.subsystem == 2))
+            block(report_, "activation_model_unsupported", a.id, "Win32 GUI preparation requires explicit desktop_gui_audit evidence or an AppModel contract");
         if (pe.has_delay_imports)
             block(report_, "delay_imports_unaudited", a.id, "delay imports were inspected; execution semantics remain unaudited");
         if (std::any_of(pe.activation_metadata.begin(), pe.activation_metadata.end(), [](const auto& m) {
@@ -428,8 +434,9 @@ bool Session::prepare(const Profile& profile) {
                     d.status = "private_identity_unverified";
                     block(report_, "private_identity_unverified", subject, "provider version/hash/PE validation failed: " + provider);
                 } else {
-                    block(report_, "private_module_activation_unsupported", subject,
-                          "static export analysis cannot authorize isolated DLL search or ABI execution: " + provider);
+                    if(profile.desktop_gui_audit.empty())
+                        block(report_, "private_module_activation_unsupported", subject,
+                              "static export analysis cannot authorize isolated DLL search or ABI execution: " + provider);
                     const auto& exports = by_ordinal ? ordinal_exports : named_exports;
                     const auto found = exports.find(Key{provider, symbol});
                     if (symbol.empty()) d.status = "private_module_present";
@@ -510,6 +517,11 @@ bool Session::prepare(const Profile& profile) {
 bool Session::run(std::uint32_t timeout_ms) {
     if (report_.stage != Stage::prepared || timeout_ms == 0 || timeout_ms > 60000) {
         report_.diagnostics.push_back({"invalid_transition_or_timeout", "run", "prepared session and timeout 1..60000 ms required"});
+        return false;
+    }
+    if (!profile_.desktop_gui_audit.empty()) {
+        block(report_, "gui_execution_environment_required", profile_.id,
+              "desktop GUI approval covers preparation; execution requires an authorized disposable environment and verified contracts");
         return false;
     }
     Session checked;

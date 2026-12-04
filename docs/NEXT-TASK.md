@@ -229,6 +229,8 @@ Correções compartilhadas mantidas: fence de aposentadoria criada na fábrica c
 
 ## R7 — SystemOS, sessão e retorno ao sistema
 
+**Alpha 8422 — decisão validada em 2026-12-04 (“Aprovo o caminho original GUI”):** auditar e preparar `xshcore.exe` + `xcomp.exe` originais no bootstrap existente, com execução dependente de ambiente descartável autorizado e contratos verificados. `desktop_gui_audit "<evidence>"` seleciona preparação GUI explícita, sem autorizar execução no host, passthrough adicional ou fallback AppModel. A busca estática identificou `xshcore.exe` SHA-256 `11b56d5fba9d05a64bbeab20bb2160b9db7a28e10433fd8c7a95072f9e5e1498`: interface RPC `5af2f405-7529-49b5-afb5-769a78bbeeb9` v1.0 em RVA `0xe050`, registro `0x88d0`, endpoint `ncalrpc` dinâmico publicado no endpoint mapper e opnum 0 em `0x8860` devolvendo `IInspectable`. A inicialização `0x1440` chama `xcompapi!LaunchCompositor`/`ConnectAdminToCompositor` antes do RPC; `xcompapi` inicia `xcomp.exe` e aguarda `Global\Microsoft.Xbox.XComp.Ready`. Componentes da mesma recovery foram extraídos somente para análise local; `pkginstall` depende de `XSAPI`/montagem XVD. Permanecem por verificar PSM, ordinais COMBase e serviços/dependências de ativação; preparação não comprova ativação, frame autêntico nem navegação. Não confundir esta Alpha com NXOE retail.
+
 **Pontos de implementação:** `src/bootstrap.cpp`, `src/appmodel*.cpp`, `src/compatibility.cpp`, `src/frame_pipe.cpp`, `include/xboxone_native/presentation.h` e supervisor/adaptadores existentes.
 
 1. Obter componente original legível autorizado e recursos da mesma revisão; manter bloqueio explícito enquanto ausente. Não repetir montagem recusada no mesmo ambiente sem nova evidência nem contornar proteção.

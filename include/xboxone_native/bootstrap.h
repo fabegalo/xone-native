@@ -56,6 +56,7 @@ struct Profile {
     std::vector<ImportBinding> imports;
     std::vector<ServiceRequirement> services;
     AppModelActivation appmodel; // Empty manifest selects the existing Win32 backend.
+    std::string desktop_gui_audit; // Explicit evidence; preparation only, no host GUI launch authorization.
     std::vector<PackageBinding> packages;
 };
 

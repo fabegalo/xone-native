@@ -136,6 +136,7 @@ int main(int argc, char** argv) {
                      "  xboxone-systemos prepare <manifest>\n"
                      "  xboxone-systemos run <manifest> [timeout-ms: 1..60000, default 5000]\n"
                      "Win32 console or audited packaged desktop contract; no Xbox activation.\n"
+                     "desktop_gui_audit <evidence> prepares GUI profiles without authorizing host execution.\n"
                      "AppModel defaults to process_exit observation; appmodel_lifecycle owned_fixture selects the test handshake.\n"
                      "AppModel run never registers packages. Its timeout bounds observation after synchronous COM activation.\n";
         return 0;

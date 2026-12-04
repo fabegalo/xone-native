@@ -163,6 +163,40 @@ void structural() {
     p = base; p.services.push_back({"duplicate", ServiceKind::storage, "owned test"});
     p.services.push_back(p.services.front()); reject(p, "invalid_service");
     auto changed = bytes;
+    put(changed, 0xdc, 2, 2); write(path, changed);
+    reject(profile(path), "activation_model_unsupported");
+    {
+        auto gui=profile(path);gui.desktop_gui_audit="maintainer-approved GUI preparation of an owned synthetic PE";
+        Session audited_gui;
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+        check(audited_gui.prepare(gui) && audited_gui.report().execution_model=="desktop_gui_audit",
+              "explicit GUI audit prepares with the existing hash and import contracts");
+        check(!audited_gui.run() && has(audited_gui,"gui_execution_environment_required") &&
+              !audited_gui.report().process_id && !audited_gui.report().primary_thread_resumed,
+              "GUI preparation never authorizes launching an original server on the host");
+#else
+        check(!audited_gui.prepare(gui) && has(audited_gui,"native_backend_unavailable"),"GUI audit retains native host constraints");
+#endif
+        gui.imports.clear();reject(gui,"missing_import");
+        gui=profile(path);gui.desktop_gui_audit="owned GUI audit";gui.artifacts[0].sha256=std::string(64,'0');
+        reject(gui,"hash_mismatch");
+        gui=profile(path);gui.desktop_gui_audit="owned GUI audit";gui.appmodel.manifest="package";
+        reject(gui,"invalid_execution_model");
+        changed=bytes;put(changed,0xdc,1,2);write(path,changed);
+        gui=profile(path);gui.desktop_gui_audit="owned GUI audit";reject(gui,"needs_nt_kernel");
+        const auto manifest=temp.root/"profile.txt";
+        const auto parse=[&](const std::string& extra,Profile& parsed) {
+            {std::ofstream out(manifest);out<<"xboxone-systemos-v1\nprofile \"gui-audit\" \"v1\" synthetic \""<<std::string(64,'0')<<"\"\nentry \"entry\"\n"<<extra;}
+            std::string error;return read_profile(manifest,parsed,error);
+        };
+        Profile parsed;
+        check(parse("desktop_gui_audit \"explicit contract evidence\"\n",parsed) && parsed.desktop_gui_audit=="explicit contract evidence",
+              "manifest retains explicit GUI audit evidence");
+        check(!parse("desktop_gui_audit \"\"\n",parsed),"empty GUI audit evidence is refused");
+        check(!parse("desktop_gui_audit \"one\"\ndesktop_gui_audit \"two\"\n",parsed),"duplicate GUI audit records are refused");
+        check(!parse("desktop_gui_audit \"one\"\nappmodel \"package\" \"app\" \"evidence\"\n",parsed),"GUI audit cannot select AppModel as a fallback");
+    }
+    changed=bytes;
     put(changed, 0xdc, 1, 2); write(path, changed); reject(profile(path), "needs_nt_kernel");
     Session kernel_image;
     kernel_image.prepare(profile(path));

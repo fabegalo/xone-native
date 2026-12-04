@@ -315,6 +315,31 @@ class Dependencies(unittest.TestCase):
         report = self.prepare(files, [("entry", "a.dll", "artifact:a")])
         self.assertEqual(report["dependencies"][0]["status"], "private_symbol_missing")
 
+    def test_gui_audit_checks_private_exports_without_launching(self):
+        for name in ("Start", "Absent"):
+            with self.subTest(symbol=name):
+                files = {"entry": image(imports=[("a.dll", [name], False)]),
+                         "a": image(exports=[(["Start"], None)])}
+                for data in files.values():
+                    put(data, 0xdc, 2, 2)
+                self.prepare(files, [("entry", "a.dll", "artifact:a")])
+                profile = self.root / "profile.txt"
+                with profile.open("a", encoding="utf-8") as out:
+                    out.write('desktop_gui_audit "explicit owned GUI preparation"\n')
+                result = subprocess.run([str(BOOTSTRAP), "prepare", str(profile)], capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0 if name == "Start" else 1, result.stderr + result.stdout)
+                report = json.loads(result.stdout)
+                self.assertEqual(report["execution_model"], "desktop_gui_audit")
+                self.assertEqual(report["process_id"], 0)
+                if name == "Absent":
+                    self.assertIn("private_symbol_missing", [d["code"] for d in report["diagnostics"]])
+                else:
+                    result = subprocess.run([str(BOOTSTRAP), "run", str(profile)], capture_output=True, text=True, timeout=5)
+                    report = json.loads(result.stdout)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(report["process_id"], 0)
+                    self.assertIn("gui_execution_environment_required", [d["code"] for d in report["diagnostics"]])
+
     def test_graph_missing_forwarder_cycle_and_duplicate_binding(self):
         files = {"entry": image(imports=[("a.dll", ["Start"], False)]), "a": image(exports=[(["Start"], "a.Start")])}
         binding = [("entry", "a.dll", "artifact:a")]

@@ -442,6 +442,7 @@ struct alignas(64) Context : GraphicsObject {
     std::map<Buffer*,DeferredBuffer> buffer_versions;
     HRESULT recording_error = S_OK;
     bool replaying = false;
+    bool immediate_snapshot = false;
     struct DrawBatch {
         bool enabled=false,flushing=false;
         UINT draws=0;
@@ -459,7 +460,10 @@ struct alignas(64) Context : GraphicsObject {
         struct OpenBuffer {D3D12_RESOURCE_STATES state;TitleGpuBufferToken token;};
         std::unordered_map<TitleGpuResource*,OpenBuffer> open_buffers;
         // Per-replay-batch deduplication of copied constant windows (cleared on batch flush and list exit).
-        struct CachedConstant {D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};std::shared_ptr<ConstantPage> page;};
+        struct CachedConstant {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};std::shared_ptr<ConstantPage> page;
+            TitleGpuBufferToken proof;
+        };
         std::unordered_map<ConstantCacheKey,CachedConstant,ConstantCacheKeyHash> constant_cache;
         // Cached D3D12 command-list state to skip redundant Set* calls within an open batch.
         struct CommandState {
@@ -4521,7 +4525,7 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
     const bool use_batch_cache=self->replaying && self->draw_batch && self->draw_batch->enabled;
     if(use_batch_cache) {
         const auto found=self->draw_batch->constant_cache.find(key);
-        if(found!=self->draw_batch->constant_cache.end()) {
+        if(found!=self->draw_batch->constant_cache.end() && (!self->immediate_snapshot || found->second.proof.unchanged())) {
             out=found->second.desc;
             windows.push_back({found->second.page,0});
             if(draw_cache)draw_cache->emplace_back(key,out);
@@ -4554,7 +4558,8 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
     auto page=pages.back();const UINT64 at=page->used;page->used+=aligned;
     void* destination=page->mapped+at;HRESULT hr=S_OK;
     if(aligned>bytes)std::memset(static_cast<BYTE*>(destination)+bytes,0,SIZE_T(aligned-bytes));
-    hr=copy_title_gpu_batch_input(buffer->gpu,SIZE_T(first),SIZE_T(bytes),destination);
+    TitleGpuBufferToken proof;
+    hr=copy_title_gpu_batch_input(buffer->gpu,SIZE_T(first),SIZE_T(bytes),destination,use_batch_cache && self->immediate_snapshot ? &proof:nullptr);
     if(FAILED(hr))std::fprintf(stderr,"xone-era: TMPCB batch input failed 0x%08lX bytes=%llu width=%llu\n",hr,bytes,width);
     if(frame_timing()) {++self->device->timing.constant_copies;self->device->timing.constant_recording_copies+=hr==S_OK;}
     if(hr==S_FALSE) {
@@ -4569,7 +4574,7 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
     if(FAILED(hr))return hr;
     if(did_copy)*did_copy=true;
     out={page->address+at,UINT(aligned)};
-    if(use_batch_cache)self->draw_batch->constant_cache.emplace(key,Context::DrawBatch::CachedConstant{out,page});
+    if(use_batch_cache)self->draw_batch->constant_cache.insert_or_assign(key,Context::DrawBatch::CachedConstant{out,page,std::move(proof)});
     if(draw_cache)draw_cache->emplace_back(key,out);
     windows.push_back({std::move(page),aligned});return S_OK;
 }
@@ -5416,6 +5421,7 @@ struct ReplaySubmission {
 template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run run,bool preserve_batch) {
     std::shared_ptr<Context> state;
     try {state=capture_draw_state(self);} catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
+    state->immediate_snapshot=true;
     if(indirect)add_ref(indirect);
     // Register GPU ownership before returning, so canonical CPU reads cannot race an unstarted call.
     return graphics_call(self->device,[self,state,indirect,run] {
@@ -5426,8 +5432,7 @@ template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run r
                 if(!self->draw_batch)self->draw_batch=std::make_unique<Context::DrawBatch>();
                 self->draw_batch->enabled=true;
             }
-            // Placement constants can change between producer calls; only one deferred replay shares snapshots.
-            if(self->draw_batch)self->draw_batch->constant_cache.clear();
+            // Immediate windows reuse a snapshot only while its shared page generations remain unchanged.
             ReplaySubmission submission(self,state.get());
             try {hr=run(state.get());} catch(const std::bad_alloc&) {hr=E_OUTOFMEMORY;}
         }

@@ -182,6 +182,7 @@ struct DirtyPages {
     UINT64 clean_seq=0;
     UINT heavy_fault_streak=0;
     bool armed=false;
+    bool snapshot_only=false;
     bool published=false; // The native buffer image matches the armed pages outside dirty ones.
 };
 std::mutex dirty_mutex; // Leaf lock: the fault handler takes only this one.
@@ -209,6 +210,7 @@ struct GpuWindow {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     D3D12_RESOURCE_FLAGS native_flags=D3D12_RESOURCE_FLAG_NONE;
     std::shared_ptr<DirtyPages> dirty;
+    std::shared_ptr<DirtyPages> snapshot_dirty; // Constant copies never advance the native upload's page proof.
     UINT dirty_backoff=0,dirty_backoff_limit=1;
     unsigned owners = 0;
     TitleGpuResource* active = nullptr;
@@ -344,6 +346,7 @@ HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait=t
 void release_dirty_pages(std::uintptr_t start,SIZE_T size);
 HRESULT suspend_dirty_pages(std::uintptr_t start,SIZE_T size);
 void disarm_dirty_pages(GpuWindow& window);
+static bool arm_dirty_pages(std::shared_ptr<DirtyPages>& tracker,std::uintptr_t start,SIZE_T size);
 void mark_dirty_published(GpuWindow& window);
 HRESULT flush_gpu_window(GpuWindow& window,const char* reason="retire");
 HRESULT drain_pending_gpu_range(std::uintptr_t start,SIZE_T size);
@@ -2405,19 +2408,32 @@ HRESULT set_title_gpu_batch_request(TitleGpuResource& resource,std::atomic<bool>
     window->batch_request=request;window->batch_notify=notify;window->batch_notify_context=context;return S_OK;
 }
 static HRESULT map_title_gpu_resource_impl(TitleGpuResource& buffer,void** address,bool wait,bool write,bool drain_batch);
-HRESULT copy_title_gpu_batch_input(TitleGpuResource& resource,std::size_t offset,std::size_t bytes,void* destination) {
+HRESULT copy_title_gpu_batch_input(TitleGpuResource& resource,std::size_t offset,std::size_t bytes,void* destination,TitleGpuBufferToken* snapshot) {
+    if(snapshot)*snapshot={};
     if(!destination)return E_POINTER;
     if(offset>resource.size || bytes>resource.size-offset)return E_INVALIDARG;
     {
         std::lock_guard lock(memory_mutex);auto* backing=gpu_backing(resource);auto* window=gpu_window(resource,backing);
         if(!window)return E_INVALIDARG;
         if(window->texture.context || window->cpu)return S_FALSE;
+        const auto copy=[&] {
+            // A separate tracker preserves any dirty native-upload pages while rearming the snapshot.
+            if(snapshot && backing->esram_page==UINT_MAX && resource.composite) {
+                const bool armed=arm_dirty_pages(window->snapshot_dirty,reinterpret_cast<std::uintptr_t>(resource.allocation)+resource.canonical_offset,resource.size);
+                if(window->snapshot_dirty)window->snapshot_dirty->snapshot_only=true;
+                if(armed) {
+                    snapshot->owner=window->snapshot_dirty;snapshot->fault_seq=&window->snapshot_dirty->fault_seq;
+                    snapshot->clean_seq=snapshot->fault_seq->load(std::memory_order_acquire);snapshot->can_stay_open=true;
+                }
+            }
+            std::memcpy(destination,static_cast<const BYTE*>(resource.allocation)+resource.canonical_offset+offset,bytes);
+            return S_OK;
+        };
         if(window->active) {
             if(window->active!=&resource || window->active_thread!=GetCurrentThreadId() ||
                 !window->batch_request || !window->read_only || !window->upload_snapshot)return S_FALSE;
             // An immutable upload cannot author canonical bytes; a window copies current input.
-            std::memcpy(destination,static_cast<const BYTE*>(resource.allocation)+resource.canonical_offset+offset,bytes);
-            return S_OK;
+            return copy();
         }
         // Constant windows are small slices of large ring buffers: synchronize only the copied range
         // (the map path below covers the whole buffer). ESRAM aliases keep the full ownership path.
@@ -2446,8 +2462,7 @@ HRESULT copy_title_gpu_batch_input(TitleGpuResource& resource,std::size_t offset
                     if(FAILED(synchronized))return synchronized;
                 }
             }
-            std::memcpy(destination,source,bytes);
-            return S_OK;
+            return copy();
         }
     }
     // Take the existing CPU ownership path without draining unrelated draws. A conflict
@@ -2598,17 +2613,20 @@ void release_dirty_pages(std::uintptr_t start,SIZE_T size) {
     }
 }
 void disarm_dirty_pages(GpuWindow& window) {
-    if(!window.dirty)return;
-    // Restoring write access affects every buffer sharing the page, not just this owner.
-    if(window.dirty->armed)release_dirty_pages(window.dirty->base,window.dirty->pages.size()*4096);
-    std::lock_guard lock(dirty_mutex);
-    for(SIZE_T i=0;i<window.dirty->pages.size();++i) {
-        auto* page=window.dirty->pages[i];
-        if(window.dirty->armed)--page->active;
-        std::erase(page->owners,window.dirty.get());
-        if(!--page->references)dirty_page_versions.erase(window.dirty->base+i*4096);
-    }
-    std::erase(dirty_trackers,window.dirty);window.dirty.reset();
+    const auto disarm=[&](std::shared_ptr<DirtyPages>& tracker) {
+        if(!tracker)return;
+        // Restoring write access affects every buffer sharing the page, not just this owner.
+        if(tracker->armed)release_dirty_pages(tracker->base,tracker->pages.size()*4096);
+        std::lock_guard lock(dirty_mutex);
+        for(SIZE_T i=0;i<tracker->pages.size();++i) {
+            auto* page=tracker->pages[i];
+            if(tracker->armed)--page->active;
+            std::erase(page->owners,tracker.get());
+            if(!--page->references)dirty_page_versions.erase(tracker->base+i*4096);
+        }
+        std::erase(dirty_trackers,tracker);tracker.reset();
+    };
+    disarm(window.snapshot_dirty);disarm(window.dirty);
 }
 HRESULT suspend_dirty_pages(std::uintptr_t start,SIZE_T size) {
     // Texture coherence must own these faults; an armed buffer cannot rely on seeing them too.
@@ -2634,7 +2652,7 @@ void mark_dirty_published(GpuWindow& window) {
     if(window.dirty)window.dirty->published=(window.read_only && window.upload_snapshot) || window.gpu_input_current;
 }
 // Arms page tracking before the snapshot copy, so a write racing the copy is uploaded next time.
-static bool arm_dirty_pages(GpuWindow& window,std::uintptr_t start,SIZE_T size) try {
+static bool arm_dirty_pages(std::shared_ptr<DirtyPages>& tracker,std::uintptr_t start,SIZE_T size) try {
     static const PVOID handler=AddVectoredExceptionHandler(1,dirty_page_fault);
     if(!handler)return false;
     const auto base=start&~std::uintptr_t(4095),end=(start+size+4095)&~std::uintptr_t(4095);
@@ -2660,7 +2678,7 @@ static bool arm_dirty_pages(GpuWindow& window,std::uintptr_t start,SIZE_T size) 
         }
         cursor=limit;
     }
-    if(!window.dirty) {
+    if(!tracker) {
         auto pages=std::make_shared<DirtyPages>();pages->base=base;
         pages->pages.reserve((end-base)/4096);pages->observed.resize((end-base)/4096);
         try {
@@ -2677,9 +2695,9 @@ static bool arm_dirty_pages(GpuWindow& window,std::uintptr_t start,SIZE_T size) 
             }
             throw;
         }
-        window.dirty=std::move(pages);
+        tracker=std::move(pages);
     }
-    auto& pages=*window.dirty;
+    auto& pages=*tracker;
     pages.published=false;
     for(SIZE_T i=0;i<pages.pages.size();++i)pages.observed[i]=pages.pages[i]->value;
     if(protect_pages(base,end-base,PAGE_READONLY)) {
@@ -2695,6 +2713,13 @@ static bool arm_dirty_pages(GpuWindow& window,std::uintptr_t start,SIZE_T size) 
     if(pages.armed)for(auto* page:pages.pages)--page->active;
     pages.armed=false;return false;
 } catch(const std::bad_alloc&) {return false;}
+static void invalidate_constant_snapshots(const TitleGpuResource& resource) {
+    const auto start=reinterpret_cast<std::uintptr_t>(resource.allocation)+resource.canonical_offset;
+    std::lock_guard lock(dirty_mutex);
+    // GPU aliases change the bytes without a CPU write fault on the snapshot's pages.
+    for(auto at=dirty_page_versions.lower_bound(start&~std::uintptr_t(4095));at!=dirty_page_versions.end() && at->first<start+resource.size;++at)
+        for(auto* owner:at->second.owners)if(owner->snapshot_only)owner->fault_seq.fetch_add(1,std::memory_order_release);
+}
 // Uploads only the dirty pages of an armed buffer whose native image is otherwise current.
 // Returns S_FALSE if a thrashing dynamic buffer disarmed to back off from repeated write faults.
 static HRESULT upload_dirty_pages(GpuWindow& window,TitleGpuResource& buffer,ID3D12GraphicsCommandList* list,D3D12_RESOURCE_STATES state,UINT64* uploaded_bytes) try {
@@ -2808,7 +2833,7 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
     // DDR has one guest virtual address; physical ESRAM aliases retain the existing transport.
     const bool tracked_input=cache_input && ordered_queue && read_only && buffer.composite &&
         std::none_of(window->physical_pages.begin(),window->physical_pages.end(),[](bool present){return present;});
-    if(!read_only){window->gpu_input_current=false;disarm_dirty_pages(*window);} // A GPU writer replaces the tracked image.
+    if(!read_only){invalidate_constant_snapshots(buffer);window->gpu_input_current=false;disarm_dirty_pages(*window);} // A GPU writer replaces the tracked image.
     if(tracked_input && window->dirty && window->dirty->armed &&
         ((window->read_only && window->upload_snapshot) || window->gpu_input_current) &&
         (window->dirty->published || hr==S_FALSE)) {
@@ -2827,7 +2852,7 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
         if(hr!=S_FALSE)--window->dirty_backoff;
         try_arm=false;
     }
-    const bool armed=try_arm && arm_dirty_pages(*window,reinterpret_cast<std::uintptr_t>(buffer.allocation)+buffer.canonical_offset,buffer.size);
+    const bool armed=try_arm && arm_dirty_pages(window->dirty,reinterpret_cast<std::uintptr_t>(buffer.allocation)+buffer.canonical_offset,buffer.size);
     if(armed)cache_input=false; // Pages replace the byte proof.
     const auto TMP2=TMPNS();
     const auto proof=window->input_proof.lock();
@@ -3099,7 +3124,7 @@ HRESULT publish_ddr_buffer(TitleGpuResource& buffer,GpuWindow& window,GpuBacking
     auto* canonical=static_cast<BYTE*>(buffer.allocation)+buffer.canonical_offset;
     auto hr=cpu_memory_access(canonical,buffer.size,true,true,false,false);if(FAILED(hr))return hr;
     // Arm before the GPU publication: a racing CPU edit must invalidate the current native image.
-    const bool tracked=arm_dirty_pages(window,reinterpret_cast<std::uintptr_t>(canonical),buffer.size);
+    const bool tracked=arm_dirty_pages(window.dirty,reinterpret_cast<std::uintptr_t>(canonical),buffer.size);
     hr=ensure_coherence_copy(parent,buffer.resource);if(FAILED(hr))return hr;
     auto& copy=*parent->coherence;hr=wait_coherence_copy(copy);if(FAILED(hr))return hr;
     hr=copy.allocator->Reset();if(SUCCEEDED(hr))hr=copy.list->Reset(copy.allocator.Get(),nullptr);
@@ -3494,6 +3519,7 @@ HRESULT begin_title_gpu_texture(TitleGpuResource& texture, ID3D12GraphicsCommand
     HRESULT hr = claim_gpu_window(texture, list, state, true, backing, window,ordered_queue,access);
     TMPS[2]=TMPT();
     if (FAILED(hr)) {std::fprintf(stderr,"xone-era: texture ingress claim failed 0x%08lX\n",hr);return hr;}
+    if(!read_only)invalidate_constant_snapshots(texture);
     if(hr==S_FALSE) {
         if(discard_contents || input || !window->tracked)return E_INVALIDARG;
         window->read_only=window->read_only && read_only;

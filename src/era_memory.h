@@ -90,7 +90,9 @@ HRESULT set_title_gpu_batch_request(TitleGpuResource& resource,std::atomic<bool>
 // Recorder-only immutable copy, with existing CPU ownership when the source is idle,
 // or current canonical input of this thread's read-only batch. S_FALSE requires
 // normal drain/map synchronization; this never grants a guest CPU map.
-HRESULT copy_title_gpu_batch_input(TitleGpuResource& resource,std::size_t offset,std::size_t bytes,void* destination);
+// An optional snapshot token proves unchanged bytes; it does not reserve queued GPU ownership.
+struct TitleGpuBufferToken;
+HRESULT copy_title_gpu_batch_input(TitleGpuResource& resource,std::size_t offset,std::size_t bytes,void* destination,TitleGpuBufferToken* snapshot=nullptr);
 HRESULT can_begin_title_gpu_resource(TitleGpuResource& resource,ID3D12GraphicsCommandList* list,
                                      D3D12_RESOURCE_STATES state,ID3D12CommandQueue* queue,UINT first_mip=0);
 // Aligned bindings retain storage; GPU use remains explicit. Tracked graphics

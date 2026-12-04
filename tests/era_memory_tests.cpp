@@ -1089,6 +1089,15 @@ int main(int argc, char** argv) {
             FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&batch_fence))) ||
             FAILED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&output))))return 1;
         UINT idle_drains=0,captured_idle=0;source[0]=0x87654321;
+        TitleGpuBufferToken snapshot;
+        check(copy_title_gpu_batch_input(input,0,4,&captured_idle,&snapshot)==S_OK && captured_idle==source[0] && snapshot.unchanged(),
+            "constant snapshot arms a retained page-generation proof before copying canonical bytes");
+        source[0]=0x12345678;
+        check(!snapshot.unchanged(),"a raw CPU write invalidates a retained constant snapshot proof");
+        check(copy_title_gpu_batch_input(input,0,4,&captured_idle,&snapshot)==S_OK && captured_idle==source[0] && snapshot.unchanged(),
+            "a changed constant can rearm its snapshot without accepting the older bytes");
+        check(prepare_title_cpu_access(source,4,true)==S_OK && !snapshot.unchanged(),
+            "host CPU write preparation invalidates constant snapshots before external I/O");
         set_title_gpu_batch_drain([](void* p){++*static_cast<UINT*>(p);},&idle_drains);
         check(copy_title_gpu_batch_input(input,0,4,&captured_idle)==S_OK && captured_idle==source[0] && !idle_drains,
             "an idle constant-window source copies through CPU ownership without draining unrelated native work");
@@ -1115,8 +1124,8 @@ int main(int argc, char** argv) {
                 batch_list->CopyBufferRegion(output.Get(),i*4,input.resource,0,4);
                 if(end_title_gpu_buffer(input,batch_list.Get())!=S_OK)return 1;
                 requested=false;UINT captured=0;
-                check(copy_title_gpu_batch_input(input,4,4,&captured)==S_OK && captured==0x12345678 && !requested.load(),
-                    "recorder copies the exact read-only input window without granting CPU ownership or flushing its batch");
+                check(copy_title_gpu_batch_input(input,4,4,&captured,&snapshot)==S_OK && captured==0x12345678 && !requested.load() && snapshot.unchanged(),
+                    "recorder snapshots retain a page proof without advancing the native upload proof or flushing the batch");
                 captured=0xabcdef01;
                 check(copy_title_gpu_batch_input(input,7,2,&captured)==E_INVALIDARG && captured==0xabcdef01,
                     "recorder rejects an overflowing input window without modifying its destination");
@@ -1145,21 +1154,27 @@ int main(int argc, char** argv) {
             previous=std::move(lease);
         }
         previous.reset();
+        check(copy_title_gpu_batch_input(input,0,4,&captured_idle,&snapshot)==S_OK && snapshot.unchanged(),
+            "constant snapshot proof coexists with the native buffer upload page proof");
         // A GPU writer must invalidate the cached input even if the CPU later
         // restores exactly the bytes held by the older immutable snapshot.
         void* upload_bytes=nullptr;if(FAILED(upload->Map(0,nullptr,&upload_bytes)))return 1;
         std::memset(upload_bytes,0xa7,8);upload->Unmap(0,nullptr);
+        TitleGpuResource writer_alias;
+        if(acquire_title_gpu_buffer(source,4,device.Get(),writer_alias,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
         if(FAILED(batch_allocator->Reset()) || FAILED(batch_list->Reset(batch_allocator.Get(),nullptr)) ||
-            begin_title_gpu_buffer(input,batch_list.Get(),D3D12_RESOURCE_STATE_COPY_DEST)!=S_OK)return 1;
+            begin_title_gpu_buffer(writer_alias,batch_list.Get(),D3D12_RESOURCE_STATE_COPY_DEST)!=S_OK)return 1;
+        check(!snapshot.unchanged(),"a distinct GPU alias invalidates the constant snapshot before recording its writes");
         UINT refused_copy=0;
         check(copy_title_gpu_batch_input(input,0,4,&refused_copy)==S_FALSE,"GPU writable input requires normal synchronization before recorder access");
-        batch_list->CopyBufferRegion(input.resource,0,upload.Get(),0,8);
-        if(end_title_gpu_buffer(input,batch_list.Get())!=S_OK || FAILED(batch_list->Close()))return 1;
+        batch_list->CopyBufferRegion(writer_alias.resource,0,upload.Get(),0,4);
+        if(end_title_gpu_buffer(writer_alias,batch_list.Get())!=S_OK || FAILED(batch_list->Close()))return 1;
         ID3D12CommandList* written_commands[]{batch_list.Get()};queue->ExecuteCommandLists(1,written_commands);
         if(FAILED(queue->Signal(batch_fence.Get(),5)))return 1;
         HANDLE written=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!written)return 1;
         const bool written_done=SUCCEEDED(batch_fence->SetEventOnCompletion(5,written)) && WaitForSingleObject(written,5000)==WAIT_OBJECT_0;
-        CloseHandle(written);if(!written_done || complete_title_gpu_resource(input,batch_fence.Get(),5)!=S_OK)return 1;
+        CloseHandle(written);if(!written_done || complete_title_gpu_resource(writer_alias,batch_fence.Get(),5)!=S_OK ||
+            release_title_gpu_resource(writer_alias,batch_fence.Get(),5)!=S_OK)return 1;
         check(source[0]==0xa7a7a7a7,"intervening GPU writer publishes its actual bytes");
         UINT copied_write=0;
         check(copy_title_gpu_batch_input(input,0,4,&copied_write)==S_OK && copied_write==0xa7a7a7a7,
@@ -1176,7 +1191,10 @@ int main(int argc, char** argv) {
         void* reread_bytes=nullptr;if(FAILED(output->Map(0,nullptr,&reread_bytes)))return 1;
         check(*static_cast<UINT*>(reread_bytes)==100,"restored CPU bytes replace a GPU-written image despite matching its older snapshot");
         output->Unmap(0,nullptr);
-        check(release_title_gpu_resource(input,batch_fence.Get(),6)==S_OK,"batch lease and original buffer retire without leaking ownership");
+        check(copy_title_gpu_batch_input(input,0,4,&captured_idle,&snapshot)==S_OK && snapshot.unchanged(),
+            "retired GPU contents can establish a fresh constant snapshot proof");
+        check(release_title_gpu_resource(input,batch_fence.Get(),6)==S_OK && !snapshot.unchanged(),
+            "buffer retirement invalidates retained snapshot proofs without leaking ownership");
         release(source,attributes);
     }
     for(const SIZE_T bytes:{SIZE_T(16),SIZE_T(127),SIZE_T(4096),SIZE_T(4113),SIZE_T(65543),SIZE_T(4u<<20)}) {

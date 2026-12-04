@@ -2823,6 +2823,8 @@ int main(int argc, char** argv) {
                                             reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*,const UINT*)>(vt(context)[123])(
                                                 context,0,1,&batch_constants,&first_constant,&constant_count);
                                             draw(context,3,0);
+                                            // Unchanged draws reuse their window; the next CPU mutation must replace it.
+                                            for(UINT repeat=0;repeat<3;++repeat)draw(context,3,0);
                                             if(i==12) {
                                                 const auto observed=pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr);
                                                 check(observed==S_OK && [&]{for(SIZE_T at=0;at<linear.size();++at)

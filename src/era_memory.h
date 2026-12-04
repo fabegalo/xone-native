@@ -89,6 +89,12 @@ HRESULT title_gpu_resources_overlap(const TitleGpuResource& first,const TitleGpu
 void set_title_gpu_batch_drain(void(*drain)(void*),void* context);
 void drain_title_gpu_batch();
 HRESULT set_title_gpu_batch_request(TitleGpuResource& resource,std::atomic<bool>* request,void(*notify)(void*)=nullptr,void* context=nullptr);
+struct TitleGpuQueuedAccess {TitleGpuResource* resource=nullptr;bool write=false;};
+// Reserve canonical pages before enqueue. owner retains the actual resource handles; releasing
+// the lease hands CPU exclusion back to the existing active/fenced GPU intervals, without a gap.
+// S_FALSE requires synchronous execution; writable buffers are not eligible yet.
+HRESULT reserve_title_gpu_access(std::span<const TitleGpuQueuedAccess> access,std::shared_ptr<void> owner,
+                                void(*notify)(void*),void* context,std::shared_ptr<void>& lease);
 // Recorder-only immutable copy, with existing CPU ownership when the source is idle,
 // or current canonical input of this thread's read-only batch. S_FALSE requires
 // normal drain/map synchronization; this never grants a guest CPU map.

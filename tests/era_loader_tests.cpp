@@ -3735,9 +3735,18 @@ int main(int argc, char** argv) {
                                             check(pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr)==S_OK &&
                                                 std::all_of(linear.begin(),linear.end(),[](auto value){return value==0;}),"real GS reads sparse b2 and clips the procedural triangle using geometry-stage visibility");
                                             reinterpret_cast<BindShader>(vt(context)[24])(context,nullptr);
+                                            void* unused_constants=nullptr;std::memcpy(&unused_constants,static_cast<char*>(constants)+48,sizeof unused_constants);
+                                            DWORD unused_protection=0;
+                                            const bool guarded_unused=unused_constants && VirtualProtect(unused_constants,16,PAGE_NOACCESS,&unused_protection);
+                                            check(guarded_unused,"inactive GS constants retain a valid but unreadable canonical allocation");
                                             draw(context,3,0);
                                             check(pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr)==S_OK &&
                                                 std::all_of(linear.begin(),linear.end(),[](auto value){return value==191;}),"unbinding GS restores original VS/PS pixels");
+                                            MEMORY_BASIC_INFORMATION unused_state{};
+                                            check(guarded_unused && VirtualQuery(unused_constants,&unused_state,sizeof unused_state) && unused_state.Protect==PAGE_NOACCESS,
+                                                "an immediate draw never snapshots constants from an inactive shader stage");
+                                            if(guarded_unused) {DWORD previous=0;check(VirtualProtect(unused_constants,16,unused_protection,&previous)!=FALSE,
+                                                "inactive-stage negative control restores its owned canonical allocation");}
                                             reinterpret_cast<BindConstants>(vt(context)[23])(context,2,1,nullptr);
                                             const char* point_source="struct V{float4 p:SV_Position;}; [maxvertexcount(3)] void main(point V input[1],inout TriangleStream<V> output){for(uint i=0;i<3;i++){float2 p=float2((i<<1)&2,i&2);V v;v.p=float4(p*float2(2,-2)+float2(-1,1),0,1);output.Append(v);}}";
                                             Microsoft::WRL::ComPtr<ID3DBlob> point_code;void* point_geometry=nullptr;

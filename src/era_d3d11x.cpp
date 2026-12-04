@@ -339,6 +339,7 @@ struct Device : GraphicsObject {
     std::array<GraphicsCommands,128> idle_commands;
     SIZE_T idle_command_count=0;
     std::vector<std::shared_ptr<ConstantPage>> constant_pages; // Back is the carve page.
+    std::mutex constant_pages_mutex;
     bool suspended = false; // One gate for all contexts and presentation on this device.
     std::atomic<UINT64> diagnostic_list_sequence{0};
     ULONG legacy_dependents = 0; // Keeps storage alive without altering the public device count.
@@ -443,6 +444,9 @@ struct alignas(64) Context : GraphicsObject {
     HRESULT recording_error = S_OK;
     bool replaying = false;
     bool immediate_snapshot = false;
+    struct CapturedConstant {D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};std::vector<ConstantWindow> windows;};
+    std::map<std::pair<UINT,UINT>,CapturedConstant> captured_constants;
+    UINT64 captured_constant_copies=0,captured_recording_copies=0;
     struct DrawBatch {
         bool enabled=false,flushing=false;
         UINT draws=0;
@@ -1032,6 +1036,7 @@ HRESULT STDMETHODCALLTYPE device_query(Device* self, REFIID riid, void** out) {
     return query(self, riid, out, {iid_unknown, iid_graphics_unknown, iid_device, iid_device_x});
 }
 std::atomic<UINT64> graphics_calls{0},graphics_call_ticks{0},graphics_work_ticks{0};
+std::atomic<UINT64> graphics_queued_calls{0},graphics_guarded_sync{0};
 template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_batch=false) -> std::invoke_result_t<F> {
     using Result=std::invoke_result_t<F>;
     HRESULT failure=E_OUTOFMEMORY;
@@ -3877,8 +3882,9 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
             const auto& t=self->device->timing;
             log_memory_pressure(self->device);
             std::fprintf(stderr,"xone-era: timing-executor replay=%.3f batch=%.3f retirement=%.3f ms (inclusive)\n",timing_ms(t.replay),timing_ms(t.batch),timing_ms(t.retirement));
-            std::fprintf(stderr,"xone-era: timing-stream calls=%llu producer=%.3f worker=%.3f ms (inclusive)\n",graphics_calls.exchange(0),
-                timing_ms(LONGLONG(graphics_call_ticks.exchange(0))),timing_ms(LONGLONG(graphics_work_ticks.exchange(0))));
+            std::fprintf(stderr,"xone-era: timing-stream calls=%llu producer=%.3f worker=%.3f ms (inclusive) queued=%llu guarded_sync=%llu\n",graphics_calls.exchange(0),
+                timing_ms(LONGLONG(graphics_call_ticks.exchange(0))),timing_ms(LONGLONG(graphics_work_ticks.exchange(0))),
+                graphics_queued_calls.exchange(0),graphics_guarded_sync.exchange(0));
             std::fprintf(stderr,"xone-era: timing-fast-bind packets=%llu aggregate_ms=%.3f\n",fast_binding_calls.exchange(0),timing_ms(LONGLONG(fast_binding_ticks.exchange(0))));
             std::fprintf(stderr,"xone-era: timing-host snapshots=%llu capture=%.3f release=%.3f dma=%.3f ms context_bytes=%zu\n",snapshot_calls.exchange(0),timing_ms(LONGLONG(snapshot_ticks.exchange(0))),timing_ms(LONGLONG(state_release_ticks.exchange(0))),timing_ms(LONGLONG(dma_ticks.exchange(0))),sizeof(Context));
             std::fprintf(stderr,"xone-era: timing-dma ordered_ops=%llu cpu_drains=%llu\n",dma_ordered_ops.exchange(0),dma_cpu_drains.exchange(0));
@@ -4517,13 +4523,19 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
                       std::vector<std::pair<ConstantCacheKey,D3D12_CONSTANT_BUFFER_VIEW_DESC>>* draw_cache=nullptr,
                       bool* did_copy=nullptr) {
     out={};if(did_copy)*did_copy=false;
+    if(const auto captured=self->captured_constants.find({stage,slot});captured!=self->captured_constants.end()) {
+        out=captured->second.desc;
+        windows.insert(windows.end(),captured->second.windows.begin(),captured->second.windows.end());
+        if(captured->second.windows.empty())windows.push_back({nullptr,0});
+        return S_OK;
+    }
     auto* buffer=self->constants[stage][slot];if(!buffer)return S_OK;
     const auto range=self->constant_ranges[stage][slot];const UINT64 first=UINT64(range.first)*16;
     const UINT64 width=buffer->desc.standard.ByteWidth;
     if(first>=width)return S_OK; // The window has no overlap: reads zero.
     const UINT64 bytes=(std::min)(width-first,range.count ? UINT64(range.count)*16:UINT64(65536));
     const UINT aligned=UINT((bytes+255)&~UINT64{255});
-    if(!buffer->borrowed && !first && bytes==width && !(width&255) && !(buffer->gpu.offset&255)) {
+    if(!self->immediate_snapshot && !buffer->borrowed && !first && bytes==width && !(width&255) && !(buffer->gpu.offset&255)) {
         const auto hr=realize_title_gpu_buffer(buffer->gpu);if(FAILED(hr))return hr;
         if(buffer->gpu.offset+first+aligned>buffer->gpu.resource->GetDesc().Width)return E_INVALIDARG;
         out={buffer->gpu.resource->GetGPUVirtualAddress()+buffer->gpu.offset+first,aligned};return S_OK;
@@ -4552,6 +4564,7 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
     // Zero only native CBV tail padding and retire prior GPU writes before a canonical map.
     // shortcut: pages are never released while the device lives; upgrade if peak window use grows unbounded.
     constexpr UINT64 page_bytes=4u<<20;
+    std::unique_lock page_lock(self->device->constant_pages_mutex);
     auto& pages=self->device->constant_pages;
     if(pages.empty() || pages.back()->used+aligned>page_bytes) {
         // Reuse a page no retained submission references; else map a new one.
@@ -4571,12 +4584,16 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
         }
     }
     auto page=pages.back();const UINT64 at=page->used;page->used+=aligned;
+    page_lock.unlock(); // Never wait on the graphics worker while holding the upload allocator.
     void* destination=page->mapped+at;HRESULT hr=S_OK;
     if(aligned>bytes)std::memset(static_cast<BYTE*>(destination)+bytes,0,SIZE_T(aligned-bytes));
     TitleGpuBufferToken proof;
     hr=copy_title_gpu_batch_input(buffer->gpu,SIZE_T(first),SIZE_T(bytes),destination,use_batch_cache && self->immediate_snapshot ? &proof:nullptr);
     if(FAILED(hr))std::fprintf(stderr,"xone-era: TMPCB batch input failed 0x%08lX bytes=%llu width=%llu\n",hr,bytes,width);
-    if(frame_timing()) {++self->device->timing.constant_copies;self->device->timing.constant_recording_copies+=hr==S_OK;}
+    if(frame_timing()) {
+        if(graphics_worker(self->device)) {++self->device->timing.constant_copies;self->device->timing.constant_recording_copies+=hr==S_OK;}
+        else {++self->captured_constant_copies;self->captured_recording_copies+=hr==S_OK;}
+    }
     if(hr==S_FALSE) {
         if(self->draw_batch && self->draw_batch->draws)++TMPFIN[1];finish_draw_batch(self);
         void* source=nullptr;hr=map_title_gpu_resource(buffer->gpu,&source,true,false);
@@ -5434,13 +5451,18 @@ struct ReplaySubmission {
 };
 // Capture the producer's bindings, then register the operation on the existing ordered worker.
 template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run run,bool preserve_batch) {
+    const bool measure=frame_timing();const auto started=measure ? timing_tick():0;
     std::shared_ptr<Context> state;
     try {state=capture_draw_state(self);} catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
     state->immediate_snapshot=true;
     if(indirect)add_ref(indirect);
-    // Register GPU ownership before returning, so canonical CPU reads cannot race an unstarted call.
-    return graphics_call(self->device,[self,state,indirect,run] {
+    const std::shared_ptr<Buffer> indirect_owner(indirect,[](Buffer* p){if(p)buffer_release(p);});
+    auto operation=[self,state,indirect,indirect_owner,run] {
         HRESULT hr=S_OK;
+        if(frame_timing()) {
+            self->device->timing.constant_copies+=state->captured_constant_copies;
+            self->device->timing.constant_recording_copies+=state->captured_recording_copies;
+        }
         {
             std::lock_guard lock(self->device->list_execution);
             if(self->device->legacy) {
@@ -5451,14 +5473,96 @@ template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run r
             ReplaySubmission submission(self,state.get());
             try {hr=run(state.get());} catch(const std::bad_alloc&) {hr=E_OUTOFMEMORY;}
         }
-        if(indirect)buffer_release(indirect);
         return hr;
-    },preserve_batch);
+    };
+    try {
+        auto* stream=self->device->published_call_stream.load(std::memory_order_acquire);
+        if(!stream) {graphics_call(self->device,[] {});stream=self->device->published_call_stream.load(std::memory_order_acquire);}
+        if(!stream || !self->device->legacy)return graphics_call(self->device,std::move(operation),preserve_batch);
+        for(UINT i=0;i<state->vertex_buffers.size();++i)if(auto* buffer=state->vertex_buffers[i];buffer && state->vertex_offsets[i]>buffer->desc.standard.ByteWidth)
+            return graphics_call(self->device,std::move(operation),preserve_batch);
+        // At most 256 KiB of constants per queued call / 64 MiB at the existing 256-call bound.
+        std::array<UINT16,6> constant_slots{};
+        if(preserve_batch) {
+            for(UINT stage=0;stage<3;++stage)if(auto* shader=state->shaders[stage])for(UINT slot:shader->precomputed_tables[0].slots) {
+                if(slot>=state->constants[stage].size())return graphics_call(self->device,std::move(operation),preserve_batch);
+                constant_slots[stage]|=UINT16(1u<<slot);
+            }
+        } else if(state->compute_shader) {
+            UINT count=0;
+            for(const auto& binding:state->compute_shader->bindings)if(binding.Type==D3D_SIT_CBUFFER)
+                count=(std::max)(count,binding.BindPoint+binding.BindCount);
+            if(count>state->constants[3].size())return graphics_call(self->device,std::move(operation),preserve_batch);
+            constant_slots[3]=UINT16((1u<<count)-1);
+        }
+        SIZE_T bytes=0;
+        for(UINT stage=0;stage<state->constants.size();++stage)for(UINT16 mask=constant_slots[stage];mask;mask&=mask-1)if(auto* buffer=state->constants[stage][std::countr_zero(mask)]) {
+            const auto range=state->constant_ranges[stage][std::countr_zero(mask)];
+            const UINT64 first=UINT64(range.first)*16,width=buffer->desc.standard.ByteWidth;
+            if(first<width)bytes+=((std::min)(width-first,range.count ? UINT64(range.count)*16:UINT64(65536))+255)&~SIZE_T(255);
+            if(bytes>(256u<<10))return graphics_call(self->device,std::move(operation),preserve_batch);
+        }
+        for(UINT stage=0;stage<state->constants.size();++stage)for(UINT slot=0;slot<state->constants[stage].size();++slot)if((constant_slots[stage]&(1u<<slot)) && state->constants[stage][slot]) {
+            Context::CapturedConstant captured;
+            const auto hr=constant_view(state.get(),stage,slot,captured.desc,captured.windows);if(FAILED(hr))return hr;
+            state->captured_constants.emplace(std::pair{stage,slot},std::move(captured));
+        }
+        std::vector<TitleGpuQueuedAccess> access;
+        const auto add=[&](TitleGpuResource* resource,bool write) {
+            if(!resource)return;
+            for(auto& entry:access)if(entry.resource==resource) {entry.write|=write;return;}
+            access.push_back({resource,write});
+        };
+        const auto view=[&](BufferView* binding,bool write) {
+            if(!binding)return;
+            if(binding->resource->vtable==buffer_vtable().data())add(&static_cast<Buffer*>(binding->resource)->gpu,write);
+            else if(binding->resource->vtable==texture_vtable().data())add(&static_cast<Texture*>(binding->resource)->gpu,write);
+            if(binding->metadata_texture)add(&binding->metadata_texture->gpu,false);
+            if(binding->counter_buffer)add(&binding->counter_buffer->gpu,write);
+        };
+        if(preserve_batch) {
+            for(auto* buffer:state->vertex_buffers)if(buffer)add(&buffer->gpu,false);
+            if(state->index_buffer)add(&state->index_buffer->gpu,false);
+        }
+        if(indirect)add(&indirect->gpu,false);
+        if(preserve_batch) {
+            for(UINT stage:{0u,3u,4u})for(auto* binding:state->shader_resources[stage])view(binding,false);
+            for(auto* binding:state->render_targets)view(binding,true);
+            view(state->depth_target,true);
+            for(auto* binding:state->pixel_uavs)view(binding,true);
+        } else {
+            for(auto* binding:state->shader_resources[5])view(binding,false);
+            for(auto* binding:state->compute_uavs)view(binding,true);
+        }
+        std::shared_ptr<void> reservation;
+        const auto reserved=reserve_title_gpu_access(access,state,[](void* p){static_cast<GraphicsCallStream*>(p)->request_drain();},stream,reservation);
+        if(reserved==S_FALSE) {if(measure)++graphics_guarded_sync;return graphics_call(self->device,std::move(operation),preserve_batch);}
+        if(FAILED(reserved))return reserved;
+        // This callable cannot store an unseen exception in packaged_task. Draw/Dispatch are void
+        // guest APIs: a late failure uses the same explicit stop as their synchronous wrappers.
+        stream->submit([operation=std::move(operation),reservation=std::move(reservation),preserve_batch,measure]() mutable noexcept {
+            OperationTiming worker(measure ? &graphics_work_ticks:nullptr);
+            try {
+                if(!preserve_batch)drain_title_gpu_batch();
+                const auto hr=operation();
+                reservation.reset();
+                if(SUCCEEDED(hr))return;
+                std::fprintf(stderr,"xone-era: queued graphics operation failed 0x%08lX\n",hr);
+            } catch(...) {std::fputs("xone-era: queued graphics operation raised an exception\n",stderr);}
+            default_trap("queued graphics operation",0);
+        });
+        if(measure) {++graphics_calls;++graphics_queued_calls;graphics_call_ticks+=timing_tick()-started;}
+        return S_OK;
+    } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
+      catch(const std::system_error&) {return E_FAIL;}
 }
 #define TMPFAIL(value) ([&](HRESULT TMPV,int TMPL){if(FAILED(TMPV))std::fprintf(stderr,"xone-era: TMPFAIL line=%d hr=0x%08lX\n",TMPL,TMPV);return TMPV;}((value),__LINE__))
 HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,UINT instances=1,UINT first_instance=0,Buffer* indirect=nullptr,UINT argument_offset=0) {
     if(indirect){const auto hr=validate_indirect(self,indirect,argument_offset,indexed ? 20:16);if(FAILED(hr))return hr;}
-    if(!self->deferred && !graphics_worker(self->device))return queue_immediate(self,indirect,[=](Context* state) {return execute_draw(state,count,first,base,indexed,instances,first_instance,indirect,argument_offset);},true);
+    if(!self->deferred && !graphics_worker(self->device)) {
+        const auto refreshed=refresh_graphics_bindings(self);if(FAILED(refreshed))return refreshed;
+        return queue_immediate(self,indirect,[=](Context* state) {return execute_draw(state,count,first,base,indexed,instances,first_instance,indirect,argument_offset);},true);
+    }
     if(self->device->legacy && !self->deferred && !self->replaying) {
         if(!self->draw_batch)self->draw_batch=std::make_unique<Context::DrawBatch>();
         self->draw_batch->enabled=true;

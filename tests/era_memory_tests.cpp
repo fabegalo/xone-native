@@ -3090,6 +3090,19 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         void* mapped=nullptr;if(FAILED(upload->Map(0,nullptr,&mapped)))return 1;
         for(UINT y=0;y<rows;++y)std::memcpy(static_cast<BYTE*>(mapped)+y*footprint.Footprint.RowPitch,expected.data()+y*row_bytes,SIZE_T(row_bytes));
         upload->Unmap(0,nullptr);
+        HANDLE queued_wakeup=CreateEventW(nullptr,TRUE,FALSE,nullptr);if(!queued_wakeup)return 1;
+        auto queued_owner=std::make_shared<int>(1);std::weak_ptr<int> queued_lifetime=queued_owner;
+        std::shared_ptr<void> queued_lease;
+        const TitleGpuQueuedAccess queued_access[]{ {&texture,true} };
+        if(reserve_title_gpu_access(queued_access,queued_owner,[](void* p){SetEvent(static_cast<HANDLE>(p));},queued_wakeup,queued_lease)!=S_OK)return 1;
+        queued_owner.reset();
+        auto queued_reader=std::async(std::launch::async,[&] {
+            SetLastError(0x1729);const BYTE value=*static_cast<volatile BYTE*>(alias+4096);
+            return std::pair{value,GetLastError()};
+        });
+        check(WaitForSingleObject(queued_wakeup,1000)==WAIT_OBJECT_0 && !queued_lifetime.expired() &&
+            queued_reader.wait_for(std::chrono::milliseconds(0))==std::future_status::timeout,
+            "queued first ownership retains its owner and blocks physical-alias CPU reads before the worker starts");
         if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
             begin_title_gpu_texture(texture,list.Get(),D3D12_RESOURCE_STATE_COPY_DEST)!=S_OK)return 1;
         bool initially_sealed=true;MEMORY_BASIC_INFORMATION initial_state{};
@@ -3106,11 +3119,17 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         hr=queue->Signal(fence.Get(),value);if(SUCCEEDED(hr))hr=fence->SetEventOnCompletion(value,ready);
         const bool done=SUCCEEDED(hr) && WaitForSingleObject(ready,3000)==WAIT_OBJECT_0;CloseHandle(ready);
         if(!done || complete_title_gpu_resource(texture,fence.Get(),value)!=S_OK)return 1;
+        check(queued_reader.wait_for(std::chrono::milliseconds(0))==std::future_status::timeout,
+            "queued ownership stays sealed until its worker handoff even when the GPU fence has passed");
         bool sealed=true;MEMORY_BASIC_INFORMATION state{},left{},right{};
         for(auto* address:{canonical,canonical+4096,canonical+8192,alias,alias+4096})
             sealed=sealed && VirtualQuery(address,&state,sizeof state) && state.Protect==PAGE_NOACCESS;
         check(sealed && VirtualQuery(canonical,&left,sizeof left) && VirtualQuery(canonical+8192,&right,sizeof right) && left.AllocationBase!=right.AllocationBase,
             "batched protection seals contiguous aliases without crossing native view boundaries");
+        queued_lease.reset();
+        const auto queued_observed=queued_reader.get();CloseHandle(queued_wakeup);
+        check(queued_lifetime.expired() && queued_observed.first==expected[4096] && queued_observed.second==0x1729,
+            "promotion to the real GPU interval publishes new pixels through the blocked alias without losing LastError");
         SetLastError(0x2468);
         const BYTE observed=*static_cast<volatile BYTE*>(alias+4096);
         check(observed==expected[4096] && GetLastError()==0x2468 && !std::memcmp(canonical,expected.data(),expected.size()) &&
@@ -3440,6 +3459,39 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         transfer.readback()->Unmap(0,nullptr);
     }
     if(!bgra_only) {
+        constexpr SIZE_T image_bytes=4u<<20,region_bytes=image_bytes+65536;
+        auto* image_region=static_cast<BYTE*>(virtual_allocate(nullptr,region_bytes,0x30002000,PAGE_READWRITE));
+        if(!image_region || virtual_allocate(image_region,region_bytes,0x30001000,PAGE_READWRITE)!=image_region)return 1;
+        std::memset(image_region,0x5a,region_bytes);
+        auto image_context=std::make_shared<LinearTextureFixture>();image_context->width=image_context->height=1024;
+        TitleTextureLayout image_layout;image_layout.bytes=image_bytes;image_layout.alignment=16;image_layout.context=image_context;
+        image_layout.copy=linear_texture_copy;image_layout.demand_coherence=true;
+        auto& image_desc=image_layout.resource_desc;image_desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        image_desc.Width=image_desc.Height=1024;image_desc.DepthOrArraySize=image_desc.MipLevels=1;
+        image_desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;image_desc.SampleDesc.Count=1;
+        TitleGpuResource queued_image;
+        if(acquire_title_gpu_texture(image_region+16,image_layout,device.Get(),queued_image)!=S_OK)return 1;
+        const TitleGpuQueuedAccess image_access[]{ {&queued_image,false} };
+        auto image_owner=std::make_shared<int>(1);std::shared_ptr<void> first_reservation,second_reservation;
+        const UINT iterations=argc==3 && std::strcmp(argv[2],"--coherence-churn")==0 ? 128:8;
+        const auto reservation_start=std::chrono::steady_clock::now();
+        bool reservations_exact=true;
+        for(UINT i=0;i<iterations;++i) {
+            if(reserve_title_gpu_access(image_access,image_owner,[](void*){},nullptr,first_reservation)!=S_OK ||
+                reserve_title_gpu_access(image_access,image_owner,[](void*){},nullptr,second_reservation)!=S_OK)return 1;
+            first_reservation.reset();MEMORY_BASIC_INFORMATION info{};
+            reservations_exact=reservations_exact && VirtualQuery(image_region+16,&info,sizeof info) && info.Protect==PAGE_READONLY;
+            second_reservation.reset();
+            reservations_exact=reservations_exact && *static_cast<volatile BYTE*>(image_region+16)==0x5a;
+        }
+        std::cout<<"queued-ownership reservations="<<iterations*2<<" wall_ms="<<
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-reservation_start).count()<<'\n';
+        *static_cast<volatile BYTE*>(image_region+16)=0x69;
+        check(reservations_exact && image_region[16]==0x69 && image_region[15]==0x5a && image_region[image_bytes+16]==0x5a,
+            "overlapping queued readers preserve exclusion until the final lease, including repeated large-image reservations and guards");
+        if(release_title_gpu_resource(queued_image,fence.Get(),fence->GetCompletedValue())!=S_OK || !virtual_free(image_region,0,MEM_RELEASE))return 1;
+    }
+    if(!bgra_only) {
         // Open-buffer batch token: clean reads skip dirty scans and stay valid until CPU write or release_dirty_pages.
         constexpr SIZE_T bytes=16384;
         auto* region=static_cast<BYTE*>(virtual_allocate(nullptr,65536,0x30002000,PAGE_READWRITE));
@@ -3447,6 +3499,46 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         std::memset(region,0x42,bytes);
         TitleGpuResource buf;
         if(acquire_title_gpu_buffer(region,bytes,device.Get(),buf,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+        HANDLE queued_wakeup=CreateEventW(nullptr,TRUE,FALSE,nullptr);if(!queued_wakeup)return 1;
+        auto queued_owner=std::make_shared<int>(1);std::shared_ptr<void> queued_lease;
+        const auto notify=[](void* p){SetEvent(static_cast<HANDLE>(p));};
+        const TitleGpuQueuedAccess invalid_access[]{ {&buf,false},{nullptr,true} };
+        check(reserve_title_gpu_access(invalid_access,queued_owner,notify,queued_wakeup,queued_lease)==E_INVALIDARG && !queued_lease &&
+            prepare_title_cpu_access(region,bytes,true)==S_OK,
+            "a rejected queued reservation rolls back every registered page before CPU access resumes");
+        const TitleGpuQueuedAccess queued_access[]{ {&buf,false} };
+        auto mixed_context=std::make_shared<LinearTextureFixture>();mixed_context->width=mixed_context->height=4;
+        TitleTextureLayout mixed_layout;mixed_layout.bytes=64;mixed_layout.alignment=16;mixed_layout.context=mixed_context;
+        mixed_layout.copy=linear_texture_copy;mixed_layout.demand_coherence=true;
+        auto& mixed_desc=mixed_layout.resource_desc;mixed_desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        mixed_desc.Width=mixed_desc.Height=4;mixed_desc.DepthOrArraySize=mixed_desc.MipLevels=1;
+        mixed_desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;mixed_desc.SampleDesc.Count=1;
+        TitleGpuResource mixed_texture;
+        if(acquire_title_gpu_texture(region+8192,mixed_layout,device.Get(),mixed_texture)!=S_OK)return 1;
+        const TitleGpuQueuedAccess mixed_access[]{ {&buf,false},{&mixed_texture,true} };
+        check(reserve_title_gpu_access(mixed_access,queued_owner,notify,queued_wakeup,queued_lease)==S_FALSE && !queued_lease &&
+            prepare_title_cpu_access(region,bytes,true)==S_OK,
+            "buffer and writable texture aliases in one call retain synchronous ownership without exposing a partial reservation");
+        if(release_title_gpu_resource(mixed_texture,fence.Get(),fence->GetCompletedValue())!=S_OK)return 1;
+        TitleGpuResource cpu_alias;
+        if(acquire_title_gpu_buffer(region+4096,4096,device.Get(),cpu_alias,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+        void* aliased_map=nullptr;
+        if(map_title_gpu_resource(cpu_alias,&aliased_map,false,true)!=S_OK)return 1;
+        check(reserve_title_gpu_access(queued_access,queued_owner,notify,queued_wakeup,queued_lease)==S_FALSE && !queued_lease && aliased_map==region+4096,
+            "a CPU map through another logical buffer prevents queued ownership before the producer returns");
+        if(unmap_title_gpu_resource(cpu_alias)!=S_OK || release_title_gpu_resource(cpu_alias,fence.Get(),fence->GetCompletedValue())!=S_OK)return 1;
+        if(reserve_title_gpu_access(queued_access,queued_owner,notify,queued_wakeup,queued_lease)!=S_OK)return 1;
+        check(*static_cast<volatile BYTE*>(region)==0x42,"queued read ownership preserves clean CPU reads");
+        void* queued_map=nullptr;
+        check(map_title_gpu_resource(buf,&queued_map,false,true)==E_PENDING && !queued_map,
+            "nonblocking Map refuses writes through a queued read reservation");
+        ResetEvent(queued_wakeup);
+        auto queued_writer=std::async(std::launch::async,[&] {*static_cast<volatile BYTE*>(region)=0x43;});
+        check(WaitForSingleObject(queued_wakeup,1000)==WAIT_OBJECT_0 && queued_writer.wait_for(std::chrono::milliseconds(0))==std::future_status::timeout,
+            "queued buffer readers block CPU writes and request the existing worker without waiting for queue capacity");
+        queued_lease.reset();queued_writer.get();CloseHandle(queued_wakeup);
+        check(*region==0x43,"cancelling an unstarted read reservation restores CPU writes");
+        *region=0x42;
         UINT64 uploaded=0;TitleGpuBufferToken token;
         if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)))return 1;
         check(begin_title_gpu_buffer(buf,list.Get(),D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,true,queue.Get(),true,&uploaded,&token)==S_OK &&

@@ -207,6 +207,10 @@ struct MemoryTiming {
 };
 inline UINT64 TMPNS(){return MemoryTiming::enabled() ? UINT64(std::chrono::steady_clock::now().time_since_epoch().count()):0;}
 struct GpuWindow {
+    GpuWindow()=default;
+    GpuWindow(GpuWindow&&)=default;
+    GpuWindow& operator=(GpuWindow&&)=default;
+    ~GpuWindow();
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     D3D12_RESOURCE_FLAGS native_flags=D3D12_RESOURCE_FLAG_NONE;
     std::shared_ptr<DirtyPages> dirty;
@@ -230,6 +234,12 @@ struct GpuWindow {
     bool copied_back = false;
     bool read_only = false;
     bool preparing = false, completing = false;
+    bool queued = false; // Page guard for an operation not yet promoted to an active GPU interval.
+    SIZE_T queued_readers=0,queued_writers=0;
+    std::shared_ptr<GpuWindow> queued_guard; // Reuse this representation's physical-page registration.
+    void(*queued_notify)(void*)=nullptr;
+    void* queued_context=nullptr;
+    void request_queued() const {if(queued && queued_notify)queued_notify(queued_context);}
     TitleTextureLayout texture;
     Microsoft::WRL::ComPtr<ID3D12Resource> upload, readback;
     std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
@@ -292,6 +302,14 @@ struct CoherenceReadback {
 };
 // Only synchronous captures share these device-owned commands. GPU-ordered alias transports keep private queues.
 std::map<IUnknown*,std::unique_ptr<CoherenceReadback>> capture_copy_pool;
+struct WatchedPage {
+    std::vector<std::uintptr_t> aliases;
+    std::vector<GpuWindow*> windows;
+    DWORD protection = PAGE_READWRITE;
+};
+// Regions and their cached guards are destroyed before the watch registry and memory mutex.
+std::map<WatchKey,WatchedPage> watched_physical;
+std::map<std::uintptr_t,WatchKey> watched_virtual;
 struct GpuBacking {
     SIZE_T size;
     UINT64 residency_generation=0; // Commit, decommit or ESRAM remap invalidates the resident-mip cache.
@@ -1772,13 +1790,6 @@ void gpu_transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D
     barrier.Transition = {resource, subresource, before, after};
     list->ResourceBarrier(1, &barrier);
 }
-struct WatchedPage {
-    std::vector<std::uintptr_t> aliases;
-    std::vector<GpuWindow*> windows;
-    DWORD protection = PAGE_READWRITE;
-};
-std::map<WatchKey,WatchedPage> watched_physical;
-std::map<std::uintptr_t,WatchKey> watched_virtual;
 std::uint64_t watched_protect_calls=0;
 HRESULT protect_watched(WatchedPage& page,DWORD protection) {
     if(page.protection==protection)return S_OK;
@@ -1812,6 +1823,7 @@ HRESULT wait_gpu_window(GpuWindow& window,bool wait=true) {
     return S_OK;
 }
 DWORD tracked_protection(const GpuWindow& window) {
+    if(window.queued)return window.read_only ? PAGE_READONLY:PAGE_NOACCESS;
     if(window.pending_cpu || (window.active && !window.read_only))return PAGE_NOACCESS;
     return window.resident || window.active || window.preparing || window.completing ? PAGE_READONLY:PAGE_READWRITE;
 }
@@ -1873,6 +1885,7 @@ HRESULT seal_tracked_window(GpuWindow& window) {
 }
 HRESULT access_watched(WatchedPage& page,bool write,bool wait=true) {
     for(auto* window:page.windows) {
+        if(window->queued && (write || !window->read_only)) {window->request_queued();return E_PENDING;}
         // Reference 1401ddfa0/1401de320 preserves clean CPU reads; prior GPU writes still need publication.
         if(!write && window->read_only && !window->pending_cpu && !window->completing)continue;
         const auto retired=wait_gpu_window(*window,wait);if(FAILED(retired))return retired;
@@ -1918,7 +1931,8 @@ LONG CALLBACK gpu_memory_fault(EXCEPTION_POINTERS* exception) {
         const auto ready=[&] {
             const auto current=watched_virtual.find(address);if(current==watched_virtual.end() || !current->second.first)return true;
             for(auto* window:watched_physical.at(current->second).windows)
-                if(window->active || window->preparing || window->completing) {
+                if((window->queued && (record->ExceptionInformation[0]==1 || !window->read_only)) || window->active || window->preparing || window->completing) {
+                    window->request_queued();
                     window->request_batch(4);
                     return false;
                 }
@@ -1939,9 +1953,9 @@ LONG CALLBACK gpu_memory_fault(EXCEPTION_POINTERS* exception) {
         return EXCEPTION_CONTINUE_EXECUTION;
     } catch(...) { return EXCEPTION_CONTINUE_SEARCH; }
 }
-HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,std::span<const TitleTextureRange> access) try {
+HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,std::span<const TitleTextureRange> access,bool queued=false) try {
     if(window.tracked)return S_OK;
-    if(!window.texture.context || !window.texture.demand_coherence)return S_FALSE;
+    if(!queued && (!window.texture.context || !window.texture.demand_coherence))return S_FALSE;
     const auto base=reinterpret_cast<std::uintptr_t>(resource.allocation);
     const auto suspended=suspend_dirty_pages(base+resource.canonical_offset,resource.size);if(FAILED(suspended))return suspended;
     auto region=title_regions.upper_bound(base);if(region==title_regions.begin())return E_INVALIDARG;--region;
@@ -1958,6 +1972,7 @@ HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,std
     bool esram_commits_ready=false;
     window.tracked_resource=resource;
     window.tracked=true;
+    if(queued)window.physical_pages.fill(false);
     for(const auto& requested:access) {
     const auto end=start+requested.offset+requested.size;
     for(auto cursor=start+requested.offset;cursor<end;) {
@@ -1966,6 +1981,7 @@ HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,std
         const SIZE_T inside=cursor-commit->first;
         if(inside>=backing.size){detach_gpu_tracking(window);return E_INVALIDARG;}
         const bool esram_backing=backing.esram_page!=UINT_MAX;
+        if(queued && esram_backing)window.physical_pages[backing.esram_page]=true;
         if(!backing.mirror) {
             const UINT64 offset=esram_backing ? UINT64(backing.esram_page)*esram_page_bytes : 0;
             HANDLE mapping=esram_backing ? esram.mapping.Get() : backing.mapping.Get();
@@ -2037,8 +2053,88 @@ void detach_gpu_tracking(GpuWindow& window,int TMPWHY) {
     window.watch_pages.clear();window.alias_cache.clear();window.alias_cache_valid=false;
     window.watch_aliases.clear();window.watch_keys.clear();window.segments.clear();window.tracked=false;window.watch_complete=false;window.resident=false;window.pending_cpu=false;window.sealed=false;window.superseded.clear();
 }
+GpuWindow::~GpuWindow() {
+    std::lock_guard lock(memory_mutex);
+    queued_guard.reset(); // Retire cached watches before an original allocation callback can run.
+    if(tracked)detach_gpu_tracking(*this);
+}
+HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> access,std::shared_ptr<void> owner,
+                                void(*notify)(void*),void* context,std::shared_ptr<void>& lease) {
+    lease.reset();
+    if(!owner || !notify)return E_INVALIDARG;
+    static SIZE_T pending_pages=0; // Guard metadata is bounded independently of the command count.
+    struct Reservation {
+        std::shared_ptr<void> owner;
+        struct Entry {std::shared_ptr<GpuWindow> window;bool write=false,active=false;};
+        std::vector<Entry> guards;
+        SIZE_T pages=0;
+        ~Reservation() {
+            std::lock_guard lock(memory_mutex);
+            for(auto& entry:guards)if(entry.active) {
+                auto& guard=*entry.window;
+                if(entry.write)--guard.queued_writers;else --guard.queued_readers;
+                guard.queued=guard.queued_readers || guard.queued_writers;guard.read_only=!guard.queued_writers;
+                // Weaken guards lazily through the existing CPU fault/map path; repeated GPU
+                // reservations can retain their verified protection without rescanning every page.
+            }
+            pending_pages-=pages;
+            memory_changed.notify_all();
+        }
+    };
+    try {
+        auto reservation=std::make_shared<Reservation>();reservation->owner=std::move(owner);
+        std::lock_guard lock(memory_mutex);
+        for(const auto& entry:access) {
+            if(!entry.resource)return E_INVALIDARG;
+            auto* backing=gpu_backing(*entry.resource);
+            auto* source=gpu_window(*entry.resource,backing);
+            if(!source || source->cpu)return S_FALSE;
+            for(const auto& [range,alias]:backing->engaged_windows())if(alias->cpu) {
+                const auto first=entry.resource->canonical_offset,last=first+entry.resource->size;
+                const bool overlap=source->texture.context ? first/4096<=(range.first+range.second-1)/4096 && range.first/4096<=(last-1)/4096 :
+                    first<range.first+range.second && range.first<last;
+                if(overlap)return S_FALSE;
+            }
+            if(source->texture.context ? !source->texture.demand_coherence : entry.write)return S_FALSE;
+            if(source->texture.streaming)return S_FALSE; // Resident-mip reservations need the view's verified byte ranges.
+            const SIZE_T pages=(entry.resource->size+8190)/4096;
+            if(pages>65536 || pending_pages>65536-pages)return S_FALSE;
+            pending_pages+=pages;reservation->pages+=pages;
+            if(source->queued_guard && source->queued_guard->queued &&
+                (source->queued_guard->queued_notify!=notify || source->queued_guard->queued_context!=context))return S_FALSE;
+            if(!source->queued_guard)source->queued_guard=std::make_shared<GpuWindow>();
+            auto guard=source->queued_guard;auto* window=guard.get();
+            guard->texture=source->texture;guard->queued_notify=notify;guard->queued_context=context;
+            reservation->guards.push_back({std::move(guard),entry.write});
+            const auto hr=initialize_gpu_tracking(*entry.resource,*window,{},true);
+            // The opaque reservation owner retains the actual handles. An idle cached registration
+            // must not prolong an allocation callback after those handles have been released.
+            window->tracked_resource.allocation_owner.reset();
+            if(hr==E_INVALIDARG || hr==E_PENDING || hr==HRESULT_FROM_WIN32(ERROR_BUSY))return S_FALSE;
+            if(hr!=S_OK)return hr;
+            for(UINT page=0;page<window->physical_pages.size();++page)if(window->physical_pages[page] && esram.pages[page].cpu)return S_FALSE;
+            // A buffer recorder reads canonical input directly. Do not enqueue it behind guards
+            // for a texture sharing its physical page, whose ingestion uses a private mirror.
+            for(auto* page:window->watch_pages)for(auto* alias:page->windows)if(alias!=window) {
+                if(alias->cpu)return S_FALSE;
+                const bool same_call=std::any_of(reservation->guards.begin(),reservation->guards.end(),
+                    [alias](const auto& held){return held.window.get()==alias;});
+                if(bool(alias->texture.context)!=bool(window->texture.context) &&
+                    (same_call || alias->queued || alias->resident || alias->active || alias->pending_cpu))return S_FALSE;
+                if(alias->queued && (alias->queued_notify!=notify || alias->queued_context!=context))return S_FALSE;
+            }
+        }
+        for(auto& entry:reservation->guards) {
+            auto& guard=*entry.window;entry.active=true;
+            if(entry.write)++guard.queued_writers;else ++guard.queued_readers;
+            guard.queued=true;guard.read_only=!guard.queued_writers;
+            const auto hr=seal_tracked_window(guard);if(FAILED(hr))return hr;
+        }
+        lease=std::move(reservation);return S_OK;
+    } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
+}
 HRESULT reset_gpu_windows(const std::vector<GpuWindow*>& affected) {
-    for(auto* window:affected)if(window->active || window->preparing || window->completing)return E_PENDING;
+    for(auto* window:affected)if(window->queued || window->active || window->preparing || window->completing) {window->request_queued();return E_PENDING;}
     for(auto* window:affected){const auto hr=flush_gpu_window(*window);if(FAILED(hr))return hr;}
     for(auto* window:affected)detach_gpu_tracking(*window,1);
     memory_changed.notify_all();return S_OK;
@@ -2070,7 +2166,8 @@ HRESULT reset_esram_tracking(std::uintptr_t at,SIZE_T bytes,const std::vector<UI
     // Native images in an unchanged range remain resident; their virtual watch aliases change below.
     for(const auto& group:{std::cref(affected),std::cref(aliases)}) for(auto* window:group.get()) {
         if(window->active && window->active_thread==GetCurrentThreadId())return HRESULT_FROM_WIN32(ERROR_BUSY);
-        if(window->active || window->preparing || window->completing) {
+        if(window->queued || window->active || window->preparing || window->completing) {
+            window->request_queued();
             if(window->active)window->request_batch(2);
             return E_PENDING;
         }
@@ -2145,6 +2242,7 @@ HRESULT drain_pending_gpu_range(std::uintptr_t start,SIZE_T size) {
     for(;;) {
         bool pending=false,own=false;
         const auto request=[&](GpuWindow& window) {
+            if(window.queued) {window.request_queued();pending=true;return;}
             if(!window.active || !window.batch_request)return;
             window.request_batch(5);pending=true;own|=window.active_thread==GetCurrentThreadId();
         };
@@ -2182,7 +2280,7 @@ HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait,b
                 !window->preparing && !window->completing && window->sealed && window->sealed_access==PAGE_READWRITE;
         }))continue;
         const auto hr=access_watched(page,write,wait);
-        if(hr==E_PENDING && wait && retry_active && std::any_of(page.windows.begin(),page.windows.end(),[](const auto* w){return w->batch_request && w->active_thread!=GetCurrentThreadId();})) {
+        if(hr==E_PENDING && wait && retry_active && std::any_of(page.windows.begin(),page.windows.end(),[](const auto* w){return w->queued || (w->batch_request && w->active_thread!=GetCurrentThreadId());})) {
             retry=true;break;
         }
         if(FAILED(hr))return hr;
@@ -2299,6 +2397,10 @@ void supersede_older_esram_images(GpuWindow& window) {
 }
 }
 
+HRESULT reserve_title_gpu_access(std::span<const TitleGpuQueuedAccess> access,std::shared_ptr<void> owner,
+                                void(*notify)(void*),void* context,std::shared_ptr<void>& lease) {
+    return reserve_title_gpu_access_impl(access,std::move(owner),notify,context,lease);
+}
 HRESULT realize_title_gpu_buffer(TitleGpuResource& buffer) {
     std::lock_guard lock(memory_mutex);auto* backing=gpu_backing(buffer);auto* window=gpu_window(buffer,backing);
     if(!window || window->texture.context)return E_INVALIDARG;
@@ -2684,7 +2786,7 @@ static bool arm_dirty_pages(std::shared_ptr<DirtyPages>& tracker,std::uintptr_t 
     for(auto watched=watched_virtual.lower_bound(base);watched!=watched_virtual.end() && watched->first<end;++watched) {
         if(!watched->second.first)continue;
         const auto owners=watched_physical.at(watched->second).windows;
-        if(std::any_of(owners.begin(),owners.end(),[](const auto* image){return image->resident || image->pending_cpu ||
+        if(std::any_of(owners.begin(),owners.end(),[](const auto* image){return image->queued || image->resident || image->pending_cpu ||
             image->active || image->cpu || image->preparing || image->completing;}))return false;
         if(FAILED(reset_gpu_windows(owners)))return false;
     }

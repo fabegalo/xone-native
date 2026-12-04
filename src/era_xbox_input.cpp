@@ -36,15 +36,16 @@ HRESULT translate_host_gamepad(const GameInputGamepadState& input,XINPUT_GAMEPAD
     next.sThumbRX=axis(input.rightThumbstickX);next.sThumbRY=axis(input.rightThumbstickY);
     output=next;return S_OK;
 }
-HRESULT prepare_host_rumble(UINT motors,const std::array<float,4>& levels,GameInputRumbleParams& output) {
+HRESULT prepare_host_rumble(UINT motors,const std::array<float,4>& levels,GameInputRumbleParams& output,UINT& unavailable) {
     constexpr UINT bits[]{GameInputRumbleLowFrequency,GameInputRumbleHighFrequency,GameInputRumbleLeftTrigger,GameInputRumbleRightTrigger};
     UINT requested=0;
     for(UINT i=0;i<4;++i) {
         if(!std::isfinite(levels[i]) || levels[i]<0 || levels[i]>1)return E_INVALIDARG;
         if(levels[i])requested|=bits[i];
     }
-    if(requested&~motors)return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
-    output={levels[0],levels[1],levels[2],levels[3]};return S_OK;
+    auto applied=levels;
+    for(UINT i=0;i<4;++i)if(!(motors&bits[i]))applied[i]=0;
+    output={applied[0],applied[1],applied[2],applied[3]};unavailable=requested&~motors;return S_OK;
 }
 namespace {
 constexpr wchar_t controller_class[] = L"Windows.Xbox.Input.Controller";
@@ -62,6 +63,8 @@ UINT_PTR input_timer = 0;
 bool initialized = false;
 ULONGLONG last_poll = 0; // Connection discovery uses the existing 32-ms timer, not every dispatched message.
 std::array<bool, XUSER_MAX_COUNT> connected{};
+bool vibration_work_pending=false; // At most one coalesced hardware update on the Windows thread pool.
+void CALLBACK apply_vibration_work(PTP_CALLBACK_INSTANCE,void*,PTP_WORK);
 
 struct HostGamepad {
     std::shared_ptr<void> library; // The device may outlive its slot or the active title.
@@ -140,6 +143,8 @@ struct GameInputHost {
 
 struct HostInput {
     GameInputHost native;
+    PTP_WORK vibration_work=CreateThreadpoolWork(apply_vibration_work,nullptr,nullptr);
+    HRESULT vibration_work_error=vibration_work ? S_OK:HRESULT_FROM_WIN32(GetLastError());
     HMODULE module = LoadLibraryExW(L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     decltype(&XInputGetState) get = module ? reinterpret_cast<decltype(get)>(GetProcAddress(module, "XInputGetState")) : nullptr;
     decltype(&XInputSetState) set = module ? reinterpret_cast<decltype(set)>(GetProcAddress(module, "XInputSetState")) : nullptr;
@@ -179,21 +184,26 @@ struct HostInput {
         ++out->dwPacketNumber;
         return ERROR_SUCCESS;
     }
-    HRESULT rumble(DWORD index,const std::shared_ptr<HostGamepad>& pad,const std::array<float,4>& levels) const {
+    HRESULT rumble(DWORD index,const std::shared_ptr<HostGamepad>& pad,const std::array<float,4>& levels,UINT* unavailable=nullptr) const {
         const UINT motors=native.api ? (pad ? UINT(pad->device->GetDeviceInfo()->supportedRumbleMotors):0u):
             UINT(GameInputRumbleLowFrequency|GameInputRumbleHighFrequency);
-        GameInputRumbleParams request{};const auto hr=prepare_host_rumble(motors,levels,request);if(FAILED(hr))return hr;
+        GameInputRumbleParams request{};UINT missing=0;
+        const auto hr=prepare_host_rumble(motors,levels,request,missing);if(FAILED(hr))return hr;
+        if(unavailable)*unavailable=missing;
         if(native.api) {
             if(!pad || !(pad->device->GetDeviceStatus()&GameInputDeviceConnected))return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
             pad->device->SetRumbleState(&request);return S_OK;
         }
         if(!set)return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
-        XINPUT_VIBRATION value{WORD(std::lround(levels[0]*65535.f)),WORD(std::lround(levels[1]*65535.f))};
+        XINPUT_VIBRATION value{WORD(std::lround(request.lowFrequency*65535.f)),WORD(std::lround(request.highFrequency*65535.f))};
         const auto error=set(index,&value);
         if(error==ERROR_DEVICE_NOT_CONNECTED && auto_a && !index && !levels[0] && !levels[1])return S_OK;
         return HRESULT_FROM_WIN32(error);
     }
-    ~HostInput() { if (module) FreeLibrary(module); }
+    ~HostInput() {
+        if(vibration_work) {WaitForThreadpoolWorkCallbacks(vibration_work,TRUE);CloseThreadpoolWork(vibration_work);}
+        if (module) FreeLibrary(module);
+    }
 };
 HostInput& host() { static HostInput input; return input; }
 
@@ -215,7 +225,27 @@ struct Controller : WinrtObject {
     std::shared_ptr<HostGamepad> native_device;
     IInspectable* user = nullptr;
     bool vibrating = false;
+    std::array<float,4> requested_vibration{};
+    bool vibration_pending=false;
+    void* vibration_caller=nullptr;
+    void apply_vibration() {
+        if(!vibration_pending)return;
+        UINT unavailable=0;const auto hr=host().rumble(index,native_device,requested_vibration,&unavailable);
+        vibration_pending=false;
+        static std::atomic<UINT> limitations{0},failures{0};
+        if(unavailable && limitations.fetch_add(1)<8)std::fprintf(stderr,
+            "xone-era: gamepad %lu vibration accepted; unavailable physical motors=0x%X requested=%g/%g/%g/%g caller=%p\n",
+            index,unavailable,requested_vibration[0],requested_vibration[1],requested_vibration[2],requested_vibration[3],vibration_caller);
+        if(FAILED(hr)) {
+            if(failures.fetch_add(1)<8)std::fprintf(stderr,"xone-era: gamepad %lu physical vibration failed 0x%08lX; title request remains accepted\n",index,hr);
+            if(hr==HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED))vibrating=false;
+        }else {
+            vibrating=false;
+            for(UINT i=0;i<4;++i)if(requested_vibration[i] && !(unavailable&(1u<<i)))vibrating=true;
+        }
+    }
     void stop_vibration() {
+        requested_vibration={};vibration_pending=false;
         if (vibrating) {
             const auto hr=host().rumble(index,native_device,{});
             if (SUCCEEDED(hr) || hr==HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED)) vibrating = false;
@@ -225,6 +255,13 @@ struct Controller : WinrtObject {
     ~Controller() { stop_vibration(); if (user) user->Release(); }
 };
 std::array<Controller*, XUSER_MAX_COUNT> controller_objects{};
+void CALLBACK apply_vibration_work(PTP_CALLBACK_INSTANCE,void*,PTP_WORK) {
+    std::lock_guard lock(input_mutex);
+    for(auto* controller:controller_objects)if(controller) {
+        if(event_thread && session_title_input())controller->apply_vibration();else controller->stop_vibration();
+    }
+    vibration_work_pending=false;
+}
 HRESULT controller_query(WinrtObject* self, REFIID iid, void** out) {
     if (iid == iid_gamepad) {
         auto* controller = static_cast<Controller*>(self);
@@ -259,15 +296,14 @@ HRESULT STDMETHODCALLTYPE gamepad_vibration(Gamepad* self, const std::array<floa
     for (float level : value) if (!std::isfinite(level) || level < 0 || level > 1) return E_INVALIDARG;
     std::lock_guard lock(input_mutex);
     if (!session_title_input()) { self->owner->stop_vibration(); return S_OK; }
-    const auto hr=host().rumble(self->owner->index,self->owner->native_device,value);
-    if (hr==HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)) {
-        static std::atomic<UINT> reports{0};
-        if(reports.fetch_add(1)<8)std::fprintf(stderr,
-            "xone-era: gamepad %lu vibration exceeds device capabilities levels=%g/%g/%g/%g caller=%p\n",
-            self->owner->index,value[0],value[1],value[2],value[3],_ReturnAddress());
+    // Reference 14019a500/1404b0e40 accepts desired state; hardware application is separate.
+    if(self->owner->requested_vibration!=value) {
+        self->owner->requested_vibration=value;self->owner->vibration_pending=true;
+        self->owner->vibration_caller=_ReturnAddress();
+        if(event_thread && !vibration_work_pending) {
+            vibration_work_pending=true;SubmitThreadpoolWork(host().vibration_work);
+        }
     }
-    if(FAILED(hr))return hr;
-    self->owner->vibrating = std::any_of(value.begin(),value.end(),[](float level){return level!=0;});
     return S_OK;
 }
 HRESULT STDMETHODCALLTYPE raw_gamepad_reading(Gamepad* self,RawGamepadReading* out) {
@@ -575,6 +611,7 @@ HRESULT poll_title_input() try {
             }
             connected_devices[index]=device;
         }
+        if(!session_title_input())for(auto* controller:controller_objects)if(controller)controller->stop_vibration();
         connected = current; initialized = true; last_poll = GetTickCount64();
     }
     for (DWORD index = 0; index < XUSER_MAX_COUNT; ++index) {
@@ -588,6 +625,7 @@ HRESULT poll_title_input() try {
     return S_OK;
 } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
 HRESULT start_title_input() {
+    if(FAILED(host().vibration_work_error))return host().vibration_work_error;
     const auto discovery=host().native.start_callbacks();if(FAILED(discovery))return discovery;
     DWORD previous=0;
     if (!event_thread.compare_exchange_strong(previous,GetCurrentThreadId()))
@@ -603,10 +641,12 @@ void stop_title_input() {
     const bool started=event_thread!=0;
     if (input_timer && event_thread == GetCurrentThreadId()) KillTimer(nullptr,input_timer);
     input_timer = 0; event_thread = 0; initialized = false; last_poll = 0;
+    if(started)WaitForThreadpoolWorkCallbacks(host().vibration_work,TRUE);
     added.clear(); removed.clear(); gamepad_added.clear(); gamepad_removed.clear(); pairing_changed.clear();
     std::lock_guard lock(input_mutex);
     for (auto*& controller : controller_objects) { if (controller) { controller->stop_vibration(); release(controller); } controller = nullptr; }
     connected = {};connected_devices={};
+    vibration_work_pending=false;
     if(started)host().native.stop_callbacks();
 }
 

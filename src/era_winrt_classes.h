@@ -52,7 +52,7 @@ bool title_writable_path(const std::wstring& path);
 HRESULT xbox_controller_factory(REFIID iid, void** factory);
 HRESULT xbox_gamepad_factory(REFIID iid, void** factory);
 HRESULT translate_host_gamepad(const GameInputGamepadState& input,_XINPUT_GAMEPAD& output);
-HRESULT prepare_host_rumble(UINT motors,const std::array<float,4>& levels,GameInputRumbleParams& output);
+HRESULT prepare_host_rumble(UINT motors,const std::array<float,4>& levels,GameInputRumbleParams& output,UINT& unavailable);
 HRESULT game_transport_factory(REFIID iid,void** factory);
 struct RawGamepadReading {
     std::uint64_t timestamp = 0; // Monotonic 100 ns units, not wall-clock time.

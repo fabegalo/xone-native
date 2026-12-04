@@ -369,10 +369,10 @@ int main(int argc, char** argv) {
                 std::array<float,4> levels{};
                 if(motor<4)levels[motor]=.25f;else levels={0,.0475166f,0,.0321504f};
                 const auto hr=vibrate(pad.Get(),&levels);
-                std::cout<<"rumble "<<motor<<" HRESULT=0x"<<std::hex<<hr<<std::dec<<'\n';
+                std::cout<<"accepted rumble request "<<motor<<" HRESULT=0x"<<std::hex<<hr<<std::dec<<'\n';
                 if(SUCCEEDED(hr))Sleep(150);
-                check(vibrate(pad.Get(),&off)==S_OK,"physical motors stop after each bounded pulse");
-                check(hr==S_OK,"physical transport accepts the requested motor without adaptation");Sleep(100);
+                check(vibrate(pad.Get(),&off)==S_OK,"motor stop request is accepted after each bounded pulse");
+                check(hr==S_OK,"valid vibration is accepted independently of physical motor count");Sleep(100);
             }
         }
         return failures ? 1:0;
@@ -7798,20 +7798,24 @@ int main(int argc, char** argv) {
                     check(translate_host_gamepad(native,mapped)==E_INVALIDARG && !std::memcmp(&mapped,&saved,sizeof mapped),
                         "invalid GameInput readings preserve the destination");
                 }
-                GameInputRumbleParams rumble{};constexpr UINT all=GameInputRumbleLowFrequency|GameInputRumbleHighFrequency|GameInputRumbleLeftTrigger|GameInputRumbleRightTrigger;
+                GameInputRumbleParams rumble{};UINT unavailable=0;
+                constexpr UINT all=GameInputRumbleLowFrequency|GameInputRumbleHighFrequency|GameInputRumbleLeftTrigger|GameInputRumbleRightTrigger;
                 const std::array<float,4> levels{0.2f,0.0475166f,0.4f,0.0321504f};
-                check(prepare_host_rumble(all,levels,rumble)==S_OK && rumble.lowFrequency==levels[0] && rumble.highFrequency==levels[1] &&
+                check(prepare_host_rumble(all,levels,rumble,unavailable)==S_OK && !unavailable && rumble.lowFrequency==levels[0] && rumble.highFrequency==levels[1] &&
                     rumble.leftTrigger==levels[2] && rumble.rightTrigger==levels[3],"four reported motors retain their independent requested levels");
-                const auto unchanged=rumble;
-                for(UINT missing:{UINT(GameInputRumbleLowFrequency),UINT(GameInputRumbleHighFrequency),UINT(GameInputRumbleLeftTrigger),UINT(GameInputRumbleRightTrigger)})
-                    check(prepare_host_rumble(all&~missing,levels,rumble)==HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) && !std::memcmp(&rumble,&unchanged,sizeof rumble),
-                        "a missing requested motor refuses the entire command without adapting it");
-                check(prepare_host_rumble(GameInputRumbleLowFrequency|GameInputRumbleHighFrequency,{0,0.0475166f,0,0.0321504f},rumble)==HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED),
-                    "the exact FH2 trigger request remains unsupported on a two-motor transport");
-                check(prepare_host_rumble(0,{},rumble)==S_OK && !rumble.lowFrequency && !rumble.highFrequency && !rumble.leftTrigger && !rumble.rightTrigger,
+                for(UINT missing:{UINT(GameInputRumbleLowFrequency),UINT(GameInputRumbleHighFrequency),UINT(GameInputRumbleLeftTrigger),UINT(GameInputRumbleRightTrigger)}) {
+                    const auto hr=prepare_host_rumble(all&~missing,levels,rumble,unavailable);
+                    const std::array<float,4> actual{rumble.lowFrequency,rumble.highFrequency,rumble.leftTrigger,rumble.rightTrigger};
+                    bool exact=true;for(UINT i=0;i<4;++i)exact=exact && actual[i]==((missing&(1u<<i)) ? 0:levels[i]);
+                    check(hr==S_OK && unavailable==missing && exact,"unavailable motors are explicit without redistributing their levels");
+                }
+                check(prepare_host_rumble(GameInputRumbleLowFrequency|GameInputRumbleHighFrequency,{0,0.0475166f,0,0.0321504f},rumble,unavailable)==S_OK &&
+                    unavailable==GameInputRumbleRightTrigger && rumble.highFrequency==0.0475166f && !rumble.rightTrigger,
+                    "the exact FH2 request retains its supported motor and reports the unavailable trigger separately");
+                check(prepare_host_rumble(0,{},rumble,unavailable)==S_OK && !unavailable && !rumble.lowFrequency && !rumble.highFrequency && !rumble.leftTrigger && !rumble.rightTrigger,
                     "zeroing all motors needs no unsupported motor adaptation");
                 for(float invalid:{-1.f,1.01f,std::numeric_limits<float>::infinity(),std::numeric_limits<float>::quiet_NaN()})
-                    check(prepare_host_rumble(all,{0,0,invalid,0},rumble)==E_INVALIDARG,"invalid trigger motor values cannot reach hardware");
+                    check(prepare_host_rumble(all,{0,0,invalid,0},rumble,unavailable)==E_INVALIDARG,"invalid trigger motor values cannot reach hardware");
             }
             const auto previous_input_root = title_storage_root();
             wchar_t input_temp[MAX_PATH]{}; GetTempPathW(MAX_PATH, input_temp);
@@ -7873,11 +7877,15 @@ int main(int argc, char** argv) {
                             check(vibrate(gamepad,nullptr) == E_INVALIDARG && vibrate(gamepad,reinterpret_cast<const std::array<float,4>*>(1)) == E_INVALIDARG,
                                   "vibration validates its four-float x64 ABI input");
                             const HRESULT stopped = vibrate(gamepad,&vibration);
-                            check(stopped == S_OK || stopped == HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED), "zero vibration reaches the real XInput device");
+                            check(stopped == S_OK, "zero vibration is a valid desired-state request");
                             for (float invalid : {-1.f, 1.01f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
                                 vibration[0] = invalid;
                                 check(vibrate(gamepad,&vibration) == E_INVALIDARG, "invalid motor levels cannot reach the physical controller");
                             }
+                            stop_title_input(); // Retained identity stays valid; no hardware work survives registry teardown.
+                            vibration={0,.0475166f,0,.0321504f};
+                            check(vibrate(gamepad,&vibration)==S_OK,"the exact FH2 request is accepted independently of physical availability");
+                            vibration={};check(vibrate(gamepad,&vibration)==S_OK,"a retained controller accepts a later stop request");
                             using ReadObject = HRESULT(STDMETHODCALLTYPE*)(void*, IInspectable**);
                             const auto current_reading = reinterpret_cast<ReadObject>((*reinterpret_cast<void***>(gamepad))[7]);
                             IInspectable* snapshot = nullptr;

@@ -12,6 +12,8 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <GameInput.h>
+#include <xinput.h>
 
 #include <evntprov.h>
 #include <d3dcommon.h>
@@ -7745,6 +7747,34 @@ int main(int argc, char** argv) {
               "host class forwarded to Windows");
         void* missing = &missing;
         {
+            {
+                GameInputGamepadState native{};native.buttons=GameInputGamepadA|GameInputGamepadMenu|GameInputGamepadLeftThumbstick;
+                native.leftTrigger=0.25f;native.rightTrigger=1;native.leftThumbstickX=-1;native.leftThumbstickY=1;
+                XINPUT_GAMEPAD mapped{};
+                check(translate_host_gamepad(native,mapped)==S_OK && mapped.wButtons==(XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_START|XINPUT_GAMEPAD_LEFT_THUMB) &&
+                    mapped.bLeftTrigger==64 && mapped.bRightTrigger==255 && mapped.sThumbLX==-32768 && mapped.sThumbLY==32767,
+                    "GameInput buttons and signed analog endpoints reach the existing input adapter");
+                const auto saved=mapped;
+                for(float invalid:{-1.f,1.01f,std::numeric_limits<float>::quiet_NaN()}) {
+                    native.leftTrigger=invalid;
+                    check(translate_host_gamepad(native,mapped)==E_INVALIDARG && !std::memcmp(&mapped,&saved,sizeof mapped),
+                        "invalid GameInput readings preserve the destination");
+                }
+                GameInputRumbleParams rumble{};constexpr UINT all=GameInputRumbleLowFrequency|GameInputRumbleHighFrequency|GameInputRumbleLeftTrigger|GameInputRumbleRightTrigger;
+                const std::array<float,4> levels{0.2f,0.0475166f,0.4f,0.0321504f};
+                check(prepare_host_rumble(all,levels,rumble)==S_OK && rumble.lowFrequency==levels[0] && rumble.highFrequency==levels[1] &&
+                    rumble.leftTrigger==levels[2] && rumble.rightTrigger==levels[3],"four reported motors retain their independent requested levels");
+                const auto unchanged=rumble;
+                for(UINT missing:{UINT(GameInputRumbleLowFrequency),UINT(GameInputRumbleHighFrequency),UINT(GameInputRumbleLeftTrigger),UINT(GameInputRumbleRightTrigger)})
+                    check(prepare_host_rumble(all&~missing,levels,rumble)==HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) && !std::memcmp(&rumble,&unchanged,sizeof rumble),
+                        "a missing requested motor refuses the entire command without adapting it");
+                check(prepare_host_rumble(GameInputRumbleLowFrequency|GameInputRumbleHighFrequency,{0,0.0475166f,0,0.0321504f},rumble)==HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED),
+                    "the exact FH2 trigger request remains unsupported on a two-motor transport");
+                check(prepare_host_rumble(0,{},rumble)==S_OK && !rumble.lowFrequency && !rumble.highFrequency && !rumble.leftTrigger && !rumble.rightTrigger,
+                    "zeroing all motors needs no unsupported motor adaptation");
+                for(float invalid:{-1.f,1.01f,std::numeric_limits<float>::infinity(),std::numeric_limits<float>::quiet_NaN()})
+                    check(prepare_host_rumble(all,{0,0,invalid,0},rumble)==E_INVALIDARG,"invalid trigger motor values cannot reach hardware");
+            }
             const auto previous_input_root = title_storage_root();
             wchar_t input_temp[MAX_PATH]{}; GetTempPathW(MAX_PATH, input_temp);
             const auto input_root = std::filesystem::path(input_temp) / (L"xone-input-profile-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
@@ -7810,8 +7840,6 @@ int main(int argc, char** argv) {
                                 vibration[0] = invalid;
                                 check(vibrate(gamepad,&vibration) == E_INVALIDARG, "invalid motor levels cannot reach the physical controller");
                             }
-                            vibration = {0,0,1,0};
-                            check(vibrate(gamepad,&vibration) == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED), "trigger motors remain explicit when the host transport cannot execute them");
                             using ReadObject = HRESULT(STDMETHODCALLTYPE*)(void*, IInspectable**);
                             const auto current_reading = reinterpret_cast<ReadObject>((*reinterpret_cast<void***>(gamepad))[7]);
                             IInspectable* snapshot = nullptr;

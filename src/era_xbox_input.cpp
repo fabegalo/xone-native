@@ -11,8 +11,41 @@
 #include <cstdio>
 #include <cmath>
 #include <intrin.h>
+#include <GameInput.h>
+#include <wrl/client.h>
+#include <algorithm>
 
 namespace xboxone::era {
+HRESULT translate_host_gamepad(const GameInputGamepadState& input,XINPUT_GAMEPAD& output) {
+    const float triggers[]{input.leftTrigger,input.rightTrigger};
+    const float axes[]{input.leftThumbstickX,input.leftThumbstickY,input.rightThumbstickX,input.rightThumbstickY};
+    for(float value:triggers)if(!std::isfinite(value) || value<0 || value>1)return E_INVALIDARG;
+    for(float value:axes)if(!std::isfinite(value) || value< -1 || value>1)return E_INVALIDARG;
+    XINPUT_GAMEPAD next{};
+    const std::pair<GameInputGamepadButtons,UINT> buttons[]{
+        {GameInputGamepadMenu,XINPUT_GAMEPAD_START},{GameInputGamepadView,XINPUT_GAMEPAD_BACK},
+        {GameInputGamepadA,XINPUT_GAMEPAD_A},{GameInputGamepadB,XINPUT_GAMEPAD_B},{GameInputGamepadX,XINPUT_GAMEPAD_X},{GameInputGamepadY,XINPUT_GAMEPAD_Y},
+        {GameInputGamepadDPadUp,XINPUT_GAMEPAD_DPAD_UP},{GameInputGamepadDPadDown,XINPUT_GAMEPAD_DPAD_DOWN},
+        {GameInputGamepadDPadLeft,XINPUT_GAMEPAD_DPAD_LEFT},{GameInputGamepadDPadRight,XINPUT_GAMEPAD_DPAD_RIGHT},
+        {GameInputGamepadLeftShoulder,XINPUT_GAMEPAD_LEFT_SHOULDER},{GameInputGamepadRightShoulder,XINPUT_GAMEPAD_RIGHT_SHOULDER},
+        {GameInputGamepadLeftThumbstick,XINPUT_GAMEPAD_LEFT_THUMB},{GameInputGamepadRightThumbstick,XINPUT_GAMEPAD_RIGHT_THUMB}};
+    for(const auto& [native,legacy]:buttons)if(input.buttons&native)next.wButtons|=legacy;
+    const auto axis=[](float value){return SHORT(std::lround(value*(value<0 ? 32768.f:32767.f)));};
+    next.bLeftTrigger=BYTE(std::lround(input.leftTrigger*255.f));next.bRightTrigger=BYTE(std::lround(input.rightTrigger*255.f));
+    next.sThumbLX=axis(input.leftThumbstickX);next.sThumbLY=axis(input.leftThumbstickY);
+    next.sThumbRX=axis(input.rightThumbstickX);next.sThumbRY=axis(input.rightThumbstickY);
+    output=next;return S_OK;
+}
+HRESULT prepare_host_rumble(UINT motors,const std::array<float,4>& levels,GameInputRumbleParams& output) {
+    constexpr UINT bits[]{GameInputRumbleLowFrequency,GameInputRumbleHighFrequency,GameInputRumbleLeftTrigger,GameInputRumbleRightTrigger};
+    UINT requested=0;
+    for(UINT i=0;i<4;++i) {
+        if(!std::isfinite(levels[i]) || levels[i]<0 || levels[i]>1)return E_INVALIDARG;
+        if(levels[i])requested|=bits[i];
+    }
+    if(requested&~motors)return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    output={levels[0],levels[1],levels[2],levels[3]};return S_OK;
+}
 namespace {
 constexpr wchar_t controller_class[] = L"Windows.Xbox.Input.Controller";
 constexpr GUID iid_statics{0x7400624f,0x144b,0x47fc,{0x9f,0x3b,0x1d,0xca,0xfb,0x48,0x28,0x73}};
@@ -30,7 +63,71 @@ bool initialized = false;
 ULONGLONG last_poll = 0; // Connection discovery uses the existing 32-ms timer, not every dispatched message.
 std::array<bool, XUSER_MAX_COUNT> connected{};
 
+struct HostGamepad {
+    std::shared_ptr<void> library; // The device may outlive its slot or the active title.
+    Microsoft::WRL::ComPtr<IGameInputDevice> device;
+};
+std::array<std::shared_ptr<HostGamepad>,XUSER_MAX_COUNT> connected_devices{};
+struct GameInputHost {
+    std::shared_ptr<void> library;
+    Microsoft::WRL::ComPtr<IGameInput> api;
+    GameInputCallbackToken callback=0;
+    std::mutex mutex;
+    std::array<std::shared_ptr<HostGamepad>,XUSER_MAX_COUNT> devices{};
+    std::atomic<HRESULT> discovery_error{S_OK};
+    static void CALLBACK changed(GameInputCallbackToken,void* context,IGameInputDevice* device,UINT64,
+                                GameInputDeviceStatus current,GameInputDeviceStatus) {
+        auto& host=*static_cast<GameInputHost*>(context);
+        try {
+            std::lock_guard lock(host.mutex);
+            const auto existing=std::find_if(host.devices.begin(),host.devices.end(),[&](const auto& pad){return pad && pad->device.Get()==device;});
+            if(!(current&GameInputDeviceConnected)) {if(existing!=host.devices.end())existing->reset();return;}
+            if(existing!=host.devices.end())return;
+            const auto slot=std::find(host.devices.begin(),host.devices.end(),nullptr);if(slot==host.devices.end())return;
+            auto pad=std::make_shared<HostGamepad>();pad->library=host.library;pad->device=device;*slot=std::move(pad);
+        }catch(const std::bad_alloc&){host.discovery_error=E_OUTOFMEMORY;}
+    }
+    GameInputHost() {
+        const auto module=LoadLibraryExW(L"gameinput.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);if(!module)return;
+        library=std::shared_ptr<void>(module,[](void* p){FreeLibrary(static_cast<HMODULE>(p));});
+        const auto create=reinterpret_cast<decltype(&GameInputCreate)>(GetProcAddress(module,"GameInputCreate"));
+        HRESULT hr=create ? create(&api):HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+        if(SUCCEEDED(hr))hr=api->RegisterDeviceCallback(nullptr,GameInputKindGamepad,GameInputDeviceConnected,
+            GameInputBlockingEnumeration,this,changed,&callback);
+        if(FAILED(hr)) {api.Reset();std::fprintf(stderr,"xone-era: GameInput unavailable 0x%08lX; XInput two-motor adapter retained\n",hr);}
+        else std::fputs("xone-era: GameInput device adapter active; rumble requires reported motor capabilities\n",stderr);
+    }
+    ~GameInputHost() {
+        if(api && callback) {
+            api->StopCallback(callback);
+            if(!api->UnregisterCallback(callback,5000000)) {
+                std::fputs("xone-era: GameInput callback did not retire before teardown\n",stderr);
+                RaiseFailFastException(nullptr,nullptr,0);
+            }
+        }
+        devices={};api.Reset();
+    }
+    std::shared_ptr<HostGamepad> pad(DWORD index) {
+        std::lock_guard lock(mutex);return index<devices.size() ? devices[index]:nullptr;
+    }
+    DWORD read(const std::shared_ptr<HostGamepad>& pad,XINPUT_STATE* out,RawGamepadReading* precise=nullptr) const {
+        if(!pad || !(pad->device->GetDeviceStatus()&GameInputDeviceConnected))return ERROR_DEVICE_NOT_CONNECTED;
+        Microsoft::WRL::ComPtr<IGameInputReading> reading;
+        auto hr=api->GetCurrentReading(GameInputKindGamepad,pad->device.Get(),&reading);if(FAILED(hr))return DWORD(hr);
+        GameInputGamepadState state{};if(!reading->GetGamepadState(&state))return ERROR_INVALID_DATA;
+        XINPUT_STATE next{};hr=translate_host_gamepad(state,next.Gamepad);if(FAILED(hr))return DWORD(hr);
+        next.dwPacketNumber=DWORD(reading->GetTimestamp());*out=next;
+        if(precise) {
+            precise->left_trigger=state.leftTrigger;precise->right_trigger=state.rightTrigger;
+            precise->left_x=state.leftThumbstickX;precise->left_y=state.leftThumbstickY;
+            precise->right_x=state.rightThumbstickX;precise->right_y=state.rightThumbstickY;
+        }
+        return ERROR_SUCCESS;
+    }
+};
+
 struct HostInput {
+    GameInputHost native;
     HMODULE module = LoadLibraryExW(L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     decltype(&XInputGetState) get = module ? reinterpret_cast<decltype(get)>(GetProcAddress(module, "XInputGetState")) : nullptr;
     decltype(&XInputSetState) set = module ? reinterpret_cast<decltype(set)>(GetProcAddress(module, "XInputSetState")) : nullptr;
@@ -51,8 +148,10 @@ struct HostInput {
         return DWORD(duration);
     }();
     const ULONGLONG test_start=GetTickCount64();
-    DWORD state(DWORD index, XINPUT_STATE* out) const {
-        const DWORD error = get(index, out);
+    bool available() const {return native.api || get;}
+    DWORD state(DWORD index, XINPUT_STATE* out,const std::shared_ptr<HostGamepad>* retained=nullptr,RawGamepadReading* precise=nullptr) {
+        const DWORD error = native.api ? native.read(retained ? *retained:native.pad(index),out,precise):
+            get ? get(index,out):ERROR_PROC_NOT_FOUND;
         if ((!auto_a && !test_drive) || index) return error;
         if (error == ERROR_DEVICE_NOT_CONNECTED) *out = {};
         else if (error) return error;
@@ -67,6 +166,20 @@ struct HostInput {
         }
         ++out->dwPacketNumber;
         return ERROR_SUCCESS;
+    }
+    HRESULT rumble(DWORD index,const std::shared_ptr<HostGamepad>& pad,const std::array<float,4>& levels) const {
+        const UINT motors=native.api ? (pad ? UINT(pad->device->GetDeviceInfo()->supportedRumbleMotors):0u):
+            UINT(GameInputRumbleLowFrequency|GameInputRumbleHighFrequency);
+        GameInputRumbleParams request{};const auto hr=prepare_host_rumble(motors,levels,request);if(FAILED(hr))return hr;
+        if(native.api) {
+            if(!pad || !(pad->device->GetDeviceStatus()&GameInputDeviceConnected))return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
+            pad->device->SetRumbleState(&request);return S_OK;
+        }
+        if(!set)return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+        XINPUT_VIBRATION value{WORD(std::lround(levels[0]*65535.f)),WORD(std::lround(levels[1]*65535.f))};
+        const auto error=set(index,&value);
+        if(error==ERROR_DEVICE_NOT_CONNECTED && auto_a && !index && !levels[0] && !levels[1])return S_OK;
+        return HRESULT_FROM_WIN32(error);
     }
     ~HostInput() { if (module) FreeLibrary(module); }
 };
@@ -87,13 +200,14 @@ struct Controller;
 struct Gamepad : WinrtObject { Controller* owner = nullptr; };
 struct Controller : WinrtObject {
     std::atomic<ULONG> refs{1}; DWORD index = 0; Gamepad gamepad;
+    std::shared_ptr<HostGamepad> native_device;
     IInspectable* user = nullptr;
     bool vibrating = false;
     void stop_vibration() {
-        if (vibrating && host().set) {
-            XINPUT_VIBRATION off{}; const DWORD error = host().set(index, &off);
-            if (!error || error == ERROR_DEVICE_NOT_CONNECTED) vibrating = false;
-            else std::fprintf(stderr, "xone-era: controller %lu vibration teardown failed Win32 %lu\n", index, error);
+        if (vibrating) {
+            const auto hr=host().rumble(index,native_device,{});
+            if (SUCCEEDED(hr) || hr==HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED)) vibrating = false;
+            else std::fprintf(stderr, "xone-era: controller %lu vibration teardown failed HRESULT 0x%08lX\n", index, hr);
         }
     }
     ~Controller() { stop_vibration(); if (user) user->Release(); }
@@ -131,31 +245,26 @@ HRESULT STDMETHODCALLTYPE gamepad_vibration(Gamepad* self, const std::array<floa
     if (!input || !ReadProcessMemory(GetCurrentProcess(), input, value.data(), sizeof value, &read) || read != sizeof value)
         return E_INVALIDARG;
     for (float level : value) if (!std::isfinite(level) || level < 0 || level > 1) return E_INVALIDARG;
-    // XInput exposes two motors; never pretend that trigger-motor commands were executed.
-    if (value[2] || value[3]) {
-        static std::atomic<UINT> reports{0};
-        if(reports.fetch_add(1)<8)std::fprintf(stderr,
-            "xone-era: gamepad %lu trigger vibration unsupported levels=%g/%g/%g/%g caller=%p\n",
-            self->owner->index,value[0],value[1],value[2],value[3],_ReturnAddress());
-        return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
-    }
-    if (!host().set) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
-    XINPUT_VIBRATION vibration{WORD(std::lround(value[0] * 65535.f)), WORD(std::lround(value[1] * 65535.f))};
     std::lock_guard lock(input_mutex);
     if (!session_title_input()) { self->owner->stop_vibration(); return S_OK; }
-    const DWORD error = host().set(self->owner->index, &vibration);
-    // The unattended test pad (XONE_ERA_AUTO_A) has no motors when no physical pad backs it.
-    if (error == ERROR_DEVICE_NOT_CONNECTED && host().auto_a && !self->owner->index) return S_OK;
-    if (error) return HRESULT_FROM_WIN32(error);
-    self->owner->vibrating = vibration.wLeftMotorSpeed || vibration.wRightMotorSpeed;
+    const auto hr=host().rumble(self->owner->index,self->owner->native_device,value);
+    if (hr==HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)) {
+        static std::atomic<UINT> reports{0};
+        if(reports.fetch_add(1)<8)std::fprintf(stderr,
+            "xone-era: gamepad %lu vibration exceeds device capabilities levels=%g/%g/%g/%g caller=%p\n",
+            self->owner->index,value[0],value[1],value[2],value[3],_ReturnAddress());
+    }
+    if(FAILED(hr))return hr;
+    self->owner->vibrating = std::any_of(value.begin(),value.end(),[](float level){return level!=0;});
     return S_OK;
 }
 HRESULT STDMETHODCALLTYPE raw_gamepad_reading(Gamepad* self,RawGamepadReading* out) {
     if (!out) return E_POINTER;
     *out = {};
-    if (!host().get) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    if (!host().available()) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
     XINPUT_STATE state{};
-    const DWORD error=host().state(self->owner->index,&state);
+    RawGamepadReading precise{};
+    const DWORD error=host().state(self->owner->index,&state,&self->owner->native_device,&precise);
     if (error) return HRESULT_FROM_WIN32(error);
     if (!session_title_input()) {
         state.Gamepad = {};
@@ -176,6 +285,10 @@ HRESULT STDMETHODCALLTYPE raw_gamepad_reading(Gamepad* self,RawGamepadReading* o
     const auto axis=[](SHORT v){return v/(v<0 ? 32768.f : 32767.f);};
     value.left_x=axis(state.Gamepad.sThumbLX); value.left_y=axis(state.Gamepad.sThumbLY);
     value.right_x=axis(state.Gamepad.sThumbRX); value.right_y=axis(state.Gamepad.sThumbRY);
+    if(host().native.api && self->owner->native_device && session_title_input()) {
+        value.left_trigger=precise.left_trigger;value.right_trigger=precise.right_trigger;
+        value.left_x=precise.left_x;value.left_y=precise.left_y;value.right_x=precise.right_x;value.right_y=precise.right_y;
+    }
     *out=value;
     return S_OK;
 }
@@ -236,7 +349,7 @@ HRESULT STDMETHODCALLTYPE gamepad_reading(Gamepad* self, GamepadReading** out) t
     static_cast<WinrtObject&>(*reading) = {table.data(), L"Windows.Xbox.Input.GamepadReading", __uuidof(IInspectable), &reading_query};
     *out = reading.release(); return S_OK;
 } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
-HRESULT make_controller(DWORD index, Controller** out) {
+HRESULT make_controller(DWORD index, Controller** out,const std::shared_ptr<HostGamepad>& device) {
     static const auto table = [] {
         auto t = winrt_vtable();
         t[0] = reinterpret_cast<const void*>(&dynamic_query<Controller>);
@@ -250,6 +363,7 @@ HRESULT make_controller(DWORD index, Controller** out) {
     if (FAILED(hr)) return hr;
     static_cast<WinrtObject&>(*object) = {table.data(), controller_class, iid_controller, &controller_query};
     object->index = index;
+    object->native_device=device;
     static const auto pad_table = [] {
         auto t = winrt_vtable();
         t[0] = reinterpret_cast<const void*>(&dynamic_query<Gamepad>);
@@ -307,7 +421,9 @@ HRESULT STDMETHODCALLTYPE view_many(ControllerView* self, UINT start, UINT capac
 HRESULT STDMETHODCALLTYPE controllers(WinrtObject* self, void** out) try {
     if (!out) return E_POINTER;
     *out = nullptr;
-    if (!host().get) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    if (!host().available()) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    if(!event_thread) {const auto hr=start_title_input();if(FAILED(hr))return hr;}
+    if(event_thread==GetCurrentThreadId()) {const auto hr=poll_title_input();if(FAILED(hr))return hr;}
     static const auto table = [] {
         auto t = winrt_vtable();
         t[0] = reinterpret_cast<const void*>(&dynamic_query<ControllerView>);
@@ -322,12 +438,9 @@ HRESULT STDMETHODCALLTYPE controllers(WinrtObject* self, void** out) try {
     static_cast<WinrtObject&>(*view) = {table.data(), pads ? gamepad_class : controller_class, iid, &view_query};
     std::lock_guard lock(input_mutex);
     for (DWORD index = 0; index < XUSER_MAX_COUNT; ++index) {
-        XINPUT_STATE state{};
-        const DWORD error = host().state(index, &state);
-        if (error == ERROR_DEVICE_NOT_CONNECTED) continue;
-        if (error) return HRESULT_FROM_WIN32(error);
+        if(!connected[index])continue;
         auto*& controller = controller_objects[index];
-        if (!controller) { const HRESULT hr = make_controller(index, &controller); if (FAILED(hr)) return hr; }
+        if (!controller) { const HRESULT hr = make_controller(index, &controller,connected_devices[index]); if (FAILED(hr)) return hr; }
         auto* item = reinterpret_cast<IUnknown*>(pads ? static_cast<WinrtObject*>(&controller->gamepad) : static_cast<WinrtObject*>(controller));
         view->items.push_back(item); item->AddRef();
     }
@@ -336,7 +449,7 @@ HRESULT STDMETHODCALLTYPE controllers(WinrtObject* self, void** out) try {
 HRESULT register_handler(WinrtEvent& event, IUnknown* handler, INT64* token) {
     if (!handler || !token) return E_INVALIDARG;
     *token=0;
-    if (!host().get) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    if (!host().available()) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
     if (!event_thread) {
         const HRESULT hr=start_title_input();if (FAILED(hr)) return hr;
     }
@@ -416,7 +529,8 @@ HRESULT notify(WinrtEvent& event, Controller* controller, bool is_added, bool pa
 
 HRESULT poll_title_input() try {
     if (!event_thread) return S_OK;
-    if (!host().get) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    if (!host().available()) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    if(FAILED(host().native.discovery_error.load()))return host().native.discovery_error.load();
     if (event_thread && event_thread != GetCurrentThreadId()) {
         std::fprintf(stderr,"xone-era: input poll thread %lu differs from owner %lu\n",GetCurrentThreadId(),event_thread.load());
         return RPC_E_WRONG_THREAD;
@@ -424,24 +538,40 @@ HRESULT poll_title_input() try {
     // Reference 1404b18c0 reads an already discovered pad; raw readings below still query live input.
     if (initialized && GetTickCount64() - last_poll < 32) return S_OK;
     std::array<bool, XUSER_MAX_COUNT> current{};
-    std::array<Controller*, XUSER_MAX_COUNT> changed{};
+    std::array<Microsoft::WRL::ComPtr<IUnknown>,XUSER_MAX_COUNT> departed{},arrived{};
     {
         std::lock_guard lock(input_mutex);
         for (DWORD index = 0; index < XUSER_MAX_COUNT; ++index) {
-            XINPUT_STATE state{}; const DWORD error = host().state(index, &state);
-            if (error && error != ERROR_DEVICE_NOT_CONNECTED) return HRESULT_FROM_WIN32(error);
-            current[index] = error == ERROR_SUCCESS;
-            if (initialized && current[index] != connected[index]) {
-                if (!controller_objects[index]) { const HRESULT hr = make_controller(index, &controller_objects[index]); if (FAILED(hr)) return hr; }
-                changed[index] = controller_objects[index];
+            const auto device=host().native.pad(index);
+            if(host().native.api)current[index]=device && (device->device->GetDeviceStatus()&GameInputDeviceConnected);
+            else {
+                XINPUT_STATE state{};const auto error=host().state(index,&state);
+                if(error && error!=ERROR_DEVICE_NOT_CONNECTED)return HRESULT_FROM_WIN32(error);
+                current[index]=error==ERROR_SUCCESS;
             }
+            if(!index && (host().auto_a || host().test_drive))current[index]=true;
+            const bool replacement=connected_devices[index]!=device;
+            if(connected[index] && (!current[index] || replacement)) {
+                if(!controller_objects[index]) {const auto hr=make_controller(index,&controller_objects[index],connected_devices[index]);if(FAILED(hr))return hr;}
+                auto* old=controller_objects[index];
+                if(initialized)departed[index]=reinterpret_cast<IUnknown*>(static_cast<WinrtObject*>(old));
+                old->stop_vibration();release(old);controller_objects[index]=nullptr;
+            }
+            if(initialized && current[index] && (!connected[index] || replacement)) {
+                if(!controller_objects[index]) {const auto hr=make_controller(index,&controller_objects[index],device);if(FAILED(hr))return hr;}
+                arrived[index]=reinterpret_cast<IUnknown*>(static_cast<WinrtObject*>(controller_objects[index]));
+            }
+            connected_devices[index]=device;
         }
         connected = current; initialized = true; last_poll = GetTickCount64();
     }
-    for (DWORD index = 0; index < XUSER_MAX_COUNT; ++index) if (changed[index]) {
-        HRESULT hr = notify(current[index] ? added : removed, changed[index], current[index], false);
-        if (SUCCEEDED(hr)) hr = notify(current[index] ? gamepad_added : gamepad_removed, changed[index], current[index], true);
-        if (FAILED(hr)) return hr;
+    for (DWORD index = 0; index < XUSER_MAX_COUNT; ++index) {
+        for(bool is_added:{false,true}) {
+            auto* controller=reinterpret_cast<Controller*>((is_added ? arrived[index]:departed[index]).Get());if(!controller)continue;
+            auto hr=notify(is_added ? added:removed,controller,is_added,false);
+            if(SUCCEEDED(hr))hr=notify(is_added ? gamepad_added:gamepad_removed,controller,is_added,true);
+            if(FAILED(hr))return hr;
+        }
     }
     return S_OK;
 } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
@@ -462,7 +592,7 @@ void stop_title_input() {
     added.clear(); removed.clear(); gamepad_added.clear(); gamepad_removed.clear(); pairing_changed.clear();
     std::lock_guard lock(input_mutex);
     for (auto*& controller : controller_objects) { if (controller) { controller->stop_vibration(); release(controller); } controller = nullptr; }
-    connected = {};
+    connected = {};connected_devices={};
 }
 
 HRESULT xbox_controller_factory(REFIID iid, void** out) {

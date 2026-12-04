@@ -5640,6 +5640,43 @@ int main(int argc, char** argv) {
                 bool ordinal_matches = false;
                 for (WORD ordinal = 1; ordinal <= 4; ++ordinal) ordinal_matches |= module.find_export({}, ordinal) == reinterpret_cast<void*>(exported);
                 check(exported && ordinal_matches, "module ordinal resolves the same actual export");
+                const auto bridge=reinterpret_cast<void(*)(void(*)(void*),void*)>(module.find_export("era_test_stack_bridge"));
+                check(bridge!=nullptr,"owned module exports a non-tail diagnostic stack bridge");
+                if(bridge) {
+                    struct Captured {void* frames[16]{};std::size_t count=0;} captured;
+                    const auto capture=[](void* opaque) {
+                        auto& output=*static_cast<Captured*>(opaque);
+                        SetLastError(0x7654);
+                        output.count=capture_registered_stack(output.frames,16);
+                        check(GetLastError()==0x7654,"diagnostic unwinding preserves the title's last error");
+                    };
+                    bridge(capture,&captured);
+                    const auto first=reinterpret_cast<std::uintptr_t>(module.base()),last=first+module.size();
+                    const auto host=reinterpret_cast<const BYTE*>(GetModuleHandleW(nullptr));
+                    const auto* host_pe=reinterpret_cast<const IMAGE_NT_HEADERS64*>(host+reinterpret_cast<const IMAGE_DOS_HEADER*>(host)->e_lfanew);
+                    const auto host_first=reinterpret_cast<std::uintptr_t>(host),host_last=host_first+host_pe->OptionalHeader.SizeOfImage;
+                    const auto crossed=[&] {
+                        for(std::size_t i=0;i+1<captured.count;++i) {
+                            const auto pc=reinterpret_cast<std::uintptr_t>(captured.frames[i]);
+                            const auto next=reinterpret_cast<std::uintptr_t>(captured.frames[i+1]);
+                            if(pc>=first && pc<last && next>=host_first && next<host_last)return true;
+                        }
+                        return false;
+                    };
+                    check(crossed(),"failure stack unwinds through a dynamically registered ERA image into its host caller");
+                    const auto* nt=reinterpret_cast<const IMAGE_NT_HEADERS64*>(module.base()+reinterpret_cast<const IMAGE_DOS_HEADER*>(module.base())->e_lfanew);
+                    const auto& directory=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+                    const auto table=reinterpret_cast<PRUNTIME_FUNCTION>(module.base()+directory.VirtualAddress);
+                    check(RtlDeleteFunctionTable(table)!=FALSE,"negative stack control unregisters only the owned fixture table");
+                    captured={};bridge(capture,&captured);
+                    check(!crossed(),"without registered unwind metadata the mapped frame cannot be attributed to its real host caller");
+                    check(RtlAddFunctionTable(table,directory.Size/sizeof(RUNTIME_FUNCTION),first)!=FALSE,
+                        "negative stack control restores the owned fixture unwind registration");
+                    struct {void* frames[2]{};UINT64 guard=0x123456789abcdef0;} limited;
+                    check(capture_registered_stack(limited.frames,2)==2 && limited.guard==0x123456789abcdef0 &&
+                        !capture_registered_stack(nullptr,16) && !capture_registered_stack(limited.frames,0),
+                        "failure stack capture respects capacity, null output and zero capacity");
+                }
                 if (exported && receipt) {
                     check(exported() == GetCurrentProcessId(), "mapping did not execute DLL initialization");
                     check(module.attach_module() && module.attach_module(), "module attach is explicit and idempotent");

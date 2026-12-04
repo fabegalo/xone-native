@@ -12,6 +12,30 @@
 #include <utility>
 
 namespace xboxone::era {
+std::size_t capture_registered_stack(void** frames,std::size_t capacity) {
+    if(!frames || !capacity)return 0;
+    const DWORD error=GetLastError();
+    const auto* stack=reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    const auto limit=reinterpret_cast<DWORD64>(stack->StackLimit),base=reinterpret_cast<DWORD64>(stack->StackBase);
+    CONTEXT context{};RtlCaptureContext(&context);
+    std::size_t count=0;
+    __try {
+        while(count<capacity && count<32 && context.Rip && context.Rsp>=limit && context.Rsp<=base-sizeof(DWORD64)) {
+            frames[count++]=reinterpret_cast<void*>(context.Rip);
+            const auto previous=context.Rsp;
+            DWORD64 image_base=0;
+            const auto function=RtlLookupFunctionEntry(context.Rip,&image_base,nullptr);
+            if(function) {
+                void* handler=nullptr;DWORD64 establisher=0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER,image_base,context.Rip,function,&context,&handler,&establisher,nullptr);
+            } else {
+                context.Rip=*reinterpret_cast<const DWORD64*>(context.Rsp);context.Rsp+=sizeof(DWORD64);
+            }
+            if(context.Rsp<=previous)break;
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {}
+    SetLastError(error);return count;
+}
 namespace {
 
 HRESULT WINAPI title_CoCreateInstance(REFCLSID clsid, IUnknown* outer, DWORD context, REFIID iid, void** out) {
@@ -75,19 +99,23 @@ void fatal_note(const char* text) {
 
 template<bool Modern>
 [[noreturn]] void __cdecl era_raise_com_exception(HRESULT hr) {
+    const DWORD caller_error=GetLastError();
     static std::atomic<UINT> reports{0};
     if (reports.fetch_add(1)<8) {
-        char line[96];
-        wsprintfA(line,"xone-era: C++/CX %u raise COMException HRESULT 0x%08lX\n",Modern ? 140 : 110,hr);
+        char line[160];
+        wsprintfA(line,"xone-era: C++/CX %u raise COMException HRESULT 0x%08lX thread=%lu\n",Modern ? 140 : 110,hr,GetCurrentThreadId());
         fatal_note(line);
         void* frames[12]{};
-        const auto count=CaptureStackBackTrace(0,12,frames,nullptr);
-        for(USHORT i=0;i<count;++i) {
-            std::snprintf(line,sizeof line,"xone-era: COMException stack[%u]=%p\n",i,frames[i]);fatal_note(line);
+        const auto count=capture_registered_stack(frames,12);
+        for(std::size_t i=0;i<count;++i) {
+            DWORD64 base=0;RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(frames[i]),&base,nullptr);
+            std::snprintf(line,sizeof line,"xone-era: COMException stack[%zu]=%p image=%p rva=0x%llX\n",
+                i,frames[i],reinterpret_cast<void*>(base),base ? reinterpret_cast<DWORD64>(frames[i])-base:0);fatal_note(line);
         }
     }
     const auto module=GetModuleHandleW(Modern ? L"vccorlib140.dll" : L"vccorlib110.dll");
     const auto raise=reinterpret_cast<void(__cdecl*)(HRESULT)>(GetProcAddress(module,"?__abi_WinRTraiseCOMException@@YAXJ@Z"));
+    SetLastError(caller_error);
     raise(hr); // Preserve the matching host runtime's real exception and unwind.
     __assume(0);
 }

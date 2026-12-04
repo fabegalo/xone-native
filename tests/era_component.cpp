@@ -15,6 +15,10 @@ extern "C" __declspec(dllexport) unsigned long long era_test_module_export() {
     return (static_cast<unsigned long long>(attaches) << 32) | GetCurrentProcessId();
 }
 extern "C" __declspec(dllexport) void era_test_module_receipt(ULONG* receipt) { detach_receipt = receipt; }
+extern "C" __declspec(dllexport) __declspec(noinline) void era_test_stack_bridge(void(*capture)(void*),void* state) {
+    capture(state);
+    Sleep(0); // Keep a real, non-tail frame in the loader-registered image.
+}
 extern "C" BOOL WINAPI era_test_dll_main(HINSTANCE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) { ++attaches; Sleep(0); }
     if (reason == DLL_PROCESS_DETACH && detach_receipt) ++*detach_receipt;

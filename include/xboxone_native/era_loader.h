@@ -30,6 +30,9 @@ struct ImportRequest {
 // implementation exists. A nullptr is reported, never replaced by a stub.
 using Resolver = std::function<void*(const ImportRequest&)>;
 
+// Bounded failure diagnostics, including loader-registered AMD64 unwind tables (at most 32 frames).
+std::size_t capture_registered_stack(void** frames,std::size_t capacity);
+
 struct LoadResult {
     std::vector<std::string> errors;
     std::vector<ImportRequest> unresolved;

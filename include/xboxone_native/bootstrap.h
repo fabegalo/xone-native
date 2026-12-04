@@ -29,7 +29,7 @@ struct Artifact {
 struct ImportBinding {
     std::string requester;
     std::string library;
-    // "host:kernel32" or "artifact:<exact manifest id>". Never auto-selected by name.
+    // "host:kernel32", audited "host:system32", or "artifact:<exact manifest id>". Never auto-selected.
     std::string provider;
     std::string evidence; // Audited compatibility decision, not inferred from a DLL name.
 };

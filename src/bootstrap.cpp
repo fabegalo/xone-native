@@ -82,6 +82,42 @@ bool host_symbol(const std::string& symbol) {
 #endif
 }
 
+// Alpha 8422 uses the desktop AMD64 contracts below. Presence alone never authorizes other imports.
+bool system32_contract(const std::string& library, const std::string& symbol) {
+    static const std::map<std::string, std::set<std::string>> contracts{
+        {"api-ms-win-core-errorhandling-l1-1-1.dll", {"RaiseException", "SetUnhandledExceptionFilter", "UnhandledExceptionFilter"}},
+        {"api-ms-win-core-libraryloader-l1-1-1.dll", {"GetModuleHandleW"}},
+        {"api-ms-win-core-processthreads-l1-1-1.dll", {"GetCurrentProcess", "GetCurrentProcessId", "GetCurrentThreadId", "TerminateProcess"}},
+        {"api-ms-win-core-profile-l1-1-0.dll", {"QueryPerformanceCounter"}},
+        {"api-ms-win-core-rtlsupport-l1-2-0.dll", {"RtlCaptureContext", "RtlLookupFunctionEntry", "RtlVirtualUnwind"}},
+        {"api-ms-win-core-synch-l1-2-0.dll", {"Sleep"}},
+        {"api-ms-win-core-sysinfo-l1-2-0.dll", {"GetSystemTimeAsFileTime", "GetTickCount"}},
+        {"api-ms-win-core-winrt-l1-1-0.dll", {"RoActivateInstance", "RoInitialize", "RoUninitialize"}},
+        {"api-ms-win-core-winrt-string-l1-1-0.dll", {"WindowsCreateStringReference"}},
+        {"msvcrt.dll", {"??0exception@@QEAA@AEBQEBD@Z", "??0exception@@QEAA@AEBQEBDH@Z", "??0exception@@QEAA@AEBV0@@Z",
+            "??1exception@@UEAA@XZ", "??1type_info@@UEAA@XZ", "??3@YAXPEAX@Z", "?terminate@@YAXXZ", "?what@exception@@UEBAPEBDXZ",
+            "_CxxThrowException", "_XcptFilter", "__C_specific_handler", "__CxxFrameHandler3", "__dllonexit", "__set_app_type",
+            "__setusermatherr", "__wgetmainargs", "_amsg_exit", "_callnewh", "_cexit", "_commode", "_exit", "_fmode",
+            "_initterm", "_iob", "_lock", "_onexit", "_unlock", "exit", "fprintf", "malloc", "memcpy", "memmove", "printf", "wprintf"}}
+    };
+    const auto found = contracts.find(library);
+    return found != contracts.end() && found->second.contains(symbol);
+}
+
+bool system32_symbol(const std::string& library, const std::string& symbol) {
+#ifdef _WIN32
+    const std::wstring name(library.begin(), library.end()); // Only fixed ASCII contract names reach this call.
+    const auto module = LoadLibraryExW(name.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) return false;
+    const bool available = GetProcAddress(module, symbol.c_str()) != nullptr;
+    FreeLibrary(module);
+    return available;
+#else
+    (void)library; (void)symbol;
+    return false;
+#endif
+}
+
 #ifdef _WIN32
 struct Handle {
     HANDLE value = nullptr;
@@ -370,6 +406,17 @@ bool Session::prepare(const Profile& profile) {
                     d.status = "host_symbol_missing";
                     block(report_, "host_symbol_missing", subject, "export unavailable or ordinal contract unaudited");
                 }
+            } else if (b.provider == "host:system32") {
+                if (!system32_contract(key.second, symbol) || by_ordinal) {
+                    d.status = "host_contract_unaudited";
+                    block(report_, "host_contract_unaudited", subject, "symbol is outside the explicit desktop AMD64 contract");
+                } else if (!native_host()) {
+                    d.status = "host_unavailable";
+                    block(report_, "native_backend_unavailable", subject, "requires native Windows AMD64");
+                } else if (!system32_symbol(key.second, symbol)) {
+                    d.status = "host_symbol_missing";
+                    block(report_, "host_symbol_missing", subject, "export unavailable in the System32 provider");
+                } else d.status = "host_exports_verified";
             } else if (b.provider.starts_with("artifact:")) {
                 const auto provider = b.provider.substr(9);
                 const auto target = artifacts.find(provider);

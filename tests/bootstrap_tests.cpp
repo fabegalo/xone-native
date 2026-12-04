@@ -100,6 +100,36 @@ void structural() {
         check(s.report().process_id == 0, "rejection did not launch input");
     };
     auto p = base;
+    {
+        auto contract = bytes;
+        std::fill(contract.begin() + 0x280, contract.begin() + 0x2e0, 0);
+        const std::string library = "msvcrt.dll", symbol = "memcpy";
+        std::copy(library.begin(), library.end(), contract.begin() + 0x280);
+        std::copy(symbol.begin(), symbol.end(), contract.begin() + 0x2a2);
+        write(path, contract);
+        auto audited = profile(path);
+        audited.imports[0] = {"entry", library, "host:system32", "audited desktop AMD64 CRT memcpy ABI"};
+        Session crt;
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+        check(crt.prepare(audited), "explicit System32 CRT contract prepares without executing input");
+        check(crt.report().dependencies.size() == 1 && crt.report().dependencies[0].status == "host_exports_verified",
+              "System32 provider verifies the audited export");
+#else
+        check(!crt.prepare(audited) && has(crt, "native_backend_unavailable"), "System32 contract requires native Windows AMD64");
+#endif
+        const std::string unaudited = "strlen"; // Real export, deliberately outside this contract.
+        std::copy(unaudited.begin(), unaudited.end(), contract.begin() + 0x2a2);
+        write(path, contract);
+        audited.artifacts[0].sha256 = audited.source_sha256 = hash(path);
+        reject(audited, "host_contract_unaudited");
+        put(contract, 0x260, 0x8000000000000001ULL, 8); write(path, contract);
+        audited.artifacts[0].sha256 = audited.source_sha256 = hash(path);
+        reject(audited, "host_contract_unaudited");
+        write(path, bytes);
+        p.imports[0].provider = "host:system32";
+        reject(p, "host_contract_unaudited"); // No implicit kernel32 or arbitrary module expansion.
+        p = base;
+    }
     p.artifacts[0].version = "other-version"; reject(p, "version_mismatch");
     p = base; p.artifacts[0].sha256 = std::string(64, '0'); reject(p, "hash_mismatch");
     p = base; p.artifacts[0].provenance.clear(); reject(p, "missing_provenance");

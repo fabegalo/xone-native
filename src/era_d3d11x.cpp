@@ -8048,6 +8048,14 @@ HRESULT WINAPI D3D11CreateDevice(void* adapter, D3D_DRIVER_TYPE type, HMODULE so
     device->d3d12 = d3d12;
     device->queue = queue;
     device->level = level;
+    Microsoft::WRL::ComPtr<ID3D12Fence> retirement;
+    hr=d3d12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&retirement));
+    Microsoft::WRL::Wrappers::Event retired(SUCCEEDED(hr) ? CreateEventW(nullptr,FALSE,FALSE,nullptr) : nullptr);
+    if(FAILED(hr) || !retired.IsValid()) {
+        if(SUCCEEDED(hr))hr=HRESULT_FROM_WIN32(GetLastError());
+        device_release(device);return hr;
+    }
+    device->retirement=retirement.Detach();device->retired=retired.Detach();
     if (context_out) {
         auto* context = new (std::nothrow) Context;
         if (!context) { device_release(device); return E_OUTOFMEMORY; }
@@ -8101,16 +8109,6 @@ HRESULT WINAPI D3D11XCreateDeviceX(const CreateParameters* parameters, void** de
     }
     auto* device = static_cast<Device*>(raw_device);
     auto* context = static_cast<Context*>(raw_context);
-    ID3D12Fence* fence = nullptr;
-    hr = device->d3d12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
-    HANDLE completed = SUCCEEDED(hr) ? CreateEventW(nullptr, FALSE, FALSE, nullptr) : nullptr;
-    if (SUCCEEDED(hr) && !completed) hr = HRESULT_FROM_WIN32(GetLastError());
-    if (FAILED(hr)) {
-        if (fence) fence->Release();
-        context_release(context);
-        device_release(device);
-        return hr;
-    }
     device->legacy = true;
     device->creation_flags = p.flags;
     device->vtable = legacy_device_vtable().data();
@@ -8118,8 +8116,6 @@ HRESULT WINAPI D3D11XCreateDeviceX(const CreateParameters* parameters, void** de
     device->refcount = 0;
     device->legacy_dependents = 1;
     device->immediate = context;
-    device->retirement = fence;
-    device->retired = completed;
     context->flags = context->refcount;
     context->refcount = 0;
     initialize_legacy_context(context);

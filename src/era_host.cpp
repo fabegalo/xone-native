@@ -8,6 +8,7 @@
 
 #include <string_view>
 #include <atomic>
+#include <cstdio>
 #include <utility>
 
 namespace xboxone::era {
@@ -79,6 +80,11 @@ template<bool Modern>
         char line[96];
         wsprintfA(line,"xone-era: C++/CX %u raise COMException HRESULT 0x%08lX\n",Modern ? 140 : 110,hr);
         fatal_note(line);
+        void* frames[12]{};
+        const auto count=CaptureStackBackTrace(0,12,frames,nullptr);
+        for(USHORT i=0;i<count;++i) {
+            std::snprintf(line,sizeof line,"xone-era: COMException stack[%u]=%p\n",i,frames[i]);fatal_note(line);
+        }
     }
     const auto module=GetModuleHandleW(Modern ? L"vccorlib140.dll" : L"vccorlib110.dll");
     const auto raise=reinterpret_cast<void(__cdecl*)(HRESULT)>(GetProcAddress(module,"?__abi_WinRTraiseCOMException@@YAXJ@Z"));

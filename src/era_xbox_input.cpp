@@ -10,6 +10,7 @@
 #include <new>
 #include <cstdio>
 #include <cmath>
+#include <intrin.h>
 
 namespace xboxone::era {
 namespace {
@@ -131,7 +132,13 @@ HRESULT STDMETHODCALLTYPE gamepad_vibration(Gamepad* self, const std::array<floa
         return E_INVALIDARG;
     for (float level : value) if (!std::isfinite(level) || level < 0 || level > 1) return E_INVALIDARG;
     // XInput exposes two motors; never pretend that trigger-motor commands were executed.
-    if (value[2] || value[3]) return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    if (value[2] || value[3]) {
+        static std::atomic<UINT> reports{0};
+        if(reports.fetch_add(1)<8)std::fprintf(stderr,
+            "xone-era: gamepad %lu trigger vibration unsupported levels=%g/%g/%g/%g caller=%p\n",
+            self->owner->index,value[0],value[1],value[2],value[3],_ReturnAddress());
+        return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    }
     if (!host().set) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
     XINPUT_VIBRATION vibration{WORD(std::lround(value[0] * 65535.f)), WORD(std::lround(value[1] * 65535.f))};
     std::lock_guard lock(input_mutex);

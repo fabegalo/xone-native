@@ -1688,7 +1688,7 @@ bool esram_resident(const TitleGpuResource& buffer) {
 HRESULT first_resident_mip(const TitleGpuResource& texture,UINT& first_mip) {
     std::lock_guard lock(memory_mutex);
     auto* backing=gpu_backing(texture);auto* window=gpu_window(texture,backing);
-    if(!window || backing->retiring || !window->texture.context)return E_INVALIDARG;
+    if(!window || !window->texture.context)return E_INVALIDARG;
     if(window->resident_generation==backing->residency_generation) {first_mip=window->resident_mip;return S_OK;}
     const auto remember=[&](HRESULT hr) {
         if(hr==S_OK){window->resident_mip=first_mip;window->resident_generation=backing->residency_generation;}
@@ -2274,7 +2274,7 @@ void supersede_older_esram_images(GpuWindow& window) {
 
 HRESULT realize_title_gpu_buffer(TitleGpuResource& buffer) {
     std::lock_guard lock(memory_mutex);auto* backing=gpu_backing(buffer);auto* window=gpu_window(buffer,backing);
-    if(!window || window->texture.context || backing->retiring)return E_INVALIDARG;
+    if(!window || window->texture.context)return E_INVALIDARG;
     if(buffer.resource)return S_OK;
     Microsoft::WRL::ComPtr<ID3D12Device> device;
     auto hr=backing->device.As(&device);if(FAILED(hr))return hr;
@@ -2308,11 +2308,7 @@ static HRESULT claim_gpu_window(TitleGpuResource& buffer, ID3D12GraphicsCommandL
         const auto retired=wait_gpu_window(*window);if(FAILED(retired))return retired;
     }
     TMPCL.mark(2);
-    if (backing->retiring) {
-        std::fprintf(stderr,"xone-era: GPU claim retiring backing allocation=%p offset=0x%llX bytes=0x%zX pins=%u\n",
-            buffer.allocation,buffer.canonical_offset,buffer.size,backing->gpu_pins);
-        return E_INVALIDARG;
-    }
+    // XMemFree rejects new bindings; an already pinned resource retains ownership until its release.
     HRESULT hr=S_OK;
     if(window->list.Get()!=list) {
         Microsoft::WRL::ComPtr<IUnknown> device;
@@ -2414,7 +2410,7 @@ HRESULT copy_title_gpu_batch_input(TitleGpuResource& resource,std::size_t offset
     if(offset>resource.size || bytes>resource.size-offset)return E_INVALIDARG;
     {
         std::lock_guard lock(memory_mutex);auto* backing=gpu_backing(resource);auto* window=gpu_window(resource,backing);
-        if(!window || backing->retiring)return E_INVALIDARG;
+        if(!window)return E_INVALIDARG;
         if(window->texture.context || window->cpu)return S_FALSE;
         if(window->active) {
             if(window->active!=&resource || window->active_thread!=GetCurrentThreadId() ||
@@ -3834,7 +3830,7 @@ static HRESULT map_title_gpu_resource_impl(TitleGpuResource& buffer,void** addre
         const auto attempt=[&]() -> HRESULT {
             auto* backing = gpu_backing(buffer);
             auto* window = gpu_window(buffer, backing);
-            if (!window || backing->retiring) return E_INVALIDARG;
+            if (!window) return E_INVALIDARG;
             const bool current_texture_read=!write && window->tracked && window->read_only && !window->pending_cpu && !window->completing;
             if(!current_texture_read && (window->texture.context || !window->read_only || !window->upload_snapshot)) {
                 const auto retired=wait_gpu_window(*window,wait);if(FAILED(retired))return retired;
@@ -3915,7 +3911,7 @@ HRESULT set_title_gpu_clear(TitleGpuResource& resource,UINT aspects,UINT32 depth
     drain_current_gpu_batch();
     std::lock_guard lock(memory_mutex);
     auto* backing=gpu_backing(resource);auto* window=gpu_window(resource,backing);
-    if(!window || !window->texture.context || backing->retiring ||
+    if(!window || !window->texture.context ||
         !(window->resource->GetDesc().Flags&D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) return E_INVALIDARG;
     if(window->active) return E_PENDING;
     if(window->cpu) return HRESULT_FROM_WIN32(ERROR_BUSY);

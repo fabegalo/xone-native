@@ -2639,8 +2639,14 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         check(context->publications==1 && use(true) && context->uploads==2,"a CPU write still re-uploads depth for a bypassing read");
         check(use(false) && context->uploads==3,
             "an image decoded for a bypassing read is re-decoded through the depth block before depth use");
-        if(FAILED(release_title_gpu_resource(texture,fence.Get(),value-1)))return 1;
         release(canonical,attributes);
+        TitleGpuResource refused;
+        check(FAILED(acquire_title_gpu_texture(canonical,depth,device.Get(),refused)),
+            "XMemFree refuses new texture bindings while a recorded owner retains the allocation");
+        check(use(false),"an existing texture owner still executes after XMemFree requested retirement");
+        if(FAILED(release_title_gpu_resource(texture,fence.Get(),value-1)))return 1;
+        MEMORY_BASIC_INFORMATION retired{};VirtualQuery(canonical,&retired,sizeof retired);
+        check(retired.State==MEM_FREE,"last retained texture owner completes the deferred XMemFree exactly once");
     }
     {
         // CreateTexture1D (reference 1401cb030) keeps a native TEXTURE1D resident through the same

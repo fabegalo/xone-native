@@ -1144,6 +1144,19 @@ HRESULT prepare_title_cpu_access(const void* address,std::size_t bytes,bool writ
     drain_current_gpu_batch();
     return cpu_memory_access(address,bytes,write);
 }
+HRESULT copy_title_cpu_memory(void* destination,const void* source,std::size_t bytes) {
+    if(!bytes)return S_OK;
+    if(!destination || !source || bytes>UINTPTR_MAX-reinterpret_cast<std::uintptr_t>(destination) ||
+        bytes>UINTPTR_MAX-reinterpret_cast<std::uintptr_t>(source))return E_INVALIDARG;
+    const auto error=GetLastError();HRESULT hr=S_OK;
+    __try {
+        // User-mode faults enter the existing GPU/page-watch ownership handlers even if a recorder rearmed the page.
+        std::memmove(destination,source,bytes);
+    } __except(GetExceptionCode()==EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER:EXCEPTION_CONTINUE_SEARCH) {
+        hr=E_INVALIDARG;
+    }
+    SetLastError(error);return hr;
+}
 void set_title_gpu_batch_drain(void(*drain)(void*),void* context) {batch_drain=drain;batch_context=context;}
 
 HRESULT map_title_esram(UINT flags, void* address, UINT pages, const UINT* page_list) {

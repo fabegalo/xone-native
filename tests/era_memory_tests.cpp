@@ -1228,6 +1228,24 @@ int main(int argc, char** argv) {
             return exact && (expected_upload==UINT64_MAX || uploaded==expected_upload);
         };
         if(!read(left,0x31,bytes) || !read(right,0x31,bytes)){check(false,"buffer size matrix initializes both GPU snapshots");return 1;}
+        if(bytes==4096) {
+            std::array<BYTE,640> initial;initial.fill(0x31);
+            check(prepare_title_cpu_access(first,initial.size(),true)==S_OK,"buffer initialization first prepares its destination");
+            TitleGpuBufferToken rearmed;UINT captured=0;
+            check(copy_title_gpu_batch_input(left,2304,sizeof captured,&captured,&rearmed)==S_OK && rearmed.unchanged(),
+                "another recorder can legally rearm a shared page after CPU preparation");
+            MEMORY_BASIC_INFORMATION after{};
+            check(VirtualQuery(first,&after,sizeof after) && after.Protect==PAGE_READONLY,"the rearmed snapshot protects the pending initialization destination");
+            SetLastError(0x1456);
+            const auto copied=copy_title_cpu_memory(first,initial.data(),initial.size());
+            check(copied==S_OK && GetLastError()==0x1456 && !rearmed.unchanged() &&
+                !std::memcmp(first,initial.data(),initial.size()) && first[640]==0x31,
+                "CPU initialization survives page rearming, invalidates the snapshot and preserves neighboring bytes");
+            check(copy_title_cpu_memory(first,reinterpret_cast<void*>(1),16)==E_INVALIDARG &&
+                copy_title_cpu_memory(reinterpret_cast<void*>(1),initial.data(),16)==E_INVALIDARG &&
+                copy_title_cpu_memory(nullptr,nullptr,0)==S_OK,"CPU copy rejects invalid addresses and accepts an empty range");
+            if(!read(left,0x31,UINT64_MAX) || !read(right,0x31,UINT64_MAX))return 1;
+        }
         MEMORY_BASIC_INFORMATION protection{};
         check(VirtualQuery(shared,&protection,sizeof protection) && protection.Protect==PAGE_READONLY,
             "overlapping buffer inputs actually arm write tracking on their shared physical page");
@@ -3561,8 +3579,8 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             CloseHandle(prior_read);
             if(!prior_done || complete_title_gpu_resource(esram_tex,fence.Get(),tf+1)!=S_OK)return 1;
             // Reading the newly mapped alias must fault through VEH, flush esram_tex, and observe 0xcd.
-            const BYTE observed=esram_b[0];
-            check(observed==0xcd && !noaccess(esram_a),
+            BYTE observed=0;
+            check(copy_title_cpu_memory(&observed,esram_b,1)==S_OK && observed==0xcd && !noaccess(esram_a),
                 "CPU read on newly mapped ESRAM alias traps via VEH and observes GPU-written pixels");
             esram_b[0]=0x7a;
             const auto uploads=tex_fix.uploads;

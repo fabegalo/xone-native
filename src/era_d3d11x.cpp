@@ -2097,9 +2097,20 @@ HRESULT create_buffer(Device* self, const LegacyBufferDesc* input, const D3D11_S
     if (!self->legacy && !modern_display_abi_bound) return DXGI_ERROR_UNSUPPORTED;
     LegacyBufferDesc desc{};
     D3D11_SUBRESOURCE_DATA data{};
-    SIZE_T read = 0;
+    const auto rejected=[&](const char* stage,HRESULT hr,const void* destination=nullptr) {
+        const auto error=GetLastError();static std::atomic<UINT> reports{0};
+        if(reports.fetch_add(1)<16) {
+            MEMORY_BASIC_INFORMATION source{},target{},metadata{};
+            if(data.pSysMem)VirtualQuery(data.pSysMem,&source,sizeof source);
+            if(destination)VirtualQuery(destination,&target,sizeof target);
+            if(initial)VirtualQuery(initial,&metadata,sizeof metadata);
+            std::fprintf(stderr,"xone-era: buffer rejection stage=%s hr=0x%08lX last_win32=%lu bytes=%u source=%p source_protect=0x%lX target=%p target_protect=0x%lX initial=%p initial_protect=0x%lX thread=%lu\n",
+                stage,hr,error,desc.standard.ByteWidth,data.pSysMem,source.Protect,destination,target.Protect,initial,metadata.Protect,GetCurrentThreadId());
+        }
+        SetLastError(error);return hr;
+    };
     const SIZE_T descriptor_bytes = self->legacy ? sizeof desc : sizeof desc.standard;
-    if (!input || !ReadProcessMemory(GetCurrentProcess(), input, &desc, descriptor_bytes, &read) || read != descriptor_bytes) return E_INVALIDARG;
+    if (!input || FAILED(copy_title_cpu_memory(&desc,input,descriptor_bytes))) return rejected("descriptor",E_INVALIDARG);
     const auto& d = desc.standard;
     if (!d.ByteWidth || static_cast<UINT>(d.Usage) > D3D11_USAGE_STAGING) return E_INVALIDARG;
     const bool structured = (d.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) != 0;
@@ -2133,8 +2144,8 @@ HRESULT create_buffer(Device* self, const LegacyBufferDesc* input, const D3D11_S
     }
     if ((d.BindFlags & D3D11_BIND_CONSTANT_BUFFER) && (d.BindFlags != D3D11_BIND_CONSTANT_BUFFER || (d.ByteWidth & 15) || d.ByteWidth > 65536))
         return E_INVALIDARG;
-    if (initial && (!ReadProcessMemory(GetCurrentProcess(), initial, &data, sizeof data, &read) || read != sizeof data || !data.pSysMem))
-        return E_INVALIDARG;
+    if (initial && (FAILED(copy_title_cpu_memory(&data,initial,sizeof data)) || !data.pSysMem))
+        return rejected("initial-descriptor",E_INVALIDARG);
     if (d.Usage == D3D11_USAGE_IMMUTABLE && !initial && !placement) return E_INVALIDARG;
     if (!out) return S_FALSE;
     try {
@@ -2158,14 +2169,15 @@ HRESULT create_buffer(Device* self, const LegacyBufferDesc* input, const D3D11_S
             buffer->allocation_owner=own_graphics_allocation(buffer->allocation_start,buffer_graphics_attributes);
         }
         if (initial) {
-            hr=prepare_title_cpu_access(data.pSysMem,d.ByteWidth,false);if(FAILED(hr))return hr;
-            hr=prepare_title_cpu_access(buffer->allocation_start,d.ByteWidth,true);if(FAILED(hr))return hr;
-            if(!ReadProcessMemory(GetCurrentProcess(),data.pSysMem,buffer->allocation_start,d.ByteWidth,&read) || read!=d.ByteWidth)return E_INVALIDARG;
+            hr=prepare_title_cpu_access(data.pSysMem,d.ByteWidth,false);if(FAILED(hr))return rejected("prepare-source",hr,buffer->allocation_start);
+            hr=prepare_title_cpu_access(buffer->allocation_start,d.ByteWidth,true);if(FAILED(hr))return rejected("prepare-target",hr,buffer->allocation_start);
+            hr=copy_title_cpu_memory(buffer->allocation_start,data.pSysMem,d.ByteWidth);
+            if(FAILED(hr))return rejected("initial-copy",hr,buffer->allocation_start);
         }
         hr = acquire_title_gpu_buffer(buffer->allocation_start, d.ByteWidth, self->d3d12, buffer->gpu,
             d.BindFlags & D3D11_BIND_UNORDERED_ACCESS ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE, true,
             placement && d.BindFlags==D3D11_BIND_CONSTANT_BUFFER);
-        if (FAILED(hr)) return hr;
+        if (FAILED(hr)) return rejected("native-binding",hr,buffer->allocation_start);
         buffer->gpu.allocation_owner=buffer->allocation_owner;
         const UINT64 address = reinterpret_cast<std::uintptr_t>(buffer->allocation_start);
         if (address > 0xffffffffffull) return DXGI_ERROR_UNSUPPORTED;
@@ -2188,7 +2200,7 @@ HRESULT STDMETHODCALLTYPE device_create_buffer(Device* self,const LegacyBufferDe
     if(FAILED(hr) && failures.fetch_add(1)<32) {
         LegacyBufferDesc desc{};SIZE_T read=0;
         if(input && ReadProcessMemory(GetCurrentProcess(),input,&desc,sizeof desc,&read) && read==sizeof desc)
-            std::fprintf(stderr,"xone-era: CreateBuffer failed 0x%08lX bytes=%u usage=%u bind=0x%X cpu=0x%X misc=0x%X stride=%u extension=0x%llX\n",hr,desc.standard.ByteWidth,desc.standard.Usage,desc.standard.BindFlags,desc.standard.CPUAccessFlags,desc.standard.MiscFlags,desc.standard.StructureByteStride,static_cast<unsigned long long>(desc.extension));
+            std::fprintf(stderr,"xone-era: CreateBuffer failed 0x%08lX bytes=%u usage=%u bind=0x%X cpu=0x%X misc=0x%X stride=%u extension=0x%llX caller=%p\n",hr,desc.standard.ByteWidth,desc.standard.Usage,desc.standard.BindFlags,desc.standard.CPUAccessFlags,desc.standard.MiscFlags,desc.standard.StructureByteStride,static_cast<unsigned long long>(desc.extension),_ReturnAddress());
     }
     return hr;
 }

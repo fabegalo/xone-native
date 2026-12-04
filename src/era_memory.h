@@ -10,6 +10,8 @@
 namespace xboxone::era {
 // Publish tracked GPU writes before host-side CPU I/O; preserve CPU/GPU exclusion.
 HRESULT prepare_title_cpu_access(const void* address,std::size_t bytes,bool write);
+// Fault-aware CPU copy; invalid addresses return E_INVALIDARG. The destination may be partial on failure.
+HRESULT copy_title_cpu_memory(void* destination,const void* source,std::size_t bytes);
 // ACP heaps retain registered CPU backing until their session ends.
 HRESULT pin_title_audio_memory(void* address, std::size_t bytes);
 void unpin_title_audio_memory(void* address);

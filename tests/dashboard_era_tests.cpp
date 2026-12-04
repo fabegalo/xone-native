@@ -277,6 +277,8 @@ int original_lifecycle(const fs::path& runtime, const fs::path& package, const f
     }
     check(ui.session_title.empty() && !host->active() && ui.page == dashboard::Page::home,
           "original returns to Home after Guide quit");
+    if(!ui.session_title.empty() || host->active() || ui.page!=dashboard::Page::home)
+        std::cerr<<"return state title="<<!ui.session_title.empty()<<" host="<<host->active()<<" page="<<int(ui.page)<<'\n';
     ui.input(dashboard::Button::b);
     capture("returned-home.bmp");
     if (host->active()) { host->terminate(); session::Result result; wait(*host, result); }

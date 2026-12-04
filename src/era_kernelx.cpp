@@ -290,6 +290,8 @@ struct CoherenceReadback {
     Microsoft::WRL::Wrappers::Event completed{CreateEventW(nullptr,FALSE,FALSE,nullptr)};
     UINT64 value = 0;
 };
+// Only synchronous captures share these device-owned commands. GPU-ordered alias transports keep private queues.
+std::map<IUnknown*,std::unique_ptr<CoherenceReadback>> capture_copy_pool;
 struct GpuBacking {
     SIZE_T size;
     UINT64 residency_generation=0; // Commit, decommit or ESRAM remap invalidates the resident-mip cache.
@@ -1360,6 +1362,15 @@ void recycle_buffer_uploads(GpuWindow& window) {
 }
 void forget_title_gpu_pools(ID3D12Device* device) {
     std::lock_guard lock(memory_mutex);
+    Microsoft::WRL::ComPtr<IUnknown> identity;
+    if(device && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&identity)))) {
+        const auto found=capture_copy_pool.find(identity.Get());
+        if(found!=capture_copy_pool.end()) {
+            const auto done=found->second->fence->GetCompletedValue();
+            // A failed capture may still own live commands; retain that bounded entry until its fence retires.
+            if(done==UINT64_MAX || done>=found->second->value)capture_copy_pool.erase(found);
+        }
+    }
     const auto forget=[device](auto& pool,UINT64& pool_bytes) {
         for(auto at=pool.begin();at!=pool.end();) {
             Microsoft::WRL::ComPtr<ID3D12Device> owner;at->second.resource->GetDevice(IID_PPV_ARGS(&owner));
@@ -3097,23 +3108,25 @@ HRESULT wait_coherence_copy(CoherenceReadback& copy) {
     completed=copy.fence->GetCompletedValue();
     return completed==UINT64_MAX ? DXGI_ERROR_DEVICE_REMOVED : completed>=copy.value ? S_OK : E_PENDING;
 }
+HRESULT create_coherence_copy(ID3D12Resource* resource,std::unique_ptr<CoherenceReadback>& output) {
+    if(!resource)return E_INVALIDARG;
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    auto hr=resource->GetDevice(IID_PPV_ARGS(&device));if(FAILED(hr))return hr;
+    auto copy=std::make_unique<CoherenceReadback>();
+    if(!copy->completed.IsValid())return HRESULT_FROM_WIN32(GetLastError());
+    const D3D12_COMMAND_QUEUE_DESC desc{D3D12_COMMAND_LIST_TYPE_DIRECT,0,D3D12_COMMAND_QUEUE_FLAG_NONE,0};
+    hr=device->CreateCommandQueue(&desc,IID_PPV_ARGS(&copy->queue));
+    if(SUCCEEDED(hr))hr=device->CreateCommandAllocator(desc.Type,IID_PPV_ARGS(&copy->allocator));
+    if(SUCCEEDED(hr))hr=device->CreateCommandList(0,desc.Type,copy->allocator.Get(),nullptr,IID_PPV_ARGS(&copy->list));
+    if(SUCCEEDED(hr))hr=copy->list->Close();
+    if(SUCCEEDED(hr))hr=device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&copy->fence));
+    if(FAILED(hr))return hr;
+    output=std::move(copy);
+    return S_OK;
+}
 HRESULT ensure_coherence_copy(GpuBacking* backing,ID3D12Resource* resource) {
     if(!backing || !resource)return E_INVALIDARG;
-    if(!backing->coherence) {
-        Microsoft::WRL::ComPtr<ID3D12Device> device;
-        auto hr=resource->GetDevice(IID_PPV_ARGS(&device));if(FAILED(hr))return hr;
-        auto copy=std::make_unique<CoherenceReadback>();
-        if(!copy->completed.IsValid())return HRESULT_FROM_WIN32(GetLastError());
-        const D3D12_COMMAND_QUEUE_DESC desc{D3D12_COMMAND_LIST_TYPE_DIRECT,0,D3D12_COMMAND_QUEUE_FLAG_NONE,0};
-        hr=device->CreateCommandQueue(&desc,IID_PPV_ARGS(&copy->queue));
-        if(SUCCEEDED(hr))hr=device->CreateCommandAllocator(desc.Type,IID_PPV_ARGS(&copy->allocator));
-        if(SUCCEEDED(hr))hr=device->CreateCommandList(0,desc.Type,copy->allocator.Get(),nullptr,IID_PPV_ARGS(&copy->list));
-        if(SUCCEEDED(hr))hr=copy->list->Close();
-        if(SUCCEEDED(hr))hr=device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&copy->fence));
-        if(FAILED(hr))return hr;
-        backing->coherence=std::move(copy);
-    }
-    return S_OK;
+    return backing->coherence ? S_OK:create_coherence_copy(resource,backing->coherence);
 }
 HRESULT ensure_coherence_copy(GpuWindow& window) {
     return ensure_coherence_copy(gpu_backing(window.tracked_resource),window.resource.Get());
@@ -3190,8 +3203,23 @@ HRESULT import_gpu_alias(GpuWindow& window,ID3D12CommandQueue* queue) {
     return S_OK;
 }
 HRESULT capture_gpu_image(GpuWindow& window) {
-    auto hr=ensure_coherence_copy(window);if(FAILED(hr))return hr;
-    auto& copy=*gpu_backing(window.tracked_resource)->coherence;
+    auto* backing=gpu_backing(window.tracked_resource);if(!backing)return E_INVALIDARG;
+    auto found=capture_copy_pool.find(backing->device.Get());
+    if(found==capture_copy_pool.end() && capture_copy_pool.size()<8) {
+        std::unique_ptr<CoherenceReadback> created;
+        const auto hr=create_coherence_copy(window.resource.Get(),created);if(FAILED(hr))return hr;
+        found=capture_copy_pool.emplace(backing->device.Get(),std::move(created)).first;
+    }
+    CoherenceReadback* commands=nullptr;
+    if(found!=capture_copy_pool.end()) {
+        const auto done=found->second->fence->GetCompletedValue();
+        if(done==UINT64_MAX)return DXGI_ERROR_DEVICE_REMOVED;
+        if(done>=found->second->value)commands=found->second.get();
+    }
+    // A timed-out capture or a full cache keeps the existing private path, without queuing behind unrelated work.
+    if(!commands) {const auto hr=ensure_coherence_copy(window);if(FAILED(hr))return hr;commands=backing->coherence.get();}
+    auto& copy=*commands;
+    HRESULT hr=S_OK;
     hr=wait_coherence_copy(copy);if(FAILED(hr))return hr;
     static const bool timing=[] {wchar_t value[2]{};return GetEnvironmentVariableW(L"XONE_ERA_TIMING",value,2)==1 && value[0]==L'1';}();
     static std::atomic<UINT> observations{0};

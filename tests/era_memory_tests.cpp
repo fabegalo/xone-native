@@ -17,6 +17,7 @@
 #include <cmath>
 #include <thread>
 #include <future>
+#include <chrono>
 
 using Microsoft::WRL::ComPtr;
 using namespace xboxone::era;
@@ -328,6 +329,8 @@ HRESULT linear_sample_copy(void*, bool into, void* linear, void* canonical, UINT
 }
 }
 int main(int argc, char** argv) {
+    std::cout<<std::unitbuf;
+    forget_title_gpu_pools(nullptr); // An absent device keeps the existing no-op cleanup contract.
     wchar_t debug_value[2]{};
     if(GetEnvironmentVariableW(L"XONE_ERA_D3D12_DEBUG",debug_value,2)==1 && debug_value[0]==L'1') {
         ComPtr<ID3D12Debug> debug;
@@ -2324,6 +2327,45 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         check(SUCCEEDED(hr) && sample_fixture(std::move(pool_texture),220,mixed_depth),
             "original depth/stencil planes remain coherent across shared ESRAM and private DDR pages");
         check(!std::memcmp(mixed_depth+8192,pool_alias,65536),"depth/stencil writeback reaches every byte of its real ESRAM alias");
+    }
+    {
+        // Independently allocated transient render targets must publish their final pixels after the last lease retires.
+        const UINT captures=argc==3 && std::strcmp(argv[2],"--coherence-churn")==0 ? 32:4;
+        auto context=std::make_shared<LinearTextureFixture>();TitleTextureLayout image;
+        image.bytes=128;image.alignment=16;image.context=context;image.copy=linear_texture_copy;image.demand_coherence=true;
+        auto& d=image.resource_desc;d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;d.Width=8;d.Height=4;
+        d.DepthOrArraySize=d.MipLevels=d.SampleDesc.Count=1;d.Format=DXGI_FORMAT_R8G8B8A8_UNORM;d.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        ComPtr<ID3D12DescriptorHeap> targets;ComPtr<ID3D12Fence> capture_fence;
+        const D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,1,D3D12_DESCRIPTOR_HEAP_FLAG_NONE,0};
+        if(FAILED(device->CreateDescriptorHeap(&heap,IID_PPV_ARGS(&targets))) || FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&capture_fence))))return 1;
+        HANDLE ready=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!ready)return 1;
+        const auto started=std::chrono::steady_clock::now();
+        for(UINT i=0;i<captures;++i) {
+            auto* region=static_cast<BYTE*>(virtual_allocate(nullptr,65536,0x30003000,PAGE_READWRITE));if(!region)return 1;
+            auto* canonical=region+16;std::memset(region,0x5a,160);TitleGpuResource texture;
+            if(acquire_title_gpu_texture(canonical,image,device.Get(),texture)!=S_OK || FAILED(allocator->Reset()) ||
+                FAILED(list->Reset(allocator.Get(),nullptr)) || begin_title_gpu_texture(texture,list.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,true)!=S_OK)return 1;
+            const auto view=targets->GetCPUDescriptorHandleForHeapStart();device->CreateRenderTargetView(texture.resource,nullptr,view);
+            const FLOAT color[]{(i&1) ? 1.f:0.f,(i&2) ? 1.f:0.f,0,1};list->ClearRenderTargetView(view,color,0,nullptr);
+            if(end_title_gpu_texture(texture,list.Get())!=S_OK || FAILED(list->Close()))return 1;
+            TitleGpuResource* resources[]{&texture};std::shared_ptr<void> lease;
+            if(prepare_title_gpu_submission(resources,lease)!=S_OK)return 1;
+            const UINT64 value=i+1;
+            queue->ExecuteCommandLists(1,lists);
+            if(FAILED(queue->Signal(capture_fence.Get(),value)) || publish_title_gpu_submission(lease,queue.Get(),capture_fence.Get(),value)!=S_OK ||
+                release_title_gpu_resource(texture,capture_fence.Get(),value,true)!=S_OK || FAILED(capture_fence->SetEventOnCompletion(value,ready)) ||
+                WaitForSingleObject(ready,3000)!=WAIT_OBJECT_0)return 1;
+            lease.reset(); // Actual affected path: last-owner retirement publishes the canonical image.
+            bool exact=true;
+            for(UINT pixel=0;pixel<32;++pixel)exact=exact && canonical[pixel*4]==((i&1) ? 255:0) &&
+                canonical[pixel*4+1]==((i&2) ? 255:0) && !canonical[pixel*4+2] && canonical[pixel*4+3]==255;
+            for(UINT guard=0;guard<16;++guard)exact=exact && region[guard]==0x5a && canonical[128+guard]==0x5a;
+            check(exact,"transient target retirement preserves independent GPU pixels and neighboring canonical bytes");
+            if(!virtual_free(region,0,MEM_RELEASE))return 1;
+        }
+        const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+        CloseHandle(ready);check(context->publications==captures,"every transient native image publishes exactly once");
+        std::cout<<"coherence-churn captures="<<captures<<" wall_ms="<<elapsed<<'\n';
     }
     for(bool xmem_graphics : {false,true}) {
         const UINT64 epoch=fence->GetCompletedValue();

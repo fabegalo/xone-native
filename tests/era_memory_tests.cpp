@@ -3577,7 +3577,7 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             std::memset(bytes,0xa7,64);input->Unmap(0,nullptr);
             if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
                 begin_title_gpu_buffer(output,list.Get(),D3D12_RESOURCE_STATE_COPY_DEST,false,queue.Get())!=S_OK)return 1;
-            list->CopyBufferRegion(output.resource,0,input.Get(),0,64);
+            list->CopyBufferRegion(output.resource,16,input.Get(),0,32);
             if(end_title_gpu_buffer(output,list.Get())!=S_OK || FAILED(list->Close()))return 1;
             TitleGpuResource* resources[]{&output};
             check(prepare_title_gpu_submission(resources,submission)==S_OK && submission,
@@ -3592,11 +3592,13 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
                 "CPU reads remain pending after queued ownership hands off to the actual GPU fence");
             check(release_title_gpu_resource(output,done.Get(),1,true)==S_OK && !lifetime.expired() && frees==0,
                 "a writable submission retains the allocation callback after its original logical owner is released");
-            auto reader=std::async(std::launch::async,[&]{return *static_cast<volatile BYTE*>(alias+128);});
+            auto reader=std::async(std::launch::async,[&]{return *static_cast<volatile BYTE*>(alias+144);});
             const bool blocked=reader.wait_for(std::chrono::milliseconds(20))==std::future_status::timeout;
             gate->Signal(1);
             const auto value=reader.get();
-            check(blocked && value==0xa7 && std::all_of(alias+128,alias+192,[](BYTE value){return value==0xa7;}) &&
+            check(blocked && value==0xa7 && std::all_of(alias+128,alias+144,[](BYTE value){return value==0x42;}) &&
+                std::all_of(alias+144,alias+176,[](BYTE value){return value==0xa7;}) &&
+                std::all_of(alias+176,alias+192,[](BYTE value){return value==0x42;}) &&
                 alias[127]==0x42 && alias[192]==0x42,
                 "DDR and ESRAM CPU aliases wait for the GPU fence and receive exact writes without changing neighbors");
             submission.reset();

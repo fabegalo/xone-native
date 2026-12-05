@@ -2749,6 +2749,7 @@ static HRESULT take_spare_upload(GpuWindow& window,ID3D12Device* device,UINT64 b
 }
 static HRESULT prepare_staged_buffer(GpuWindow& window,const void* canonical,SIZE_T bytes,bool snapshot=false,bool cache_input=true) {
     if(!bytes || bytes>(1ull<<30))return DXGI_ERROR_UNSUPPORTED;
+    if(!canonical && (!window.tracked || window.segments.empty() || bytes!=window.tracked_resource.size))return E_INVALIDARG;
     Microsoft::WRL::ComPtr<ID3D12Device> device;
     auto hr=window.resource->GetDevice(IID_PPV_ARGS(&device));if(FAILED(hr))return hr;
     auto desc=window.resource->GetDesc();desc.Flags=D3D12_RESOURCE_FLAG_NONE;
@@ -2777,11 +2778,12 @@ static HRESULT prepare_staged_buffer(GpuWindow& window,const void* canonical,SIZ
     }
     window.staging_bytes=bytes;
     window.input_proof.reset();
-    const auto proof=cache_input && snapshot ? capture_input_proof(device.Get(),canonical,bytes):nullptr;
+    const auto proof=canonical && cache_input && snapshot ? capture_input_proof(device.Get(),canonical,bytes):nullptr;
     if(proof) {window.input_proof=proof;canonical=proof->bytes.data();}
     void* mapped=nullptr;const D3D12_RANGE no_read{0,0};
     hr=window.upload->Map(0,&no_read,&mapped);if(FAILED(hr))return hr;
-    std::memcpy(mapped,canonical,bytes);
+    if(canonical)std::memcpy(mapped,canonical,bytes);
+    else mirror_copy(window,mapped,false);
     const D3D12_RANGE written{0,bytes};window.upload->Unmap(0,&written);
     window.upload_snapshot=snapshot;
     return S_OK;
@@ -3046,9 +3048,8 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
         auto prepared=prepare_gpu_tracking(buffer,*window,{},false,{},ordered_queue,read_only);
         if(prepared==S_OK && !window->reuse) {
             try {
-                std::vector<BYTE> input(buffer.size);mirror_copy(*window,input.data(),false);
                 window->gpu_ddr_copy=false;
-                prepared=prepare_staged_buffer(*window,input.data(),buffer.size,read_only,false);
+                prepared=prepare_staged_buffer(*window,nullptr,buffer.size,read_only,false);
             } catch(const std::bad_alloc&) {prepared=E_OUTOFMEMORY;}
             if(SUCCEEDED(prepared)) {
                 gpu_transition(list,buffer.resource,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);

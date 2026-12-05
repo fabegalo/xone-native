@@ -5523,13 +5523,13 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
     bool eligible=true;
     const auto buffer=[&](Buffer* source,bool write=false) {
         if(!source)return;
-        const bool written=write && std::any_of(access.begin(),access.end(),[&](const auto& entry){return entry.resource==&source->gpu && entry.write;});
         add(&source->gpu,write);
-        if(written || (!write && std::find(buffers.begin(),buffers.end(),source)!=buffers.end()))return;
+        if(write)return; // Guarded writers use native staging, not a private canonical image in this packet.
+        if(std::find(buffers.begin(),buffers.end(),source)!=buffers.end())return;
         // Private canonical storage uses the existing 64-KiB allocation granularity.
         const SIZE_T charge=(SIZE_T(source->desc.standard.ByteWidth)+65535)&~SIZE_T(65535);
         if(bytes>queued_graphics_packet_bytes || charge>queued_graphics_packet_bytes-bytes){eligible=false;return;}
-        bytes+=charge;if(!write)buffers.push_back(source);
+        bytes+=charge;buffers.push_back(source);
     };
     const auto view=[&](BufferView* binding,bool write) {
         if(!binding)return;

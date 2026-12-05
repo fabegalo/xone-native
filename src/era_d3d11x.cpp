@@ -1039,6 +1039,8 @@ HRESULT STDMETHODCALLTYPE device_query(Device* self, REFIID riid, void** out) {
 std::atomic<UINT64> graphics_calls{0},graphics_call_ticks{0},graphics_work_ticks{0};
 std::atomic<UINT64> graphics_queued_calls{0},graphics_guarded_sync{0};
 std::atomic<UINT64> graphics_queued_lists{0},graphics_large_lists{0},graphics_complex_lists{0},graphics_large_commands{0};
+std::atomic<UINT64> queued_prepare_ticks{0},queued_constant_ticks{0},queued_buffer_ticks{0},queued_reserve_ticks{0};
+std::atomic<UINT64> queued_prepare_sync{0},queued_buffer_sync{0},queued_reserve_sync{0},queued_buffer_copies{0},queued_buffer_bytes{0};
 template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_batch=false) -> std::invoke_result_t<F> {
     using Result=std::invoke_result_t<F>;
     HRESULT failure=E_OUTOFMEMORY;
@@ -3893,6 +3895,10 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
                 graphics_large_lists.exchange(0),graphics_complex_lists.exchange(0),graphics_large_commands.exchange(0));
             std::fprintf(stderr,"xone-era: timing-fast-bind packets=%llu aggregate_ms=%.3f\n",fast_binding_calls.exchange(0),timing_ms(LONGLONG(fast_binding_ticks.exchange(0))));
             std::fprintf(stderr,"xone-era: timing-host snapshots=%llu capture=%.3f release=%.3f dma=%.3f ms context_bytes=%zu\n",snapshot_calls.exchange(0),timing_ms(LONGLONG(snapshot_ticks.exchange(0))),timing_ms(LONGLONG(state_release_ticks.exchange(0))),timing_ms(LONGLONG(dma_ticks.exchange(0))),sizeof(Context));
+            std::fprintf(stderr,"xone-era: timing-queued-input prepare=%.3f constants=%.3f buffers=%.3f reserve=%.3f ms (inclusive) copies=%llu bytes=%llu sync_prepare=%llu sync_buffers=%llu sync_reserve=%llu\n",
+                timing_ms(LONGLONG(queued_prepare_ticks.exchange(0))),timing_ms(LONGLONG(queued_constant_ticks.exchange(0))),
+                timing_ms(LONGLONG(queued_buffer_ticks.exchange(0))),timing_ms(LONGLONG(queued_reserve_ticks.exchange(0))),
+                queued_buffer_copies.exchange(0),queued_buffer_bytes.exchange(0),queued_prepare_sync.exchange(0),queued_buffer_sync.exchange(0),queued_reserve_sync.exchange(0));
             std::fprintf(stderr,"xone-era: timing-dma ordered_ops=%llu cpu_drains=%llu\n",dma_ordered_ops.exchange(0),dma_cpu_drains.exchange(0));
             std::fprintf(stderr,"xone-era: timing-release lists=%.3f buffers=%.3f cached_states=%.3f ms (inclusive)\n",timing_ms(LONGLONG(list_release_ticks.exchange(0))),timing_ms(LONGLONG(buffer_release_ticks.exchange(0))),timing_ms(LONGLONG(cached_release_ticks.exchange(0))));
             std::fprintf(stderr,"xone-era: timing-memory dirty_handler=%llu/%.3f gpu_handler=%llu/%.3f flush=%llu/%.3f cpu_access=%llu/%.3f calls/ms\n",tmp_batch_request(22),double(tmp_batch_request(23))/1e6,tmp_batch_request(24),double(tmp_batch_request(25))/1e6,tmp_batch_request(26),double(tmp_batch_request(27))/1e6,tmp_batch_request(28),double(tmp_batch_request(29))/1e6);
@@ -5473,6 +5479,7 @@ UINT vertex_input_slots(const Context* state) {
 }
 HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buffer* indirect,std::vector<TitleGpuQueuedAccess>& access,
                              std::vector<QueuedConstant>& constants,std::vector<Buffer*>& buffers,SIZE_T& bytes) {
+    OperationTiming timing(frame_timing() ? &queued_prepare_ticks:nullptr);
     if(bytes>queued_graphics_packet_bytes)return S_FALSE;
     state->immediate_snapshot=true;
     const UINT vertex_slots=preserve_batch ? vertex_input_slots(state):0;
@@ -5556,6 +5563,7 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
     return eligible ? S_OK:S_FALSE;
 }
 HRESULT capture_queued_buffers(std::span<Buffer* const> buffers,std::span<const QueuedBindings> bindings,std::vector<TitleGpuQueuedAccess>& access) {
+    const bool measure=frame_timing();OperationTiming timing(measure ? &queued_buffer_ticks:nullptr);
     // A previous write in this packet must retain execution-time ingestion, including physical aliases.
     for(auto* buffer:buffers)for(const auto& entry:access)if(entry.write) {
         bool overlap=false;const auto hr=title_gpu_resources_overlap(buffer->gpu,*entry.resource,overlap);
@@ -5588,6 +5596,7 @@ HRESULT capture_queued_buffers(std::span<Buffer* const> buffers,std::span<const 
         const auto copied=copy_title_cpu_memory(destination,canonical,desc.standard.ByteWidth);
         const auto written=unmap_title_gpu_resource(copy->gpu);hr=unmap_title_gpu_resource(source->gpu);
         if(FAILED(copied))return copied;if(FAILED(written))return written;if(FAILED(hr))return hr;
+        if(measure){++queued_buffer_copies;queued_buffer_bytes+=desc.standard.ByteWidth;}
         snapshots.emplace(source,std::move(owner));
     }
     // Immutable inputs have no guest CPU writer. Their retained private versions need no page guard.
@@ -5614,6 +5623,7 @@ HRESULT capture_queued_buffers(std::span<Buffer* const> buffers,std::span<const 
     return S_OK;
 }
 HRESULT capture_queued_constants(std::span<const QueuedConstant> constants) {
+    OperationTiming timing(frame_timing() ? &queued_constant_ticks:nullptr);
     // A prepared packet has no intervening constant writes. Share equal windows inside it,
     // while a later ExecuteCommandList always takes a fresh snapshot of its current input.
     std::unordered_map<ConstantCacheKey,Context::CapturedConstant,ConstantCacheKeyHash> snapshots;
@@ -5679,16 +5689,19 @@ template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run r
         std::vector<TitleGpuQueuedAccess> access;std::vector<QueuedConstant> constants;std::vector<Buffer*> buffers;
         SIZE_T bytes=sizeof(Context);
         const auto prepared=prepare_queued_state(state.get(),preserve_batch,indexed,indirect,access,constants,buffers,bytes);
-        if(prepared==S_FALSE) {if(measure)++graphics_guarded_sync;return graphics_call(self->device,std::move(operation),preserve_batch);}
+        if(prepared==S_FALSE) {if(measure){++graphics_guarded_sync;++queued_prepare_sync;}return graphics_call(self->device,std::move(operation),preserve_batch);}
         if(FAILED(prepared))return prepared;
         const auto captured=capture_queued_constants(constants);if(FAILED(captured))return captured;
         const QueuedBindings bindings[]{ {state.get(),indirect_owner.get()} };
         const auto copied=capture_queued_buffers(buffers,bindings,access);
-        if(copied==S_FALSE) {if(measure)++graphics_guarded_sync;return graphics_call(self->device,std::move(operation),preserve_batch);}
+        if(copied==S_FALSE) {if(measure){++graphics_guarded_sync;++queued_buffer_sync;}return graphics_call(self->device,std::move(operation),preserve_batch);}
         if(FAILED(copied))return copied;
         std::shared_ptr<void> reservation;
-        const auto reserved=reserve_title_gpu_access(access,state,[](void* p){static_cast<GraphicsCallStream*>(p)->request_drain();},stream,reservation);
-        if(reserved==S_FALSE) {if(measure)++graphics_guarded_sync;return graphics_call(self->device,std::move(operation),preserve_batch);}
+        const auto reserved=[&] {
+            OperationTiming timing(measure ? &queued_reserve_ticks:nullptr);
+            return reserve_title_gpu_access(access,state,[](void* p){static_cast<GraphicsCallStream*>(p)->request_drain();},stream,reservation);
+        }();
+        if(reserved==S_FALSE) {if(measure){++graphics_guarded_sync;++queued_reserve_sync;}return graphics_call(self->device,std::move(operation),preserve_batch);}
         if(FAILED(reserved))return reserved;
         post_queued_graphics(stream,std::move(operation),std::move(reservation),preserve_batch,started,bytes);
         return S_OK;
@@ -7424,7 +7437,8 @@ HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr
             if(draw && ((!indirect && (!command->count || !command->instances)) || !state->viewport_count)) {
                 prepared->commands.push_back(std::move(command));continue;
             }
-            const auto ready=prepare_queued_state(state,draw,command->kind==RecordedCommand::draw_indexed,indirect,access,constants,buffers,bytes);if(ready!=S_OK)return ready;
+            const auto ready=prepare_queued_state(state,draw,command->kind==RecordedCommand::draw_indexed,indirect,access,constants,buffers,bytes);
+            if(ready!=S_OK){if(ready==S_FALSE && started)++queued_prepare_sync;return ready;}
             // WRL's overloaded operator& is an output operation that releases the current argument.
             bindings.push_back({state,std::addressof(command->indirect_buffer)});
             prepared->commands.push_back(std::move(command));
@@ -7433,13 +7447,17 @@ HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr
         // must retain execution-time capture, rather than snapshot that dependency prematurely.
         for(const auto& constant:constants)for(const auto& entry:access)if(entry.write) {
             bool overlap=false;const auto hr=title_gpu_resources_overlap(constant.buffer->gpu,*entry.resource,overlap);
-            if(FAILED(hr) || overlap)return S_FALSE;
+            if(FAILED(hr) || overlap){if(started)++queued_prepare_sync;return S_FALSE;}
         }
         const auto copied=capture_queued_constants(constants);if(FAILED(copied))return copied;
-        const auto inputs=capture_queued_buffers(buffers,bindings,access);if(inputs!=S_OK)return inputs;
+        const auto inputs=capture_queued_buffers(buffers,bindings,access);
+        if(inputs!=S_OK){if(inputs==S_FALSE && started)++queued_buffer_sync;return inputs;}
         std::shared_ptr<void> reservation;
-        const auto reserved=reserve_title_gpu_access(access,prepared,[](void* p){static_cast<GraphicsCallStream*>(p)->request_drain();},stream,reservation);
-        if(reserved!=S_OK)return reserved;
+        const auto reserved=[&] {
+            OperationTiming timing(started ? &queued_reserve_ticks:nullptr);
+            return reserve_title_gpu_access(access,prepared,[](void* p){static_cast<GraphicsCallStream*>(p)->request_drain();},stream,reservation);
+        }();
+        if(reserved!=S_OK){if(reserved==S_FALSE && started)++queued_reserve_sync;return reserved;}
         post_queued_graphics(stream,[self,prepared,inherited,versions] {return execute_command_list(self,prepared.get(),*inherited,*versions);},
             std::move(reservation),true,started,bytes);
         if(frame_timing())++graphics_queued_lists;

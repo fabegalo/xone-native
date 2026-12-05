@@ -1354,11 +1354,23 @@ int main(int argc, char** argv) {
             remapped[13]=0x41;TitleGpuResource span;
             if(acquire_title_gpu_buffer(remapped+13,bytes,device.Get(),span,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK ||
                 !read(span,0x41,bytes))return 1;
+            TitleGpuCaptureWatch remapped_watch;auto remapped_owner=std::make_shared<int>(1);
+            if(observe_title_gpu_capture(span,0,remapped_owner,remapped_watch)!=S_OK)return 1;
             check(virtual_free(remapped,65536,MEM_DECOMMIT)!=FALSE,"an idle cached buffer permits decommitting its graphics span");
+            UINT64 remapped_generation=UINT64_MAX;std::vector<TitleGpuCaptureSpan> remapped_snapshot;
+            check(title_gpu_capture_cpu_generation(remapped_watch,remapped_generation)==HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) &&
+                snapshot_title_gpu_capture_observed(remapped_watch,remapped_snapshot,65536,remapped_generation)==HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) &&
+                remapped_generation==UINT64_MAX && remapped_snapshot.empty(),
+                "decommit invalidates capture tokens before publishing a generation or any bytes");
             check(FAILED(can_begin_title_gpu_resource(span,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,queue.Get())),
                 "a cached input never makes an uncommitted buffer usable");
             if(virtual_allocate(remapped,65536,0x30001000,PAGE_READWRITE)!=remapped)return 1;
             remapped[13]=0x92;
+            check(title_gpu_capture_cpu_generation(remapped_watch,remapped_generation)==HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) &&
+                observe_title_gpu_capture(span,0,remapped_owner,remapped_watch)==S_OK &&
+                title_gpu_capture_cpu_generation(remapped_watch,remapped_generation)==S_OK,
+                "recommit requires a fresh capture observation instead of reviving the old physical mapping");
+            remapped_watch.state.reset();
             check(read(span,0x92,bytes),"recommitting buffer pages invalidates their old native image and write-watch generations");
             if(release_title_gpu_resource(span,tracking_fence.Get(),tracking_fence->GetCompletedValue())!=S_OK ||
                 !virtual_free(remapped,0,MEM_RELEASE))return 1;
@@ -1797,6 +1809,8 @@ int main(int argc, char** argv) {
                     const TitleGpuQueuedAccess tail_access[]{ {&texture,false,1} },full_access[]{ {&texture,false,0} };
                     check(reserve_title_gpu_access(full_access,owner,[](void*){},nullptr,refused)==S_FALSE && !refused,
                         "a queued full image still refuses the uncommitted top mip");
+                    TitleGpuCaptureWatch mip_watch;UINT64 mip_generation=UINT64_MAX;
+                    if(observe_title_gpu_capture(texture,1,owner,mip_watch)!=S_OK)return false;
                     check(reserve_title_gpu_access(tail_access,owner,[](void* p){SetEvent(p);},requested,lease)==S_OK && lease,
                         "a queued streaming reader reserves only its committed mip tail");
                     if(!lease)return false;
@@ -1812,6 +1826,8 @@ int main(int argc, char** argv) {
                     const auto alias_released=release_title_gpu_resource(cpu_alias,ready_fence.Get(),value);
                     if(FAILED(alias_released)){std::fprintf(stderr,"queued mip CPU alias release 0x%08lX\n",alias_released);return false;}
                     ResetEvent(requested);
+                    check(title_gpu_capture_cpu_generation(mip_watch,mip_generation)==S_OK,
+                        "capture observation covers the original-XG committed mip tail without requiring missing mips");
                     auto removing=std::async(std::launch::async,[&] {
                         const auto removed=virtual_free(canonical+tail,bytes-tail,MEM_DECOMMIT);
                         return std::pair{removed,GetLastError()};
@@ -1820,6 +1836,9 @@ int main(int argc, char** argv) {
                         "decommit requests consumption and waits while the mip reservation owns its pages");
                     lease.reset();const auto removed=removing.get();CloseHandle(requested);
                     check(removed.first,"queued mip pages decommit only after reservation retirement and the real GPU fence");
+                    check(title_gpu_capture_cpu_generation(mip_watch,mip_generation)==HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH),
+                        "decommitting an observed original-XG mip tail invalidates its capture token");
+                    mip_watch.state.reset();
                     if(!removed.first || virtual_allocate(canonical+tail,bytes-tail,0x30001000,PAGE_READWRITE)!=canonical+tail){std::fprintf(stderr,"queued mip recommit Win32 %lu\n",GetLastError());return false;}
                     std::memcpy(canonical+tail,source.data()+tail,streamed.bytes-tail);
                     if(!read_mip(1,1))return false;
@@ -3696,7 +3715,70 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             drain_title_gpu_allocation_callbacks();
             check(observed==0x42 && read_excludes_write && canonical[128]==0x61 && queued_free_calls==1,
                 "DDR and ESRAM static read leases allow CPU reads, exclude alias writes and release callbacks after handoff");
-            if(release_title_gpu_resource(read_input,done.Get(),1)!=S_OK)return 1;
+            TitleGpuResource watched_input;
+            if(acquire_title_gpu_buffer(canonical+128,8192,device.Get(),watched_input,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+            auto capture_owner=std::make_shared<int>(1);std::weak_ptr<void> capture_lifetime=capture_owner;
+            TitleGpuCaptureWatch capture_watch;
+            if(observe_title_gpu_capture(watched_input,0,capture_owner,capture_watch)!=S_OK)return 1;
+            capture_owner.reset();UINT64 generation=0,clean_generation=0;
+            check(!capture_lifetime.expired() && title_gpu_capture_cpu_generation(capture_watch,clean_generation)==S_OK,
+                "capture observation retains its owner and starts with a valid CPU generation");
+            std::vector<TitleGpuCaptureSpan> captured;
+            if(snapshot_title_gpu_capture_observed(capture_watch,captured,8192,generation)!=S_OK)return 1;
+            const BYTE clean_read=*static_cast<volatile BYTE*>(read_alias);
+            check(clean_read==0x61 && generation==clean_generation && title_gpu_capture_cpu_generation(capture_watch,generation)==S_OK && generation==clean_generation,
+                "clean DDR and ESRAM reads and capture snapshots do not invent CPU write events");
+            *static_cast<volatile BYTE*>(read_alias)=0x62;
+            *static_cast<volatile BYTE*>(read_alias+5000)=0x66;
+            check(title_gpu_capture_cpu_generation(capture_watch,generation)==S_OK && generation>clean_generation &&
+                snapshot_title_gpu_capture_observed(capture_watch,captured,8192,generation)==S_OK && captured.size()==1 &&
+                captured[0].bytes.size()==8192 && captured[0].bytes[0]==0x62 && captured[0].bytes[5000]==0x66,
+                "capture observes raw alias writes after the first fault unseals multiple pages");
+            clean_generation=generation;const auto retained_bytes=captured[0].bytes;UINT64 refused_generation=UINT64_MAX;
+            check(snapshot_title_gpu_capture_observed(capture_watch,captured,8191,refused_generation)==E_OUTOFMEMORY &&
+                refused_generation==UINT64_MAX && captured.size()==1 && captured[0].bytes==retained_bytes,
+                "an insufficient capture budget never publishes partial bytes or a new generation");
+            if(reserve_title_gpu_access(read_access,owner,[](void*){},nullptr,reservation)!=S_OK)return 1;
+            auto observed_writer=std::async(std::launch::async,[&]{*static_cast<volatile BYTE*>(read_alias)=0x72;});
+            const bool observed_blocked=observed_writer.wait_for(std::chrono::milliseconds(20))==std::future_status::timeout;
+            check(observed_blocked && title_gpu_capture_cpu_generation(capture_watch,generation)==S_OK && generation==clean_generation,
+                "capture observation cannot bypass a queued GPU reader or label its blocked CPU writer prematurely");
+            reservation.reset();observed_writer.get();
+            if(snapshot_title_gpu_capture_observed(capture_watch,captured,8192,generation)!=S_OK)return 1;
+            check(generation>clean_generation && captured[0].bytes[0]==0x72,
+                "a CPU writer changes the capture generation only after its real ownership handoff");
+            clean_generation=generation;
+            const TitleGpuQueuedAccess write_access[]{ {&read_input,true} };
+            if(FAILED(input->Map(0,nullptr,&bytes)))return 1;
+            std::memset(bytes,0xb6,16);input->Unmap(0,nullptr);
+            if(reserve_title_gpu_access(write_access,owner,[](void*){},nullptr,reservation)!=S_OK || FAILED(allocator->Reset()) ||
+                FAILED(list->Reset(allocator.Get(),nullptr)) || begin_title_gpu_buffer(read_input,list.Get(),D3D12_RESOURCE_STATE_COPY_DEST,false,queue.Get())!=S_OK)return 1;
+            list->CopyBufferRegion(read_input.resource,16,input.Get(),0,16);
+            if(end_title_gpu_buffer(read_input,list.Get())!=S_OK || FAILED(list->Close()))return 1;
+            TitleGpuResource* watched_outputs[]{&read_input};
+            if(prepare_title_gpu_submission(watched_outputs,submission)!=S_OK || FAILED(queue->Wait(gate.Get(),2)))return 1;
+            queue->ExecuteCommandLists(1,lists);
+            if(FAILED(queue->Signal(done.Get(),2)) || publish_title_gpu_submission(submission,queue.Get(),done.Get(),2)!=S_OK){gate->Signal(2);return 1;}
+            reservation.reset();
+            check(title_gpu_capture_cpu_generation(capture_watch,generation)==S_OK && generation==clean_generation,
+                "a native GPU writer does not become a CPU publication in the frame trace");
+            auto observed_snapshot=std::async(std::launch::async,[&]{return snapshot_title_gpu_capture_observed(capture_watch,captured,8192,generation);});
+            const bool snapshot_waited=observed_snapshot.wait_for(std::chrono::milliseconds(20))==std::future_status::timeout;
+            gate->Signal(2);const auto snapshot_result=observed_snapshot.get();
+            check(snapshot_waited && snapshot_result==S_OK && generation==clean_generation && captured[0].bytes[16]==0xb6 &&
+                captured[0].bytes[0]==0x72 && captured[0].bytes[5000]==0x66,
+                "observed snapshots wait for the actual GPU fence and preserve GPU results without fabricating CPU changes");
+            submission.reset();
+            if(physical) {
+                const UINT replacement=507;
+                check(map_title_esram(1,alias,1,&replacement)==S_OK &&
+                    title_gpu_capture_cpu_generation(capture_watch,generation)==HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH),
+                    "an ESRAM alias remap invalidates an active capture observation explicitly");
+            }
+            capture_watch.state.reset();
+            check(capture_lifetime.expired(),"capture observation releases its retained owner exactly at retirement");
+            if(physical && map_title_esram(1,alias,1,&page)!=S_OK)return 1;
+            if(release_title_gpu_resource(watched_input,done.Get(),2)!=S_OK || release_title_gpu_resource(read_input,done.Get(),2)!=S_OK)return 1;
             hooks(nullptr,nullptr);queued_free_metadata=nullptr;
             if(physical)virtual_free(alias,0,MEM_RELEASE);
             virtual_free(canonical,0,MEM_RELEASE);

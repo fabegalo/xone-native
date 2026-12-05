@@ -35,6 +35,7 @@
 #include <weakreference.h>
 
 #include <fstream>
+#include <functional>
 #include <filesystem>
 #include <string>
 #include <iostream>
@@ -224,13 +225,62 @@ std::vector<std::uint8_t> read(const char* path) {
     std::ifstream in(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(in), {}};
 }
+HRESULT capture_window_fixture(const std::filesystem::path& capture,const std::function<HRESULT(IInspectable*)>& render) {
+    using namespace xboxone::era;
+    const auto package=capture.parent_path()/L"frame-package";const auto manifest=package/L"AppxManifest.xml";
+    if(!CreateDirectoryW(package.c_str(),nullptr))return HRESULT_FROM_WIN32(GetLastError());
+    {std::ofstream out(manifest,std::ios::binary);out<<"<Package xmlns=\"http://schemas.microsoft.com/appx/2010/manifest\"><Applications><Application Id=\"App\" Executable=\"fixture.exe\" EntryPoint=\"Frame.Fixture\"/></Applications></Package>";}
+    const auto previous=title_package_root();set_title_package_root(package.wstring());
+    struct Inspectable : IInspectable {
+        GUID iid;ULONG refs=1;
+        explicit Inspectable(GUID value):iid(value){}
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID requested,void** out) override {
+            if(!out)return E_POINTER;*out=nullptr;
+            if(requested!=__uuidof(IUnknown) && requested!=__uuidof(IInspectable) && requested!=iid)return E_NOINTERFACE;
+            *out=this;AddRef();return S_OK;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override {return InterlockedIncrement(&refs);}
+        ULONG STDMETHODCALLTYPE Release() override {return InterlockedDecrement(&refs);}
+        HRESULT STDMETHODCALLTYPE GetIids(ULONG* count,IID** out) override {if(!count || !out)return E_POINTER;*count=0;*out=nullptr;return S_OK;}
+        HRESULT STDMETHODCALLTYPE GetRuntimeClassName(HSTRING* out) override {return WindowsCreateString(L"Frame.Fixture",13,out);}
+        HRESULT STDMETHODCALLTYPE GetTrustLevel(TrustLevel* out) override {if(!out)return E_POINTER;*out=BaseTrust;return S_OK;}
+    };
+    struct View : Inspectable {
+        const std::function<HRESULT(IInspectable*)>& render;IInspectable* window=nullptr;
+        explicit View(const std::function<HRESULT(IInspectable*)>& value):Inspectable({0xfaab5cd0,0x8924,0x45ac,{0xad,0x0f,0xa0,0x8f,0xae,0x5d,0x03,0x24}}),render(value){}
+        virtual HRESULT STDMETHODCALLTYPE Initialize(IInspectable*){return S_OK;}
+        virtual HRESULT STDMETHODCALLTYPE SetWindow(IInspectable* value){window=value;return S_OK;}
+        virtual HRESULT STDMETHODCALLTYPE Load(HSTRING){return S_OK;}
+        virtual HRESULT STDMETHODCALLTYPE Run(){return render(window);}
+        virtual HRESULT STDMETHODCALLTYPE Uninitialize(){return S_OK;}
+    } view(render);
+    struct Source : Inspectable {
+        View& view;
+        explicit Source(View& value):Inspectable({0xcd770614,0x65c4,0x426c,{0x94,0x94,0x34,0xfc,0x43,0x55,0x48,0x62}}),view(value){}
+        virtual HRESULT STDMETHODCALLTYPE CreateView(IInspectable** out){if(!out)return E_POINTER;*out=&view;view.AddRef();return S_OK;}
+    } source(view);
+    const auto initialized=RoInitialize(RO_INIT_MULTITHREADED);HRESULT result=initialized;
+    if(SUCCEEDED(initialized)) {
+        constexpr GUID application{0x0aacf7a4,0x5e1d,0x49df,{0x80,0x34,0xfb,0x6a,0x68,0xbc,0x5e,0xd1}};
+        IInspectable* app=nullptr;result=core_application_factory(application,reinterpret_cast<void**>(&app));
+        if(SUCCEEDED(result)) {
+            result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,IUnknown*)>((*reinterpret_cast<void***>(app))[13])(app,&source);app->Release();
+        }
+        RoUninitialize();
+    }
+    check(source.refs==1 && view.refs==1,"frame capture fixture retires its real CoreWindow application callbacks");
+    set_title_package_root(previous);DeleteFileW(manifest.c_str());RemoveDirectoryW(package.c_str());return result;
+}
 } // namespace
 
 int main(int argc, char** argv) {
-    const bool capture_fixture=argc>=4 && std::string(argv[argc-2])=="--capture";
+    const bool capture_frame_fixture=argc>=4 && std::string(argv[argc-2])=="--capture-frame";
+    const bool capture_fixture=capture_frame_fixture || (argc>=4 && std::string(argv[argc-2])=="--capture");
+    std::filesystem::path capture_fixture_path;
     if(capture_fixture) {
         const auto path=std::filesystem::u8path(argv[argc-1]);
-        if(FAILED(xboxone::era::configure_graphics_capture(path.wstring(),0,40)))return 1;
+        capture_fixture_path=path;
+        if(FAILED(xboxone::era::configure_graphics_capture(path.wstring(),0,capture_frame_fixture ? 1:40,{},{},capture_frame_fixture)))return 1;
         argc-=2;
     }
     if(argc==3 && std::string(argv[1])=="--capture-file") {
@@ -2955,6 +3005,58 @@ int main(int argc, char** argv) {
                                         BYTE* batch_canonical=nullptr;std::memcpy(&batch_canonical,static_cast<BYTE*>(batch_constants)+48,sizeof batch_canonical);
                                         reinterpret_cast<Count>(vt(batch_producer)[2])(batch_producer);
                                         reinterpret_cast<Count>(vt(batch_constants)[2])(batch_constants);reinterpret_cast<Count>(vt(batch_shader)[2])(batch_shader);
+                                        if(capture_frame_fixture) {
+                                            const auto framed=capture_window_fixture(capture_fixture_path,[&](IInspectable* window) -> HRESULT {
+                                                using Query=HRESULT(STDMETHODCALLTYPE*)(void*,REFIID,void**);
+                                                SetWindowTextW(core_window_hwnd(window),L"ERA synthetic replay frame");
+                                                const GUID device_iid=__uuidof(IDXGIDevice1),factory2_iid=__uuidof(IDXGIFactory2);
+                                                void* handles[8]{};
+                                                struct Retire {void** handles;~Retire(){for(UINT i=8;i--;)if(handles[i])reinterpret_cast<IUnknown*>(handles[i])->Release();}} retire{handles};
+                                                auto result=reinterpret_cast<Query>(vt(device)[0])(device,device_iid,&handles[0]);if(FAILED(result))return result;
+                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void**)>(vt(handles[0])[8])(handles[0],&handles[1]);if(FAILED(result))return result;
+                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,REFIID,void**)>(vt(handles[1])[7])(handles[1],factory2_iid,&handles[2]);if(FAILED(result))return result;
+                                                DXGI_SWAP_CHAIN_DESC1 desc{32,16,DXGI_FORMAT_B8G8R8A8_UNORM,FALSE,{1,0},DXGI_USAGE_RENDER_TARGET_OUTPUT,2,DXGI_SCALING_STRETCH,DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,DXGI_ALPHA_MODE_IGNORE,0x200000};
+                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,IUnknown*,const DXGI_SWAP_CHAIN_DESC1*,void*,void**)>(vt(handles[2])[17])(
+                                                    handles[2],device,window,&desc,nullptr,&handles[3]);if(FAILED(result))return result;
+                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,UINT,REFIID,void**)>(vt(handles[3])[10])(handles[3],0,__uuidof(ID3D11Texture2D),&handles[4]);if(FAILED(result))return result;
+                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_RENDER_TARGET_VIEW_DESC*,void**)>(vt(device)[9])(device,handles[4],nullptr,&handles[5]);if(FAILED(result))return result;
+                                                struct DepthDesc {D3D11_TEXTURE2D_DESC standard;UINT extra[2]{};} depth_desc{};
+                                                depth_desc.standard={32,16,1,1,DXGI_FORMAT_D32_FLOAT,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_DEPTH_STENCIL,0,0};
+                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const DepthDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[5])(device,&depth_desc,nullptr,&handles[6]);if(FAILED(result))return result;
+                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_DEPTH_STENCIL_VIEW_DESC*,void**)>(vt(device)[10])(device,handles[6],nullptr,&handles[7]);if(FAILED(result))return result;
+                                                const auto clear_depth=reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT,FLOAT,UINT8)>(vt(context)[53]);
+                                                clear_depth(context,handles[7],D3D11_CLEAR_DEPTH,.875f,0);
+                                                const FLOAT initial_color[]{.125f,.25f,.5f,1};
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,handles[5],initial_color);
+                                                struct PresentParameters {UINT reserved[2]{};RECT source{};POINT destination{};FLOAT scale[2]{1,1};UINT64 cookie{};UINT flags{},tail{};} parameters;
+                                                result=present_array(0,20,0,1,&handles[3],&parameters);if(result!=S_OK)return FAILED(result) ? result:E_FAIL;
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,batch_list,FALSE);
+                                                clear_depth(context,handles[7],D3D11_CLEAR_DEPTH,.375f,0);
+                                                const FLOAT changed=.375f,original=.25f;
+                                                std::memcpy(batch_canonical+168*16,&changed,4);std::memcpy(batch_canonical+160*16,&changed,4);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,batch_list,FALSE);
+                                                bind_targets(context,1,&queued_view,nullptr);
+                                                const D3D11_VIEWPORT frame_viewport{0,0,32,16,0,1};
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(context)[44])(context,1,&frame_viewport);
+                                                auto* front=static_cast<char*>(context);front[0x390]=1;
+                                                std::memcpy(front+0x170,&topology,sizeof topology);std::memcpy(front+0x178,&empty_layout,sizeof empty_layout);
+                                                std::memcpy(front+0x180,&shaders[0],sizeof(void*));std::memcpy(front+0x188,&shaders[1],sizeof(void*));draw(context,3,0);
+                                                const auto copied=pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr);
+                                                check(SUCCEEDED(copied) && std::all_of(linear.begin(),linear.end(),[](BYTE value){return value==64;}),
+                                                    "captured frame CPU read retires an immediate draw through the actual resource fence");
+                                                // Keep the cross-adapter reference away from the UNORM half-integer rounding boundary.
+                                                const FLOAT final_color[]{.25f,128.f/255.f,.75f,1};
+                                                clear_depth(context,handles[7],D3D11_CLEAR_DEPTH,.75f,0);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,handles[5],final_color);
+                                                result=present_array(0,20,0,1,&handles[3],&parameters);
+                                                std::memcpy(batch_canonical+168*16,&original,4);std::memcpy(batch_canonical+160*16,&original,4);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);
+                                                return result==S_OK ? S_OK:FAILED(result) ? result:E_FAIL;
+                                            });
+                                            check(framed==S_OK && std::filesystem::is_regular_file(capture_fixture_path),
+                                                "whole frame records real adjacent Presents, CPU writes/readbacks and the native display transfer");
+                                            if(FAILED(framed))return 1;
+                                        }
                                         for(UINT pass=0;pass<2;++pass) {
                                             reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,batch_list,FALSE);
                                             const auto copied=pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr);

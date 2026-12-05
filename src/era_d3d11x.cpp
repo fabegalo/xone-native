@@ -100,10 +100,17 @@ static_assert(offsetof(GraphicsObject, flags) == 8 && offsetof(GraphicsObject, r
 
 struct Context;
 std::atomic<bool> graphics_capture_requested{false};
+std::atomic<bool> graphics_frame_capture_requested{false};
+extern thread_local bool inside_graphics_capture;
 std::atomic<UINT64> graphics_capture_draws{0};
 std::atomic<SIZE_T> graphics_capture_layout_bytes{0};
-void capture_frame_marker(struct Device*,UINT64);
+void capture_frame_marker(struct DxgiObject*,struct Texture*,UINT64,UINT64);
 struct RecordedCommand;
+HRESULT capture_frame_immediate(Context*,std::shared_ptr<RecordedCommand>,std::function<HRESULT()>,bool);
+void capture_frame_boundary(struct Device*);
+void capture_frame_unrepresented(struct Device*,const char*);
+void capture_frame_present_input(struct DxgiObject*,struct Texture*);
+void capture_frame_present_output(struct DxgiObject*,ID3D12Resource*);
 struct DeferredBuffer {
     Microsoft::WRL::ComPtr<IUnknown> original,version;
     bool mapped = false;
@@ -1080,7 +1087,11 @@ template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_
         OperationTiming caller(measure ? &graphics_call_ticks:nullptr);
         auto call=[&]() -> Result {
             OperationTiming worker(measure ? &graphics_work_ticks:nullptr);
-            if(!preserve_batch)drain_title_gpu_batch();return std::forward<F>(operation)();
+            if(!preserve_batch) {
+                if(graphics_frame_capture_requested.load(std::memory_order_relaxed))capture_frame_boundary(device);
+                drain_title_gpu_batch();
+            }
+            return std::forward<F>(operation)();
         };
         if(!measure)return stream->invoke(call);
         auto result=stream->submit(call);OperationTiming waiting(&graphics_wait_ticks);return result.get();
@@ -3829,25 +3840,8 @@ void diagnose_presented_pixels(Texture* source,UINT64 frame,const char* boundary
             static_cast<unsigned long long>(nonblack),static_cast<unsigned long long>(pixels.size()),hash.finish().c_str(),source,source->canonical,GetCurrentThreadId());
     } catch(const std::bad_alloc&) {std::fputs("xone-era: frame pixel verification allocation failed\n",stderr);}
 }
-HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESENT_PARAMETERS* input,bool legacy,UINT64 cookie=0) {
-    if(!graphics_worker(self->device))return graphics_call(self->device,[=] {return present_frame(self,interval,flags,input,legacy,cookie);});
-    std::lock_guard submission(self->device->list_execution);
-    const auto present_started=frame_timing() ? timing_tick():0;
-    if(self->device->suspended) return DXGI_ERROR_INVALID_CALL;
-    if(!self->host || self->device->legacy!=legacy || interval>4) return DXGI_ERROR_UNSUPPORTED;
-    DXGI_PRESENT_PARAMETERS parameters{};SIZE_T read=0;
-    if(input && (!ReadProcessMemory(GetCurrentProcess(),input,&parameters,sizeof parameters,&read) || read!=sizeof parameters)) return E_INVALIDARG;
-    if(flags || parameters.DirtyRectsCount || parameters.pScrollRect || parameters.pScrollOffset) return DXGI_ERROR_UNSUPPORTED;
-    std::lock_guard lock(self->swapchain_mutex);
-    auto* source=self->backbuffers[0];
-    if(!source) return DXGI_ERROR_INVALID_CALL;
-    Microsoft::WRL::ComPtr<IDXGISwapChain3> chain;
-    HRESULT hr=self->host->QueryInterface(IID_PPV_ARGS(&chain));
-    Microsoft::WRL::ComPtr<ID3D12Resource> output;
-    if(SUCCEEDED(hr)) hr=chain->GetBuffer(chain->GetCurrentBackBufferIndex(),IID_PPV_ARGS(&output));
-    if(FAILED(hr)) return hr;
-    const auto desc=output->GetDesc();
-    if(desc.Width!=source->desc.standard.Width || desc.Height!=source->desc.standard.Height || desc.SampleDesc.Count!=1) return DXGI_ERROR_UNSUPPORTED;
+HRESULT transfer_present_image(DxgiObject* self,Texture* source,ID3D12Resource* output,bool include_guide) {
+    const auto desc=output->GetDesc();HRESULT hr=S_OK;
     if(!self->present_fence) hr=self->device->d3d12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&self->present_fence));
     if(SUCCEEDED(hr) && !self->present_allocator) hr=self->device->d3d12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&self->present_allocator));
     if(SUCCEEDED(hr) && self->display && !self->present_source) {
@@ -3867,25 +3861,27 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
     hr=begin_title_gpu_texture(source->gpu,self->present_list.Get(),self->display ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COPY_SOURCE,false,nullptr,true);
     if(FAILED(hr)) return hr;
     D3D12_RESOURCE_BARRIER barrier{};barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition={output.Get(),D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,D3D12_RESOURCE_STATE_PRESENT,target_state};
+    barrier.Transition={output,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,D3D12_RESOURCE_STATE_PRESENT,target_state};
     self->present_list->ResourceBarrier(1,&barrier);
     if(self->display) {
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};srv.Format=strip_srgb(source->desc.standard.Format);srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
         srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Texture2D.MipLevels=1;
         self->device->d3d12->CreateShaderResourceView(source->gpu.resource,&srv,self->present_source->GetCPUDescriptorHandleForHeapStart());
-        self->device->d3d12->CreateRenderTargetView(output.Get(),nullptr,self->present_target->GetCPUDescriptorHandleForHeapStart());
+        self->device->d3d12->CreateRenderTargetView(output,nullptr,self->present_target->GetCPUDescriptorHandleForHeapStart());
         hr=self->display->record(self->present_list.Get(),self->present_source.Get(),self->present_source->GetGPUDescriptorHandleForHeapStart(),
             self->present_target->GetCPUDescriptorHandleForHeapStart(),UINT(desc.Width),desc.Height,true);
-    } else self->present_list->CopyResource(output.Get(),source->gpu.resource);
+    } else self->present_list->CopyResource(output,source->gpu.resource);
     if(FAILED(hr)) return hr;
+    if(include_guide) {
     // System UI shares the host presentation, never the title's backing texture.
     D3D12_RESOURCE_BARRIER guide_target = barrier;
     guide_target.Transition.StateBefore = target_state;
     guide_target.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
     if(target_state != D3D12_RESOURCE_STATE_RENDER_TARGET) self->present_list->ResourceBarrier(1,&guide_target);
-    hr=self->guide.record(self->device->d3d12,self->present_list.Get(),output.Get());
+    hr=self->guide.record(self->device->d3d12,self->present_list.Get(),output);
     if(FAILED(hr)) return hr;
-    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    }
+    barrier.Transition.StateAfter = include_guide ? D3D12_RESOURCE_STATE_RENDER_TARGET:target_state;
     std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);self->present_list->ResourceBarrier(1,&barrier);
     hr=end_title_gpu_texture(source->gpu,self->present_list.Get());
     if(SUCCEEDED(hr)) hr=self->present_list->Close();if(FAILED(hr)) return hr;
@@ -3898,8 +3894,35 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
     hr=complete_title_gpu_resource(source->gpu,self->present_fence.Get(),value);
     if(FAILED(hr)) return hr;
     retire_graphics_submissions(self->device,false);
+    return hr;
+}
+
+HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESENT_PARAMETERS* input,bool legacy,UINT64 cookie=0) {
+    if(!graphics_worker(self->device))return graphics_call(self->device,[=] {return present_frame(self,interval,flags,input,legacy,cookie);});
+    std::lock_guard submission(self->device->list_execution);
+    const auto present_started=frame_timing() ? timing_tick():0;
+    if(self->device->suspended) return DXGI_ERROR_INVALID_CALL;
+    if(!self->host || self->device->legacy!=legacy || interval>4) return DXGI_ERROR_UNSUPPORTED;
+    DXGI_PRESENT_PARAMETERS parameters{};SIZE_T read=0;
+    if(input && (!ReadProcessMemory(GetCurrentProcess(),input,&parameters,sizeof parameters,&read) || read!=sizeof parameters)) return E_INVALIDARG;
+    if(flags || parameters.DirtyRectsCount || parameters.pScrollRect || parameters.pScrollOffset) return DXGI_ERROR_UNSUPPORTED;
+    std::lock_guard lock(self->swapchain_mutex);
+    auto* source=self->backbuffers[0];
+    if(!source) return DXGI_ERROR_INVALID_CALL;
+    Microsoft::WRL::ComPtr<IDXGISwapChain3> chain;
+    HRESULT hr=self->host->QueryInterface(IID_PPV_ARGS(&chain));
+    Microsoft::WRL::ComPtr<ID3D12Resource> output;
+    if(SUCCEEDED(hr)) hr=chain->GetBuffer(chain->GetCurrentBackBufferIndex(),IID_PPV_ARGS(&output));
+    if(FAILED(hr)) return hr;
+    const auto desc=output->GetDesc();
+    if(desc.Width!=source->desc.standard.Width || desc.Height!=source->desc.standard.Height || desc.SampleDesc.Count!=1) return DXGI_ERROR_UNSUPPORTED;
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed))capture_frame_present_input(self,source);
+    hr=transfer_present_image(self,source,output.Get(),true);if(FAILED(hr))return hr;
+    const auto value=self->present_value;
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed))capture_frame_present_output(self,output.Get());
     hr=pace_console_present(self,interval);if(FAILED(hr)) return hr;
     hr=chain->Present(0,0);
+    if(hr!=S_OK && graphics_frame_capture_requested.load(std::memory_order_relaxed))capture_frame_unrepresented(self->device,"Present failed");
     if(hr==S_OK && self->guide.active() && !self->guide_presented) {
         self->guide_presented=true;
         std::fprintf(stderr,"xone-era: local_recreation Guide composited on title output at frame %llu\n",value);
@@ -3909,7 +3932,7 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
     // a fence or pointer to dereference. Publish it only after real retirement.
     // DXGIXGetFrameStatistics remains unsupported rather than inventing timing.
     if(hr==S_OK) self->completed_present_cookie=cookie;
-    if(hr==S_OK && graphics_capture_requested.load(std::memory_order_relaxed))capture_frame_marker(self->device,graphics_capture_draws.exchange(0));
+    if(hr==S_OK && graphics_capture_requested.load(std::memory_order_relaxed))capture_frame_marker(self,source,value,graphics_capture_draws.exchange(0));
     if(present_started)self->device->timing.present+=timing_tick()-present_started;
     if(hr==S_OK && frame_timing_level() && self->timing_samples<512) {
         const auto now=timing_tick();
@@ -5080,6 +5103,14 @@ HRESULT clear_view(Context* self,BufferView* view,const FLOAT* color,FLOAT depth
             return S_OK;
         } catch(const std::bad_alloc&) { self->recording_error=E_OUTOFMEMORY;return E_OUTOFMEMORY; }
     }
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && !inside_graphics_capture) {
+        auto command=std::make_shared<RecordedCommand>();command->kind=color ? RecordedCommand::clear_color:RecordedCommand::clear_depth;
+        command->view=view;view_add_ref(view);if(color)std::copy_n(color,4,command->color.begin());
+        command->depth=depth;command->clear_flags=clear_flags;command->stencil=stencil;
+        const auto recorded=capture_frame_immediate(self,command,[self,command]{return clear_view(self,command->view,
+            command->kind==RecordedCommand::clear_color ? command->color.data():nullptr,command->depth,command->clear_flags,command->stencil);},false);
+        if(recorded!=S_FALSE)return recorded;
+    }
     auto* texture = static_cast<Texture*>(view->resource);
     HRESULT hr = S_OK;
     if (!self->command_allocator) hr=self->device->d3d12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&self->command_allocator));
@@ -5130,6 +5161,7 @@ HRESULT clear_view(Context* self,BufferView* view,const FLOAT* color,FLOAT depth
     return hr;
 }
 HRESULT generate_mips(Context* self,BufferView* view) try {
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && graphics_worker(self->device) && !self->deferred)capture_frame_unrepresented(self->device,"generate_mips");
     if(!view) return S_OK; // Reference 140586630 returns no view for null, so 1405867a0 queues nothing.
     if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return generate_mips(self,view);});
     std::unique_lock submission(self->device->list_execution,std::defer_lock);
@@ -5211,6 +5243,7 @@ HRESULT generate_mips(Context* self,BufferView* view) try {
 // Reference 1401ed300 records (SRV, MinLOD) in context order; streaming titles raise the
 // clamp as mips become resident. The clamp lives in the view, as in the native SRD.
 HRESULT set_srv_min_lod(Context* self,BufferView* view,FLOAT lod) try {
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && graphics_worker(self->device) && !self->deferred)capture_frame_unrepresented(self->device,"set_srv_min_lod");
     if(!view)return S_OK; // Reference 1401ed300 ignores a null view.
     if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return set_srv_min_lod(self,view,lod);});
     if(view->vtable!=srv_vtable().data() || view->device!=self->device || !view->resource ||
@@ -5308,6 +5341,12 @@ HRESULT clear_uav(Context* self,BufferView* view,const std::array<UINT,4>* input
         auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::clear_uav;
         command->view=view;view_add_ref(view);command->clear_values=values;command->uav_float=float_clear;
         self->recording.push_back(std::move(command));return S_OK;
+    }
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && !inside_graphics_capture) {
+        auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::clear_uav;
+        command->view=view;view_add_ref(view);command->clear_values=values;command->uav_float=float_clear;
+        const auto recorded=capture_frame_immediate(self,command,[self,command]{return clear_uav(self,command->view,&command->clear_values,command->uav_float);},false);
+        if(recorded!=S_FALSE)return recorded;
     }
     std::lock_guard submission(self->device->list_execution);
     retire_graphics_submissions(self->device,self->device->submissions.size()>=64);
@@ -5754,6 +5793,21 @@ template<class Run> void post_queued_graphics(GraphicsCallStream* stream,Run ope
     if(measure) {++graphics_calls;++graphics_queued_calls;graphics_call_ticks+=timing_tick()-started;}
 }
 // Capture the producer's bindings, then register the operation on the existing ordered worker.
+HRESULT execute_draw(Context*,UINT,UINT,INT,bool,UINT,UINT,Buffer*,UINT);
+HRESULT execute_compute(Context*,UINT,UINT,UINT,Buffer*,UINT);
+struct ImmediateDraw {
+    UINT count,first;INT base;bool indexed;UINT instances,first_instance,argument_offset;
+    HRESULT operator()(Context* state,Buffer* indirect) const {return execute_draw(state,count,first,base,indexed,instances,first_instance,indirect,argument_offset);}
+    void describe(RecordedCommand& command) const {
+        command.kind=indexed ? RecordedCommand::draw_indexed:RecordedCommand::draw;command.count=count;command.first=first;command.base=base;
+        command.instances=instances;command.first_instance=first_instance;command.indirect_offset=argument_offset;
+    }
+};
+struct ImmediateDispatch {
+    UINT x,y,z,argument_offset;
+    HRESULT operator()(Context* state,Buffer* indirect) const {return execute_compute(state,x,y,z,indirect,argument_offset);}
+    void describe(RecordedCommand& command) const {command.kind=RecordedCommand::dispatch;command.count=x;command.first=y;command.base=INT(z);command.indirect_offset=argument_offset;}
+};
 template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run run,bool preserve_batch,bool indexed=false) {
     const bool measure=frame_timing();const auto started=measure ? timing_tick():0;
     std::shared_ptr<Context> state;
@@ -5779,6 +5833,10 @@ template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run r
         return hr;
     };
     try {
+        if(graphics_frame_capture_requested.load(std::memory_order_relaxed)) {
+            auto command=std::make_shared<RecordedCommand>();run.describe(*command);command->state=capture_draw_state(state.get());command->indirect_buffer=*indirect_owner;
+            const auto captured=capture_frame_immediate(self,std::move(command),operation,preserve_batch);if(captured!=S_FALSE)return captured;
+        }
         auto* stream=self->device->published_call_stream.load(std::memory_order_acquire);
         if(!stream) {graphics_call(self->device,[] {});stream=self->device->published_call_stream.load(std::memory_order_acquire);}
         if(!stream || !self->device->legacy)return graphics_call(self->device,std::move(operation),preserve_batch);
@@ -5815,7 +5873,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         const auto refreshed=refresh_graphics_bindings(self);if(FAILED(refreshed))return refreshed;
         if((!indirect && (!count || !instances)) || !self->viewport_count)
             return graphics_call(self->device,[=] {return execute_draw(self,count,first,base,indexed,instances,first_instance,indirect,argument_offset);},true);
-        return queue_immediate(self,indirect,[=](Context* state,Buffer* captured_indirect) {return execute_draw(state,count,first,base,indexed,instances,first_instance,captured_indirect,argument_offset);},true,indexed);
+        return queue_immediate(self,indirect,ImmediateDraw{count,first,base,indexed,instances,first_instance,argument_offset},true,indexed);
     }
     if(self->device->legacy && !self->deferred && !self->replaying) {
         if(!self->draw_batch)self->draw_batch=std::make_unique<Context::DrawBatch>();
@@ -6617,7 +6675,7 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
         if(self->device->suspended)return DXGI_ERROR_INVALID_CALL;
         if(x>65535 || y>65535 || z>65535)return E_INVALIDARG;
         const auto refreshed=refresh_compute_shader(self);if(FAILED(refreshed))return refreshed;
-        return queue_immediate(self,indirect,[=](Context* state,Buffer* captured_indirect) {return execute_compute(state,x,y,z,captured_indirect,argument_offset);},false);
+        return queue_immediate(self,indirect,ImmediateDispatch{x,y,z,argument_offset},false);
     }
     std::unique_lock submission(self->device->list_execution,std::defer_lock);
     if(!self->deferred)submission.lock();
@@ -7020,6 +7078,7 @@ HRESULT execute_update(const RecordedCommand& command) {
     auto* resource=reinterpret_cast<GraphicsObject*>(command.update_resource.Get());
     auto* device=resource->vtable==buffer_vtable().data() ? static_cast<Buffer*>(resource)->device : static_cast<Texture*>(resource)->device;
     if(!graphics_worker(device))return graphics_call(device,[&] {return execute_update(command);});
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed))capture_frame_unrepresented(device,"execute_update");
     const bool buffer=resource->vtable==buffer_vtable().data();
     auto& gpu=buffer ? static_cast<Buffer*>(resource)->gpu : static_cast<Texture*>(resource)->gpu;
     void* canonical=nullptr;
@@ -7157,6 +7216,14 @@ HRESULT copy_resource(Context* self,GraphicsObject* destination,GraphicsObject* 
         command->update_resource=reinterpret_cast<IUnknown*>(destination);command->copy_source=reinterpret_cast<IUnknown*>(source);
         if(region){command->copy_region=*region;command->partial_copy=true;}
         self->recording.push_back(std::move(command));return S_OK;
+    }
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && !inside_graphics_capture) {
+        auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::copy_resource;
+        command->update_resource=reinterpret_cast<IUnknown*>(destination);command->copy_source=reinterpret_cast<IUnknown*>(source);
+        if(region){command->copy_region=*region;command->partial_copy=true;}
+        const auto recorded=capture_frame_immediate(self,command,[self,command]{return copy_resource(self,reinterpret_cast<GraphicsObject*>(command->update_resource.Get()),
+            reinterpret_cast<GraphicsObject*>(command->copy_source.Get()),command->partial_copy ? &command->copy_region:nullptr);},false);
+        if(recorded!=S_FALSE)return recorded;
     }
     auto& target=buffer ? static_cast<Buffer*>(destination)->gpu : static_cast<Texture*>(destination)->gpu;
     auto& input=buffer ? static_cast<Buffer*>(source)->gpu : static_cast<Texture*>(source)->gpu;
@@ -7331,6 +7398,14 @@ HRESULT resolve_resource(Context* self,Texture* destination,UINT destination_sub
         command->copy_region.destination_subresource=destination_subresource;command->copy_region.source_subresource=source_subresource;command->count=UINT(format);
         self->recording.push_back(std::move(command));return S_OK;
     }
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && !inside_graphics_capture) {
+        auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::resolve;
+        command->update_resource=reinterpret_cast<IUnknown*>(destination);command->copy_source=reinterpret_cast<IUnknown*>(source);
+        command->copy_region.destination_subresource=destination_subresource;command->copy_region.source_subresource=source_subresource;command->count=UINT(format);
+        const auto recorded=capture_frame_immediate(self,command,[self,command]{return resolve_resource(self,reinterpret_cast<Texture*>(command->update_resource.Get()),
+            command->copy_region.destination_subresource,reinterpret_cast<Texture*>(command->copy_source.Get()),command->copy_region.source_subresource,DXGI_FORMAT(command->count));},false);
+        if(recorded!=S_FALSE)return recorded;
+    }
     auto& target=destination->gpu;auto& input=source->gpu;bool overlap=false;
     hr=title_gpu_resources_overlap(target,input,overlap);if(FAILED(hr))return hr;
     Microsoft::WRL::ComPtr<ID3D12Resource> scratch;
@@ -7413,6 +7488,7 @@ void STDMETHODCALLTYPE context_copy_region(Context* self,GraphicsObject* destina
 }
 HRESULT copy_structure_count(Context* self,Buffer* destination,UINT offset,BufferView* source) {
     if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return copy_structure_count(self,destination,offset,source);});
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && graphics_worker(self->device) && !self->deferred)capture_frame_unrepresented(self->device,"copy_structure_count");
     std::unique_lock submission(self->device->list_execution,std::defer_lock);
     if(!self->deferred)submission.lock();
     OperationTiming timing(frame_timing() && !self->deferred ? &self->device->timing.copy:nullptr);
@@ -7722,6 +7798,7 @@ void STDMETHODCALLTYPE context_flush(Context* self) {
 }
 HRESULT submit_global_gpu_barrier(Context* self,bool idle) {
     if(!graphics_worker(self->device))return graphics_call(self->device,[=] {return submit_global_gpu_barrier(self,idle);});
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && graphics_worker(self->device) && !self->deferred)capture_frame_unrepresented(self->device,"submit_global_gpu_barrier");
     std::lock_guard submission(self->device->list_execution);
     if(self->device->suspended) return DXGI_ERROR_INVALID_CALL;
     // Reference 1401da900 queues worker command 0x29. Every recorded GPU operation is already closed into its
@@ -7762,6 +7839,7 @@ HRESULT STDMETHODCALLTYPE context_resume(Context* self) {
 }
 HRESULT execute_gpu_event(Context* self,UINT event) {
     if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_gpu_event(self,event);});
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && graphics_worker(self->device) && !self->deferred)capture_frame_unrepresented(self->device,"execute_gpu_event");
     // 11295 180017100: CS_PARTIAL_FLUSH EVENT_WRITE / PFP_SYNC_ME, not CPU sleeps.
     if(event!=0x407 && event!=0x80000001u) return DXGI_ERROR_UNSUPPORTED;
     if(self->deferred) {
@@ -7772,6 +7850,7 @@ HRESULT execute_gpu_event(Context* self,UINT event) {
 }
 HRESULT execute_gpu_wait(Context* self,UINT flags) {
     if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_gpu_wait(self,flags);});
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && graphics_worker(self->device) && !self->deferred)capture_frame_unrepresented(self->device,"execute_gpu_wait");
     // Reference 1401ffbf0/1401ed0c0 validates the same zero-flags contract before queueing or recording.
     if(flags) return DXGI_ERROR_UNSUPPORTED;
     // 11295 slot 153 -> 1800071d0: emit the current engine fence and WAIT_REG_MEM.
@@ -7891,6 +7970,7 @@ void STDMETHODCALLTYPE context_begin_query(Context* self,void* async) {
     if(!context_query_object(self,async)) (void)trap_slot<kind_context,27>(self,reinterpret_cast<std::uintptr_t>(async));
 }
 HRESULT execute_query_end(Context* self,Query* query) {
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && graphics_worker(self->device) && !self->deferred)capture_frame_unrepresented(self->device,"execute_query_end");
     if(self->deferred) {
         auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::query_end;
         command->update_resource=reinterpret_cast<IUnknown*>(query);
@@ -7974,6 +8054,7 @@ VOID CALLBACK value_write_ready(PTP_CALLBACK_INSTANCE,PVOID context,PTP_WAIT wai
     CloseThreadpoolWait(wait); // Allowed from its own callback; freed after it returns.
 }
 HRESULT execute_write_value(Context* self,void* destination,UINT value) {
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && graphics_worker(self->device) && !self->deferred)capture_frame_unrepresented(self->device,"execute_write_value");
     if(!destination || reinterpret_cast<std::uintptr_t>(destination)&3) return E_INVALIDARG;
     MEMORY_BASIC_INFORMATION info{};
     constexpr DWORD writable=PAGE_READWRITE|PAGE_EXECUTE_READWRITE|PAGE_WRITECOPY|PAGE_EXECUTE_WRITECOPY;

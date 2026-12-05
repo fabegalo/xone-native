@@ -9,10 +9,13 @@ struct CaptureRegion {
 struct CaptureMapping {UINT64 region,offset,bytes;UINT esram,reserved=0;};
 struct CapturePatch {UINT64 region,offset;CaptureBytes bytes;};
 struct CaptureImage {UINT object;UINT64 bytes;std::string hash;};
-struct CaptureConfig {std::wstring path;UINT frame_draws=4000,commands=16;bool armed=false;UINT observations=0;std::string title_hash,abi_hash,runtime_hash;};
+struct CaptureFrameInfo {UINT64 first=0,last=0;UINT source=0,width=0,height=0,format=0,display=0,reserved=0;};
+struct CaptureRead {UINT64 region,offset,bytes;};
+struct CaptureConfig {std::wstring path;UINT frame_draws=4000,commands=16;bool armed=false,frame=false;UINT observations=0;std::string title_hash,abi_hash,runtime_hash;};
 std::mutex capture_configuration_mutex;
 std::unique_ptr<CaptureConfig> capture_configuration;
 thread_local bool inside_graphics_capture=false;
+struct CaptureScope {bool prior=inside_graphics_capture;CaptureScope(){inside_graphics_capture=true;}~CaptureScope(){inside_graphics_capture=prior;}};
 void capture_require(HRESULT result,const char* what) {if(FAILED(result))throw capture::Error(std::string(what)+" HRESULT="+std::to_string(UINT(result)));}
 template<class T> CaptureBytes capture_pod_bytes(const T& value) {capture::Writer out;out.pod(value);return std::move(out.bytes);}
 bool capture_draw_operation(UINT kind) {return kind==RecordedCommand::draw || kind==RecordedCommand::draw_indexed || kind==RecordedCommand::dispatch;}
@@ -25,9 +28,10 @@ struct CaptureBuilder {
     Device* device;
     std::unordered_map<GraphicsObject*,UINT> ids;
     std::vector<CaptureBytes> objects;
+    std::vector<Microsoft::WRL::ComPtr<IUnknown>> retained;
     std::map<UINT64,CaptureRegion> regions;
     std::map<std::pair<UINT64,UINT64>,CaptureMapping> mappings;
-    struct Used {GraphicsObject* object;bool write;UINT first;};
+    struct Used {GraphicsObject* object;bool write;UINT first;TitleGpuCaptureWatch watch;UINT64 writes=0,reads=0;std::vector<CaptureRead> ranges;TitleGpuClearState clear;};
     std::vector<Used> used;
     std::vector<CapturePatch> initial,expected;
     std::vector<CaptureImage> images;
@@ -104,7 +108,7 @@ struct CaptureBuilder {
             else use(view->resource,true);
         } else throw capture::Error("unsupported capture object");
         // Dependencies were inserted first, so every file reference points backwards.
-        account(out.bytes.size()+8);const auto id=UINT(objects.size()+1);ids.emplace(value,id);objects.push_back(std::move(out.bytes));return id;
+        account(out.bytes.size()+8);retained.emplace_back(reinterpret_cast<IUnknown*>(value));const auto id=UINT(objects.size()+1);ids.emplace(value,id);objects.push_back(std::move(out.bytes));return id;
     }
     template<class T,std::size_t N> void slots(capture::Writer& out,const std::array<T*,N>& values) {for(auto* value:values)out.pod(object(value));}
     CaptureBytes state(Context& state) {
@@ -124,9 +128,41 @@ struct CaptureBuilder {
     void patches(capture::Writer& out,const std::vector<CapturePatch>& patches) {
         out.pod(UINT(patches.size()));for(const auto& patch:patches){out.pod(patch.region);out.pod(patch.offset);out.blob(patch.bytes);}
     }
-    CaptureBytes file(UINT flags,const std::vector<CaptureBytes>& commands,const CaptureConfig& provenance) {
-        capture::Writer out;out.string("era_command_stream");out.pod(UINT(5));out.pod(flags);
+    std::vector<CaptureBytes> encode(CommandList* list,const Context& inherited,const CurrentVersions& versions) {
+        std::vector<CaptureBytes> commands;
+        const auto version=[&](Buffer*& slot) {const auto found=versions.find(slot);if(found==versions.end())return;auto* next=reinterpret_cast<Buffer*>(found->second.Get());
+            if(next==slot)return;if(next)add_ref(next);if(slot)buffer_release(slot);slot=next;};
+        std::vector<std::unique_ptr<Context>> owners;
+        for(const auto& original:list->commands) {
+            if(!capture_supported_operation(original->kind))throw capture::Error("unrepresented command-list operation");
+            capture::Writer command;command.pod(UINT(original->kind));
+            if(!capture_draw_operation(original->kind)) {
+                if(original->kind==RecordedCommand::copy_resource || original->kind==RecordedCommand::resolve) {
+                    auto* destination=reinterpret_cast<GraphicsObject*>(original->update_resource.Get());
+                    command.pod(this->object(destination));command.pod(this->object(reinterpret_cast<GraphicsObject*>(original->copy_source.Get())));
+                    const auto& r=original->copy_region;
+                    command.pod(std::array<UINT,5>{r.destination_subresource,r.x,r.y,r.z,r.source_subresource});command.pod(r.box);
+                    command.pod(UINT(r.has_box));command.pod(UINT(original->partial_copy));command.pod(original->count);this->use(destination,true);
+                } else {
+                    command.pod(this->object(original->view));command.pod(original->color);command.pod(original->depth);
+                    command.pod(original->clear_flags);command.pod(original->stencil);command.pod(original->clear_values);command.pod(UINT(original->uav_float));
+                }
+                this->account(command.bytes.size()+8);commands.push_back(std::move(command.bytes));continue;
+            }
+            auto state=capture_draw_state(original->state.get());resolve_command_bindings(*state,inherited);
+            for(auto& stage:state->constants)for(auto& slot:stage)version(slot);for(auto& slot:state->vertex_buffers)version(slot);version(state->index_buffer);
+            if(original->kind==RecordedCommand::dispatch)capture_require(refresh_compute_shader(state.get()),"capture compute state");
+            else capture_require(refresh_graphics_bindings(state.get()),"capture draw state");
+            command.pod(original->count);command.pod(original->first);command.pod(original->base);
+            command.pod(original->instances);command.pod(original->first_instance);command.pod(this->object(reinterpret_cast<GraphicsObject*>(original->indirect_buffer.Get())));command.pod(original->indirect_offset);
+            command.blob(this->state(*state));this->account(command.bytes.size()+8);commands.push_back(std::move(command.bytes));owners.push_back(std::move(state));
+        }
+        return commands;
+    }
+    CaptureBytes file(UINT flags,const std::vector<CaptureBytes>& commands,const CaptureConfig& provenance,const CaptureFrameInfo* frame=nullptr,const std::string& output_hash={}) {
+        capture::Writer out;out.string(frame ? "era_frame_stream":"era_command_stream");out.pod(UINT(frame ? 6:5));out.pod(flags);
         out.string(provenance.title_hash);out.string(provenance.abi_hash);out.string(xg_identity);out.string(provenance.runtime_hash);
+        if(frame){out.pod(*frame);out.string(output_hash);}
         out.pod(UINT(regions.size()));for(const auto& [key,region]:regions)out.pod(region);
         out.pod(UINT(mappings.size()));for(const auto& [key,mapping]:mappings)out.pod(mapping);
         patches(out,initial);out.pod(UINT(objects.size()));for(const auto& object:objects)out.blob(object);
@@ -135,13 +171,182 @@ struct CaptureBuilder {
     }
 };
 
-void capture_frame_marker(Device*,UINT64 draws) {
-    std::lock_guard lock(capture_configuration_mutex);
-    if(capture_configuration && draws>=capture_configuration->frame_draws)capture_configuration->armed=true;
+std::string capture_native_frame_image(Device*,ID3D12Resource*);
+struct CaptureFrame {
+    CaptureBuilder builder;
+    CaptureFrameInfo info;
+    Microsoft::WRL::ComPtr<IUnknown> chain;
+    std::vector<CaptureBytes> packets;
+    std::map<UINT64,std::vector<std::pair<UINT64,UINT64>>> covered;
+    UINT commands=0;
+    bool presented=false;
+    ULONGLONG started=GetTickCount64();
+    std::string output_hash;
+    explicit CaptureFrame(DxgiObject* value,Texture* source,UINT64 first):builder(value->device),chain(reinterpret_cast<IUnknown*>(value)) {
+        info.first=first;info.source=builder.object(source);info.width=source->desc.standard.Width;info.height=source->desc.standard.Height;
+        info.format=UINT(strip_srgb(value->requested_desc.Format));info.display=value->display ? 1:0;
+    }
+    void limit() const {if(GetTickCount64()-started>120000 || packets.size()>=capture::record_limit)throw capture::Error("frame capture duration/packet limit");}
+    void span(TitleGpuCaptureSpan& source,std::vector<CapturePatch>& destination,bool initial) {
+        builder.remember_mapping(source);builder.account(88);
+        const auto emit=[&](SIZE_T offset,SIZE_T bytes) {
+            if(bytes>capture::byte_limit-builder.captured_bytes-builder.metadata_bytes)throw capture::Error("frame capture memory budget");
+            CaptureBytes data(source.bytes.begin()+offset,source.bytes.begin()+offset+bytes);builder.captured_bytes+=bytes;
+            destination.push_back({source.region,source.offset+offset,std::move(data)});
+        };
+        if(!initial){emit(0,source.bytes.size());return;}
+        // A later alias may already contain a preceding GPU result: never load that future image at frame start.
+        const UINT64 space=source.esram_page==UINT_MAX ? source.region:0;
+        const UINT64 first=source.esram_page==UINT_MAX ? source.offset:UINT64(source.esram_page)*65536+source.offset-source.mapping_offset;
+        const UINT64 last=first+source.bytes.size();auto& ranges=covered[space];UINT64 cursor=first;
+        for(const auto& range:ranges) {
+            if(range.second<=cursor)continue;if(range.first>=last)break;
+            if(cursor<range.first)emit(SIZE_T(cursor-first),SIZE_T((std::min)(last,range.first)-cursor));
+            cursor=(std::max)(cursor,range.second);if(cursor>=last)break;
+        }
+        if(cursor<last)emit(SIZE_T(cursor-first),SIZE_T(last-cursor));
+        ranges.emplace_back(first,last);std::sort(ranges.begin(),ranges.end());
+        for(SIZE_T i=1;i<ranges.size();) {
+            if(ranges[i].first<=ranges[i-1].second){ranges[i-1].second=(std::max)(ranges[i-1].second,ranges[i].second);ranges.erase(ranges.begin()+i);}
+            else ++i;
+        }
+    }
+    void inputs(std::vector<CapturePatch>& patches,std::vector<CaptureRead>& reads) {
+        for(auto& entry:builder.used) {
+            auto& gpu=builder.gpu(entry.object);bool initial=!entry.watch.state;
+            if(entry.object->vtable==texture_vtable().data()) {
+                auto* texture=static_cast<Texture*>(entry.object);UINT resident=0;
+                if(texture->layout.streaming && (title_gpu_texture_first_resident_mip(gpu,resident)!=S_OK || resident!=entry.first))throw capture::Error("frame residency changed");
+            }
+            if(initial) {
+                if(gpu.clear.bypass_htile)throw capture::Error("frame input uses unrepresented HTILE bypass state");
+                auto owner=std::make_shared<Microsoft::WRL::ComPtr<IUnknown>>(reinterpret_cast<IUnknown*>(entry.object));
+                if(observe_title_gpu_capture(gpu,entry.first,std::move(owner),entry.watch)!=S_OK)throw capture::Error("frame input observation unavailable");
+                entry.clear=gpu.clear;
+            } else if(gpu.clear.depth!=entry.clear.depth || gpu.clear.stencil!=entry.clear.stencil || gpu.clear.known!=entry.clear.known || gpu.clear.bypass_htile!=entry.clear.bypass_htile)
+                throw capture::Error("frame clear registers changed without a recorded operation");
+            UINT64 writes=0,publications=0;
+            capture_require(title_gpu_capture_cpu_epochs(entry.watch,writes,publications),"frame observation invalidated");
+            if(!initial && publications!=entry.reads)reads.insert(reads.end(),entry.ranges.begin(),entry.ranges.end());
+            if(initial || writes!=entry.writes) {
+                std::vector<TitleGpuCaptureSpan> spans;
+                if(snapshot_title_gpu_capture_observed(entry.watch,spans,capture::byte_limit-builder.captured_bytes-builder.metadata_bytes,writes,&publications)!=S_OK)
+                    throw capture::Error("frame input snapshot unavailable/budget");
+                for(auto& source:spans) {
+                    if(initial)entry.ranges.push_back({source.region,source.offset,UINT64(source.bytes.size())});
+                    span(source,initial ? builder.initial:patches,initial);
+                }
+            }
+            entry.writes=writes;entry.reads=publications;
+        }
+    }
+    void packet(UINT kind,UINT flags,std::vector<CaptureBytes> operations) {
+        limit();if(operations.size()>capture::record_limit-commands)throw capture::Error("frame operation limit");
+        if(presented)throw capture::Error("operation after captured Present input");if(kind==3)presented=true;
+        commands+=UINT(operations.size());std::vector<CapturePatch> patches;std::vector<CaptureRead> reads;
+        if(kind!=2)inputs(patches,reads);
+        capture::Writer out;out.pod(kind);out.pod(flags);out.array(reads);builder.patches(out,patches);
+        out.pod(UINT(operations.size()));for(const auto& operation:operations)out.blob(operation);
+        builder.account(32+reads.size()*sizeof(CaptureRead)+patches.size()*24);packets.push_back(std::move(out.bytes));
+    }
+    void completed() {
+        for(auto& entry:builder.used) {
+            UINT64 writes=0,reads=0;capture_require(title_gpu_capture_cpu_epochs(entry.watch,writes,reads),"frame operation invalidated observation");
+            if(writes!=entry.writes)throw capture::Error("concurrent CPU writes inside a recorded operation");
+            entry.clear=builder.gpu(entry.object).clear;
+        }
+    }
+};
+std::unique_ptr<CaptureFrame> capture_frame;
+void stop_frame_capture(const char* reason) {
+    std::fprintf(stderr,"xone-era: whole-frame capture refused: %s\n",reason);
+    capture_frame.reset();capture_configuration.reset();graphics_capture_requested=false;graphics_frame_capture_requested=false;
+}
+void capture_frame_unrepresented(Device* device,const char* operation) {
+    if(inside_graphics_capture)return;CaptureScope inside;std::lock_guard lock(capture_configuration_mutex);
+    if(capture_frame && capture_frame->builder.device==device)stop_frame_capture(operation);
+}
+void capture_frame_boundary(Device* device) {
+    if(inside_graphics_capture)return;CaptureScope inside;std::lock_guard lock(capture_configuration_mutex);
+    if(capture_frame && capture_frame->builder.device==device)try {capture_frame->packet(2,0,{});}catch(const std::exception& e){stop_frame_capture(e.what());}
+}
+HRESULT capture_frame_immediate(Context* self,std::shared_ptr<RecordedCommand> command,std::function<HRESULT()> operation,bool preserve_batch) {
+    if(inside_graphics_capture)return S_FALSE;
+    return graphics_call(self->device,[&]() -> HRESULT {
+        CaptureScope inside;std::lock_guard lock(capture_configuration_mutex);
+        if(!capture_frame || capture_frame->builder.device!=self->device)return S_FALSE;
+        try {
+            if(!capture_supported_operation(command->kind))throw capture::Error("unrepresented immediate operation");
+            CommandList list;list.commands.push_back(std::move(command));CurrentVersions versions;Context inherited;
+            capture_frame->packet(1,0,capture_frame->builder.encode(&list,inherited,versions));
+        }catch(const std::exception& e){stop_frame_capture(e.what());return S_FALSE;}
+        try {const auto result=operation();if(FAILED(result))stop_frame_capture("immediate operation failed");
+            else try {capture_frame->completed();}catch(const std::exception& e){stop_frame_capture(e.what());}return result;}
+        catch(...) {stop_frame_capture("immediate operation raised");throw;}
+    },preserve_batch);
+}
+void capture_frame_present_input(DxgiObject* self,Texture* source) {
+    CaptureScope inside;std::lock_guard lock(capture_configuration_mutex);
+    if(!capture_frame)return;
+    try {
+        if(capture_frame->chain.Get()!=reinterpret_cast<IUnknown*>(self) || self->guide.active() || capture_frame->info.width!=source->desc.standard.Width || capture_frame->info.height!=source->desc.standard.Height)
+            throw capture::Error("frame swapchain/Guide/size changed");
+        capture_frame->info.source=capture_frame->builder.object(source);capture_frame->packet(3,0,{});
+    }catch(const std::exception& e){stop_frame_capture(e.what());}
+}
+void capture_frame_present_output(DxgiObject* self,ID3D12Resource* output) {
+    CaptureScope inside;std::lock_guard lock(capture_configuration_mutex);
+    if(!capture_frame)return;
+    try {
+        if(capture_frame->chain.Get()!=reinterpret_cast<IUnknown*>(self))throw capture::Error("frame swapchain changed");
+        capture_frame->info.format=UINT(output->GetDesc().Format);capture_frame->output_hash=capture_native_frame_image(self->device,output);
+    }catch(const std::exception& e){stop_frame_capture(e.what());}
+}
+void capture_frame_marker(DxgiObject* self,Texture* source,UINT64 value,UINT64 draws) {
+    CaptureScope inside;std::lock_guard lock(capture_configuration_mutex);
+    if(!capture_configuration)return;
+    if(!capture_configuration->frame){if(draws>=capture_configuration->frame_draws)capture_configuration->armed=true;return;}
+    try {
+        if(!capture_frame) {
+            if(draws<capture_configuration->frame_draws || self->guide.active())return;
+            capture_frame=std::make_unique<CaptureFrame>(self,source,value);return;
+        }
+        auto& frame=*capture_frame;frame.limit();
+        if(frame.chain.Get()!=reinterpret_cast<IUnknown*>(self) || value!=frame.info.first+1 || frame.commands<capture_configuration->commands || frame.output_hash.empty())
+            throw capture::Error("incomplete frame presentation boundaries");
+        frame.info.last=value;
+        for(const auto& entry:frame.builder.used) {
+            UINT64 writes=0,reads=0;capture_require(title_gpu_capture_cpu_epochs(entry.watch,writes,reads),"frame observation changed at Present");
+            if(entry.write || frame.builder.ids.at(entry.object)==frame.info.source) {
+                if(entry.object->vtable==texture_vtable().data()) {
+                    CaptureImage image{frame.builder.ids.at(entry.object),0,{}};
+                    const auto hr=snapshot_title_gpu_capture_image(frame.builder.gpu(entry.object),image.hash,image.bytes,true);
+                    capture_require(hr,"frame native image");if(hr==S_OK)frame.builder.images.push_back(std::move(image));
+                }
+                frame.builder.memory(entry.object,entry.first,frame.builder.expected);
+            }
+        }
+        auto bytes=frame.builder.file(self->device->creation_flags,frame.packets,*capture_configuration,&frame.info,frame.output_hash);
+        capture::save(capture_configuration->path,bytes);
+        std::fprintf(stderr,"xone-era: whole-frame capture complete packets=%zu commands=%u bytes=%zu presents=%llu..%llu\n",frame.packets.size(),frame.commands,bytes.size(),frame.info.first,frame.info.last);
+        capture_frame.reset();capture_configuration.reset();graphics_capture_requested=false;graphics_frame_capture_requested=false;
+    }catch(const std::exception& e){stop_frame_capture(e.what());}
 }
 HRESULT capture_command_list(Context* self,CommandList* list,const std::shared_ptr<Context>& inherited,const std::shared_ptr<CurrentVersions>& versions) {
     if(inside_graphics_capture || !self->device->legacy)return S_FALSE;
     std::unique_lock configuration(capture_configuration_mutex);
+    if(capture_configuration && capture_configuration->frame) {
+        if(!capture_frame)return S_FALSE;configuration.unlock();
+        return graphics_call(self->device,[&]() -> HRESULT {
+            CaptureScope inside;std::lock_guard lock(capture_configuration_mutex);
+            if(!capture_frame || capture_frame->builder.device!=self->device)return S_FALSE;
+            try {capture_frame->packet(0,list->context_flags,capture_frame->builder.encode(list,*inherited,*versions));}
+            catch(const std::exception& e){stop_frame_capture(e.what());return S_FALSE;}
+            try {const auto result=execute_command_list(self,list,*inherited,*versions);if(FAILED(result))stop_frame_capture("command list failed");
+                else try {capture_frame->completed();}catch(const std::exception& e){stop_frame_capture(e.what());}return result;}
+            catch(...) {stop_frame_capture("command list raised");throw;}
+        },true);
+    }
     if(!capture_configuration || !capture_configuration->armed || list->commands.size()<capture_configuration->commands)return S_FALSE;
     for(const auto& command:list->commands)if(!capture_supported_operation(command->kind))return S_FALSE;
     const auto provenance=*capture_configuration;const auto path=provenance.path;configuration.unlock();
@@ -150,33 +355,7 @@ HRESULT capture_command_list(Context* self,CommandList* list,const std::shared_p
         bool executed=false;HRESULT execution_result=E_FAIL;
         try {
             finish_draw_batch(self);retire_graphics_submissions(self->device,true);
-            CaptureBuilder builder(self->device);std::vector<CaptureBytes> commands;
-            const auto version=[&](Buffer*& slot) {const auto found=versions->find(slot);if(found==versions->end())return;auto* next=reinterpret_cast<Buffer*>(found->second.Get());
-                if(next==slot)return;if(next)add_ref(next);if(slot)buffer_release(slot);slot=next;};
-            std::vector<std::unique_ptr<Context>> owners;
-            for(const auto& original:list->commands) {
-                capture::Writer command;command.pod(UINT(original->kind));
-                if(!capture_draw_operation(original->kind)) {
-                    if(original->kind==RecordedCommand::copy_resource || original->kind==RecordedCommand::resolve) {
-                        auto* destination=reinterpret_cast<GraphicsObject*>(original->update_resource.Get());
-                        command.pod(builder.object(destination));command.pod(builder.object(reinterpret_cast<GraphicsObject*>(original->copy_source.Get())));
-                        const auto& r=original->copy_region;
-                        command.pod(std::array<UINT,5>{r.destination_subresource,r.x,r.y,r.z,r.source_subresource});command.pod(r.box);
-                        command.pod(UINT(r.has_box));command.pod(UINT(original->partial_copy));command.pod(original->count);builder.use(destination,true);
-                    } else {
-                        command.pod(builder.object(original->view));command.pod(original->color);command.pod(original->depth);
-                        command.pod(original->clear_flags);command.pod(original->stencil);command.pod(original->clear_values);command.pod(UINT(original->uav_float));
-                    }
-                    builder.account(command.bytes.size()+8);commands.push_back(std::move(command.bytes));continue;
-                }
-                auto state=capture_draw_state(original->state.get());resolve_command_bindings(*state,*inherited);
-                for(auto& stage:state->constants)for(auto& slot:stage)version(slot);for(auto& slot:state->vertex_buffers)version(slot);version(state->index_buffer);
-                if(original->kind==RecordedCommand::dispatch)capture_require(refresh_compute_shader(state.get()),"capture compute state");
-                else capture_require(refresh_graphics_bindings(state.get()),"capture draw state");
-                command.pod(original->count);command.pod(original->first);command.pod(original->base);
-                command.pod(original->instances);command.pod(original->first_instance);command.pod(builder.object(reinterpret_cast<GraphicsObject*>(original->indirect_buffer.Get())));command.pod(original->indirect_offset);
-                command.blob(builder.state(*state));builder.account(command.bytes.size()+8);commands.push_back(std::move(command.bytes));owners.push_back(std::move(state));
-            }
+            CaptureBuilder builder(self->device);auto commands=builder.encode(list,*inherited,*versions);
             // Reading preimages and checks is opt-in capture overhead, never replay timing.
             for(const auto& entry:builder.used)builder.memory(entry.object,entry.first,builder.initial);
             executed=true;execution_result=execute_command_list(self,list,*inherited,*versions);capture_require(execution_result,"captured command list");
@@ -206,7 +385,7 @@ HRESULT capture_command_list(Context* self,CommandList* list,const std::shared_p
 }
 }
 
-HRESULT configure_graphics_capture(const std::wstring& path,UINT minimum_frame_draws,UINT minimum_commands,const std::string& title_sha256,const std::wstring& original_combase) try {
+HRESULT configure_graphics_capture(const std::wstring& path,UINT minimum_frame_draws,UINT minimum_commands,const std::string& title_sha256,const std::wstring& original_combase,bool whole_frame) try {
     if(path.empty() || !minimum_commands || minimum_commands>capture::record_limit)return E_INVALIDARG;
     const auto file=detail::file_path(path);
     if(std::filesystem::exists(file) || std::filesystem::exists(std::filesystem::path(file.wstring()+L".pending")))return HRESULT_FROM_WIN32(ERROR_FILE_EXISTS);
@@ -215,15 +394,17 @@ HRESULT configure_graphics_capture(const std::wstring& path,UINT minimum_frame_d
     if(capture_configuration)return HRESULT_FROM_WIN32(ERROR_BUSY);
     std::array<wchar_t,32768> executable{};const auto count=GetModuleFileNameW(nullptr,executable.data(),DWORD(executable.size()));if(!count || count>=executable.size())return E_FAIL;
     auto pending=std::make_unique<CaptureConfig>();auto& config=*pending;
-    config.path=file.wstring();config.frame_draws=minimum_frame_draws;config.commands=minimum_commands;config.armed=minimum_frame_draws==0;
+    config.path=file.wstring();config.frame_draws=minimum_frame_draws;config.commands=minimum_commands;config.frame=whole_frame;config.armed=!whole_frame && minimum_frame_draws==0;
     config.title_hash=title_sha256;config.abi_hash=original_combase.empty() ? std::string{}:capture::file_digest(original_combase);config.runtime_hash=capture::file_digest(executable.data());
-    capture_configuration=std::move(pending);graphics_capture_draws=0;graphics_capture_requested=true;return S_OK;
+    capture_configuration=std::move(pending);graphics_capture_draws=0;graphics_capture_requested=true;graphics_frame_capture_requested=whole_frame;return S_OK;
 } catch(...){return E_FAIL;}
 
 namespace {
 struct CaptureDocument {
     CaptureBytes storage;
     UINT schema=0,flags=0;
+    CaptureFrameInfo frame;
+    std::string frame_output_hash;
     std::string title_hash,abi_hash,xg_hash,capture_runtime_hash;
     std::vector<CaptureRegion> regions;
     std::vector<CaptureMapping> mappings;
@@ -231,6 +412,17 @@ struct CaptureDocument {
     std::vector<Patch> initial,expected;
     std::vector<CaptureImage> images;
     std::vector<std::span<const std::uint8_t>> objects,commands;
+    struct Packet {UINT kind,flags;std::vector<CaptureRead> reads;std::vector<Patch> patches;std::vector<std::span<const std::uint8_t>> commands;};
+    std::vector<Packet> packets;
+    bool whole_frame() const {return schema==6;}
+    void range(UINT64 identity,UINT64 offset,UINT64 bytes) const {
+        const auto& parent=region(identity);
+        if(!bytes || offset>parent.size || bytes>parent.size-offset)throw capture::Error("invalid capture memory range");
+        for(UINT64 cursor=offset;cursor<offset+bytes;) {
+            const CaptureMapping* covering=nullptr;for(const auto& m:mappings)if(m.region==identity && cursor>=m.offset && cursor-m.offset<m.bytes){covering=&m;break;}
+            if(!covering)throw capture::Error("capture touches an uncommitted range");cursor=(std::min)(offset+bytes,covering->offset+covering->bytes);
+        }
+    }
     const CaptureRegion& region(UINT64 address) const {
         for(const auto& r:regions)if(r.address==address)return r;
         throw capture::Error("capture references an unknown region");
@@ -240,11 +432,17 @@ struct CaptureDocument {
         throw capture::Error("capture pointer escapes its owned regions");
     }
     explicit CaptureDocument(const std::wstring& path):storage(capture::load(path)) {
-        capture::Reader in{storage};if(in.string(64)!="era_command_stream")throw capture::Error("unsupported capture scope");
-        schema=in.pod<UINT>();if(schema!=4 && schema!=5)throw capture::Error("unsupported capture schema");
+        capture::Reader in{storage};const auto scope=in.string(64);schema=in.pod<UINT>();
+        if(!((scope=="era_command_stream" && (schema==4 || schema==5)) || (scope=="era_frame_stream" && schema==6)))throw capture::Error("unsupported capture scope/schema");
         flags=in.pod<UINT>();if(flags!=0x04000000)throw capture::Error("unsupported captured device profile");
         title_hash=in.string(64);abi_hash=in.string(64);xg_hash=in.string(64);capture_runtime_hash=in.string(64);
         for(const auto* hash:{&title_hash,&abi_hash,&xg_hash,&capture_runtime_hash})if(!hash->empty() && (hash->size()!=64 || hash->find_first_not_of("0123456789abcdef")!=std::string::npos))throw capture::Error("invalid capture provenance hash");
+        if(whole_frame()) {
+            frame=in.pod<CaptureFrameInfo>();frame_output_hash=in.string(64);
+            if(!frame.first || frame.first==UINT64_MAX || frame.last!=frame.first+1 || !frame.source || !frame.width || !frame.height ||
+                frame.width>16384 || frame.height>16384 || UINT64(frame.width)*frame.height*8>capture::byte_limit || frame.display>1 || frame.reserved ||
+                frame_output_hash.size()!=64 || frame_output_hash.find_first_not_of("0123456789abcdef")!=std::string::npos)throw capture::Error("invalid whole-frame boundaries/description");
+        }
         const auto count=[&] {const auto n=in.pod<UINT>();if(n>capture::record_limit)throw capture::Error("capture record count exceeds limit");return n;};
         for(UINT n=count();n--;) {
             const auto r=in.pod<CaptureRegion>();
@@ -274,14 +472,29 @@ struct CaptureDocument {
         };
         patches(initial);
         for(UINT n=count();n--;)objects.push_back(in.blob());
-        for(UINT n=count();n--;)commands.push_back(in.blob());
+        if(!whole_frame())for(UINT n=count();n--;)commands.push_back(in.blob());
+        else {
+            UINT operations=0;
+            for(UINT n=count();n--;) {
+                capture::Reader packet{in.blob()};Packet p;p.kind=packet.pod<UINT>();p.flags=packet.pod<UINT>();
+                p.reads=packet.array<CaptureRead>();for(const auto& read:p.reads)range(read.region,read.offset,read.bytes);
+                const auto patch_count=packet.pod<UINT>();if(patch_count>capture::record_limit)throw capture::Error("frame patch count limit");
+                for(UINT i=0;i<patch_count;++i){const auto identity=packet.pod<UINT64>(),offset=packet.pod<UINT64>();auto bytes=packet.blob();range(identity,offset,bytes.size());p.patches.push_back({identity,offset,bytes});}
+                const auto operation_count=packet.pod<UINT>();if(operation_count>capture::record_limit-operations)throw capture::Error("frame operation count limit");operations+=operation_count;
+                for(UINT i=0;i<operation_count;++i)p.commands.push_back(packet.blob());packet.end();
+                if(p.kind>3 || (p.kind!=0 && p.flags) || (p.kind==1 && operation_count!=1) || (p.kind==0 && !operation_count) ||
+                    (p.kind>=2 && operation_count) || (p.kind==2 && (!p.reads.empty() || !p.patches.empty())) || (p.kind==3 && n))throw capture::Error("invalid frame packet order/shape");
+                packets.push_back(std::move(p));
+            }
+            if(!operations || packets.empty() || packets.back().kind!=3 || frame.source>objects.size())throw capture::Error("incomplete captured frame");
+        }
         patches(expected);
         for(UINT n=count();n--;) {
             CaptureImage image{in.pod<UINT>(),in.pod<UINT64>(),in.string(64)};
             if(!image.object || image.object>objects.size() || !image.bytes || image.bytes>capture::byte_limit || image.hash.size()!=64 || image.hash.find_first_not_of("0123456789abcdef")!=std::string::npos)throw capture::Error("invalid captured image check");
             images.push_back(std::move(image));
         }in.end();
-        if(objects.empty() || commands.empty() || expected.empty())throw capture::Error("capture has no verifiable graphics workload");
+        if(objects.empty() || (commands.empty() && packets.empty()) || expected.empty())throw capture::Error("capture has no verifiable graphics workload");
     }
 };
 struct CaptureMemory {
@@ -330,6 +543,14 @@ struct CaptureMemory {
             capture_require(prepare_title_cpu_access(destination,p.bytes.size(),true),"restore capture input");
             capture_require(copy_title_cpu_memory(destination,p.bytes.data(),p.bytes.size()),"restore capture bytes");}
     }
+    void apply(const CaptureDocument::Packet& packet) {
+        for(const auto& read:packet.reads)capture_require(prepare_title_cpu_access(address(read.region+read.offset,read.bytes),SIZE_T(read.bytes),false),"replay CPU publication");
+        for(const auto& patch:packet.patches) {
+            auto* target=address(patch.region+patch.offset,patch.bytes.size());
+            capture_require(prepare_title_cpu_access(target,patch.bytes.size(),true),"replay CPU write access");
+            capture_require(copy_title_cpu_memory(target,patch.bytes.data(),patch.bytes.size()),"replay CPU publication bytes");
+        }
+    }
     std::string verify() {
         detail::Sha256 digest;
         for(const auto& p:document.expected) {
@@ -344,6 +565,7 @@ struct CaptureObjects {
     Device* device;const CaptureDocument& document;CaptureMemory& memory;
     std::vector<Microsoft::WRL::ComPtr<IUnknown>> objects{1};
     std::vector<CaptureObject> kinds{CaptureObject::buffer};
+    std::vector<std::pair<Texture*,TitleGpuClearState>> initial_clears;
     CaptureObjects(Device* d,const CaptureDocument& f,CaptureMemory& m):device(d),document(f),memory(m) {}
     template<class T> T* get(UINT id) const {
         if(!id)return nullptr;if(id>=objects.size())throw capture::Error("capture object reference is not backwards");
@@ -399,6 +621,7 @@ struct CaptureObjects {
                     auto* texture=static_cast<Texture*>(raw);
                     if(texture->layout.bytes!=bytes || texture->layout.streaming!=(streaming!=0)) {texture_release(texture);raw=nullptr;throw capture::Error("captured texture layout changed");}
                     texture->gpu.clear.depth=depth;texture->gpu.clear.stencil=UINT8(stencil);texture->gpu.clear.known=UINT8(known);
+                    initial_clears.emplace_back(texture,texture->gpu.clear);
                 }break;
             }
             case CaptureObject::shader: {
@@ -469,9 +692,10 @@ struct CaptureObjects {
         for(UINT i=0;i<s.pixel_uavs.size();++i)if(s.pixel_uavs[i])s.ps_uav_mask|=1u<<i;
         return state;
     }
-    std::unique_ptr<CommandList> command_list() {
+    std::unique_ptr<CommandList> command_list(const std::vector<std::span<const std::uint8_t>>& commands,UINT flags=0) {
         auto list=std::make_unique<CommandList>();list->device=device;list->vtable=command_list_vtable().data();list->flags=1;list->refcount=0;retain_device(device);
-        for(auto bytes:document.commands) {
+        list->context_flags=flags;
+        for(auto bytes:commands) {
             capture::Reader in{bytes};auto command=std::make_shared<RecordedCommand>();const auto kind=in.pod<UINT>();
             if(!capture_supported_operation(kind) || (document.schema==4 && !capture_draw_operation(kind)))throw capture::Error("unsupported captured operation");
             command->kind=RecordedCommand::Kind(kind);
@@ -551,6 +775,68 @@ struct CaptureGpuSpan {
     }
 };
 struct CapturePass {double wall=0,gpu_span=0,producer=0,worker=0,wait=0,constants=0,buffers=0,reserve=0;UINT64 synchronous=0,queued=0;};
+std::string capture_native_frame_image(Device* device,ID3D12Resource* source) {
+    const auto desc=source->GetDesc();
+    if(desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count!=1 || desc.MipLevels!=1 || desc.DepthOrArraySize!=1)throw capture::Error("unsupported frame output shape");
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};UINT rows=0;UINT64 row_bytes=0,bytes=0;
+    device->d3d12->GetCopyableFootprints(&desc,0,1,0,&footprint,&rows,&row_bytes,&bytes);
+    if(!bytes || bytes>capture::byte_limit)throw capture::Error("frame output exceeds budget");
+    D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC buffer{};buffer.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;buffer.Width=bytes;
+    buffer.Height=buffer.DepthOrArraySize=buffer.MipLevels=1;buffer.SampleDesc.Count=1;buffer.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    Microsoft::WRL::ComPtr<ID3D12Resource> readback;Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    capture_require(device->d3d12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&buffer,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&readback)),"frame output readback");
+    capture_require(device->d3d12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&allocator)),"frame output allocator");
+    capture_require(device->d3d12->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,allocator.Get(),nullptr,IID_PPV_ARGS(&list)),"frame output list");
+    capture_require(device->d3d12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)),"frame output fence");
+    D3D12_RESOURCE_BARRIER barrier{};barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition={source,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE};list->ResourceBarrier(1,&barrier);
+    D3D12_TEXTURE_COPY_LOCATION from{},to{};from.pResource=source;from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    to.pResource=readback.Get();to.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;to.PlacedFootprint=footprint;
+    list->CopyTextureRegion(&to,0,0,0,&from,nullptr);std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);list->ResourceBarrier(1,&barrier);
+    capture_require(list->Close(),"frame output close");ID3D12CommandList* lists[]{list.Get()};device->queue->ExecuteCommandLists(1,lists);
+    capture_require(device->queue->Signal(fence.Get(),1),"frame output signal");Microsoft::WRL::Wrappers::Event event(CreateEventW(nullptr,FALSE,FALSE,nullptr));
+    if(!event.IsValid())throw capture::Error("frame output event unavailable");capture_require(fence->SetEventOnCompletion(1,event.Get()),"frame output wait");
+    if(WaitForSingleObject(event.Get(),5000)!=WAIT_OBJECT_0)throw capture::Error("frame output timeout");
+    void* mapped=nullptr;const D3D12_RANGE range{0,SIZE_T(bytes)};capture_require(readback->Map(0,&range,&mapped),"map frame output");
+    detail::Sha256 hash;for(UINT row=0;row<rows;++row)hash.update({static_cast<const BYTE*>(mapped)+footprint.Offset+SIZE_T(row)*footprint.Footprint.RowPitch,SIZE_T(row_bytes)});
+    const D3D12_RANGE no_write{0,0};readback->Unmap(0,&no_write);return hash.finish();
+}
+struct CapturePresentation {
+    DxgiObject presentation;
+    Microsoft::WRL::ComPtr<ID3D12Resource> output;
+    CapturePresentation(Device* device,const CaptureFrameInfo& frame) {
+        presentation.device=device;
+        if(frame.format!=DXGI_FORMAT_B8G8R8A8_UNORM && frame.format!=DXGI_FORMAT_R8G8B8A8_UNORM &&
+            frame.format!=DXGI_FORMAT_R10G10B10A2_UNORM && frame.format!=DXGI_FORMAT_R16G16B16A16_FLOAT)throw capture::Error("unsupported frame output format");
+        D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;desc.Width=frame.width;desc.Height=frame.height;
+        desc.DepthOrArraySize=desc.MipLevels=1;desc.Format=DXGI_FORMAT(frame.format);desc.SampleDesc.Count=1;
+        desc.Flags=frame.display ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET:D3D12_RESOURCE_FLAG_NONE;
+        capture_require(device->d3d12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&output)),"replay frame target");
+        if(frame.display){presentation.display=std::make_unique<DisplayTransfer>();capture_require(presentation.display->initialize(device->d3d12,desc.Format),"replay display transfer");}
+    }
+    void render(Texture* source) {
+        capture_require(graphics_call(presentation.device,[&]{return transfer_present_image(&presentation,source,output.Get(),false);}),"replay presentation image");
+    }
+};
+HRESULT replay_immediate(Context* context,const RecordedCommand& command) {
+    auto* indirect=reinterpret_cast<Buffer*>(command.indirect_buffer.Get());
+    if(capture_draw_operation(command.kind)) {
+        context->deferred_set.reset();inherit_unset_bindings(*context,*command.state);context->deferred_set=command.state->deferred_set;
+        context->inline_state=command.state->inline_state;context->creation_flags=command.state->creation_flags;
+        if(command.kind==RecordedCommand::dispatch)return execute_compute(context,command.count,command.first,UINT(command.base),indirect,command.indirect_offset);
+        return execute_draw(context,command.count,command.first,command.base,command.kind==RecordedCommand::draw_indexed,command.instances,command.first_instance,indirect,command.indirect_offset);
+    }
+    if(command.kind==RecordedCommand::clear_color || command.kind==RecordedCommand::clear_depth)return clear_view(context,command.view,
+        command.kind==RecordedCommand::clear_color ? command.color.data():nullptr,command.depth,command.clear_flags,command.stencil);
+    if(command.kind==RecordedCommand::clear_uav)return clear_uav(context,command.view,&command.clear_values,command.uav_float);
+    if(command.kind==RecordedCommand::copy_resource)return copy_resource(context,reinterpret_cast<GraphicsObject*>(command.update_resource.Get()),reinterpret_cast<GraphicsObject*>(command.copy_source.Get()),command.partial_copy ? &command.copy_region:nullptr);
+    if(command.kind==RecordedCommand::resolve)return resolve_resource(context,reinterpret_cast<Texture*>(command.update_resource.Get()),command.copy_region.destination_subresource,
+        reinterpret_cast<Texture*>(command.copy_source.Get()),command.copy_region.source_subresource,DXGI_FORMAT(command.count));
+    throw capture::Error("unrepresented immediate replay operation");
+}
 void reset_capture_counters() {
     graphics_call_ticks=0;graphics_work_ticks=0;graphics_wait_ticks=0;queued_constant_ticks=0;queued_buffer_ticks=0;queued_reserve_ticks=0;graphics_guarded_sync=0;graphics_queued_calls=0;
 }
@@ -570,27 +856,53 @@ HRESULT replay_graphics_capture(const std::wstring& path,const std::wstring& sys
     Microsoft::WRL::ComPtr<IUnknown> context_owner;context_owner.Attach(reinterpret_cast<IUnknown*>(raw_context));
     auto* device=static_cast<Device*>(raw_device);auto* context=static_cast<Context*>(raw_context);
     CaptureGpuSpan gpu_span(device);
-    CaptureObjects objects(device,document,memory);objects.load();auto owned_list=objects.command_list();
-    Microsoft::WRL::ComPtr<IUnknown> list_owner;list_owner.Attach(reinterpret_cast<IUnknown*>(owned_list.release()));auto* list=reinterpret_cast<CommandList*>(list_owner.Get());
+    CaptureObjects objects(device,document,memory);objects.load();
+    std::vector<Microsoft::WRL::ComPtr<IUnknown>> lists;SIZE_T command_count=0;
+    const auto add_list=[&](const auto& commands,UINT flags) {
+        auto list=objects.command_list(commands,flags);Microsoft::WRL::ComPtr<IUnknown> owner;owner.Attach(reinterpret_cast<IUnknown*>(list.release()));
+        command_count+=commands.size();lists.push_back(std::move(owner));
+    };
+    if(document.whole_frame())for(const auto& packet:document.packets)add_list(packet.commands,packet.flags);
+    else add_list(document.commands,0);
+    std::unique_ptr<CapturePresentation> presentation;Texture* frame_source=nullptr;
+    if(document.whole_frame()) {
+        frame_source=objects.get<Texture>(document.frame.source);if(!frame_source || frame_source->desc.standard.Width!=document.frame.width || frame_source->desc.standard.Height!=document.frame.height)
+            throw capture::Error("captured frame source shape changed");
+        presentation=std::make_unique<CapturePresentation>(device,document.frame);
+    }
     std::vector<CapturePass> measurements;std::string reference;const auto session_start=timing_tick();
     for(UINT pass=0;pass<passes;++pass) {
-        memory.restore();gpu_span.prepare();reset_capture_counters();const auto started=timing_tick();gpu_span.submit(0);
-        context_execute_list(context,list,0);
+        memory.restore();graphics_call(device,[&]{for(const auto& [texture,clear]:objects.initial_clears)texture->gpu.clear=clear;});
+        gpu_span.prepare();reset_capture_counters();const auto started=timing_tick();gpu_span.submit(0);
+        if(document.whole_frame()) {
+            for(SIZE_T i=0;i<document.packets.size();++i) {
+                const auto& packet=document.packets[i];memory.apply(packet);auto* list=reinterpret_cast<CommandList*>(lists[i].Get());
+                if(packet.kind==0)context_execute_list(context,list,0);
+                else if(packet.kind==1)capture_require(replay_immediate(context,*list->commands.front()),"replay immediate frame operation");
+                else if(packet.kind==2)graphics_call(device,[]{});
+                else presentation->render(frame_source);
+            }
+        } else context_execute_list(context,reinterpret_cast<CommandList*>(lists.front().Get()),0);
         graphics_call(device,[&]{finish_draw_batch(context);retire_graphics_submissions(device,true);});
         CapturePass sample;sample.wall=timing_ms(timing_tick()-started);sample.producer=timing_ms(LONGLONG(graphics_call_ticks.load()));sample.worker=timing_ms(LONGLONG(graphics_work_ticks.load()));
         sample.wait=timing_ms(LONGLONG(graphics_wait_ticks.load()));sample.constants=timing_ms(LONGLONG(queued_constant_ticks.load()));sample.buffers=timing_ms(LONGLONG(queued_buffer_ticks.load()));sample.reserve=timing_ms(LONGLONG(queued_reserve_ticks.load()));
         sample.synchronous=graphics_guarded_sync.load();sample.queued=graphics_queued_calls.load();
         sample.gpu_span=gpu_span.finish();
-        objects.verify_images();const auto digest=memory.verify();if(pass && digest!=reference)throw capture::Error("replay is not repeatable");reference=digest;measurements.push_back(sample);
+        objects.verify_images();
+        if(presentation) {const auto actual=capture_native_frame_image(device,presentation->output.Get());
+            if(actual!=document.frame_output_hash)throw capture::Error("replay presented image mismatch expected="+document.frame_output_hash+" actual="+actual);}
+        const auto digest=memory.verify();if(pass && digest!=reference)throw capture::Error("replay is not repeatable");reference=digest;measurements.push_back(sample);
         std::fprintf(stderr,"xone-era: graphics replay pass=%u wall_ms=%.3f equivalent=1\n",pass,sample.wall);
         if(timing_ms(timing_tick()-session_start)>120000)throw capture::Error("replay duration limit reached");
     }
     const auto adapter=device->d3d12->GetAdapterLuid();
-    list_owner.Reset();graphics_call(device,[&]{clear_context_bindings(context);retire_graphics_submissions(device,true);});objects.objects.clear();forget_title_gpu_pools(device->d3d12);
-    std::ostringstream output;output<<"{\"schema\":1,\"scope\":\"era_command_stream\",\"equivalent\":true,\"repeatable\":true,\"capture_sha256\":\""<<capture::digest(document.storage)<<"\",\"title_sha256\":\""<<document.title_hash<<"\",\"capture_runtime_sha256\":\""<<document.capture_runtime_hash<<"\",\"output_sha256\":\""<<reference
-        <<"\",\"adapter_luid\":\""<<UINT(adapter.HighPart)<<":"<<adapter.LowPart<<"\",\"commands\":"<<document.commands.size()<<",\"memory_checks\":"<<document.expected.size()<<",\"image_checks\":"<<document.images.size()<<",\"passes\":[";
+    lists.clear();graphics_call(device,[&]{clear_context_bindings(context);retire_graphics_submissions(device,true);});objects.objects.clear();forget_title_gpu_pools(device->d3d12);
+    std::ostringstream output;output<<"{\"schema\":1,\"scope\":\""<<(document.whole_frame() ? "era_frame_stream":"era_command_stream")<<"\",\"equivalent\":true,\"repeatable\":true,\"capture_sha256\":\""<<capture::digest(document.storage)<<"\",\"title_sha256\":\""<<document.title_hash<<"\",\"capture_runtime_sha256\":\""<<document.capture_runtime_hash<<"\",\"output_sha256\":\""<<reference
+        <<"\",\"adapter_luid\":\""<<UINT(adapter.HighPart)<<":"<<adapter.LowPart<<"\",\"commands\":"<<command_count<<",\"memory_checks\":"<<document.expected.size()<<",\"image_checks\":"<<document.images.size()<<",\"frame_count\":"<<(document.whole_frame() ? 1:0)<<",\"frame_output_sha256\":\""<<document.frame_output_hash<<"\",\"rendering_replay_fps\":";
+    if(document.whole_frame() && measurements.size()>2){double wall=0;for(SIZE_T i=2;i<measurements.size();++i)wall+=measurements[i].wall;output<<1000*double(measurements.size()-2)/wall;}else output<<"null";
+    output<<",\"limitation\":\"Restored renderer workload and native presentation transfer; excludes initial CPU materialization, title CPU, audio, simulation and OS pacing. GPU span includes queue idle.\",\"passes\":[";
     for(UINT i=0;i<measurements.size();++i){const auto& m=measurements[i];if(i)output<<',';output<<"{\"pass\":"<<i<<",\"wall_ms\":"<<m.wall<<",\"gpu_queue_span_ms\":"<<m.gpu_span<<",\"producer_inclusive_ms\":"<<m.producer<<",\"worker_inclusive_ms\":"<<m.worker<<",\"future_get_ms\":"<<m.wait
         <<",\"constant_capture_ms\":"<<m.constants<<",\"buffer_capture_ms\":"<<m.buffers<<",\"reservation_ms\":"<<m.reserve<<",\"sync_fallbacks\":"<<m.synchronous<<",\"queued\":"<<m.queued<<'}';}output<<"]}\n";
     const auto text=output.str();capture::publish(report,{reinterpret_cast<const std::uint8_t*>(text.data()),text.size()},false);
-    std::fprintf(stderr,"xone-era: graphics replay complete equivalent=1 repeatable=1 commands=%zu passes=%u\n",document.commands.size(),passes);return S_OK;
+    std::fprintf(stderr,"xone-era: graphics replay complete equivalent=1 repeatable=1 commands=%zu passes=%u\n",command_count,passes);return S_OK;
 } catch(const std::bad_alloc&){return E_OUTOFMEMORY;}catch(const std::exception& error){std::fprintf(stderr,"xone-era: graphics replay refused: %s\n",error.what());return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);}

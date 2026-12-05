@@ -87,6 +87,67 @@ def changed_reference(source, mode):
             encode_blob(hashlib.sha256(data).hexdigest().encode()) + data)
 
 
+def changed_frame_reference(source, mode):
+    envelope = Cursor(source)
+    envelope.blob()
+    envelope.number('Q')
+    envelope.blob()
+    data = bytearray(source[envelope.offset:])
+    c = Cursor(data)
+    c.blob()
+    assert c.number() == 6
+    c.number()
+    for _ in range(4):
+        c.blob()
+    boundary = c.offset
+    c.offset += 40
+    presented_hash, size = c.blob()
+    assert size == 64
+    count = c.number()
+    c.offset += count * 32
+    count = c.number()
+    c.offset += count * 32
+    for _ in range(c.number()):
+        c.offset += 16
+        c.blob()
+    for _ in range(c.number()):
+        c.blob()
+    packets, writes, reads, operations = [], [], 0, []
+    for _ in range(c.number()):
+        start, size = c.blob()
+        p = Cursor(data)
+        p.offset = start
+        kind = p.number()
+        p.number()
+        _, size = p.blob()
+        assert size % 24 == 0
+        reads += size // 24
+        for _ in range(p.number()):
+            p.offset += 16
+            at, size = p.blob()
+            assert size
+            writes.append(at)
+        for _ in range(p.number()):
+            at, _ = p.blob()
+            operations.append(at)
+        packets.append((start, kind))
+    assert reads and writes and operations and packets[-1][1] == 3
+    if mode == 'boundary':
+        first, = struct.unpack_from('<Q', data, boundary)
+        struct.pack_into('<Q', data, boundary + 8, first + 2)
+    elif mode == 'terminal':
+        struct.pack_into('<I', data, packets[-1][0], 2)
+    elif mode == 'operation':
+        struct.pack_into('<I', data, operations[0], 0xffffffff)
+    elif mode == 'cpu_write':
+        # Constants at the beginning of the changed buffer feed both rendered stripes.
+        struct.pack_into('<f', data, writes[0] + 168 * 16, .875)
+    else:
+        data[presented_hash] = ord('0') if data[presented_hash] != ord('0') else ord('1')
+    return (encode_blob(b'XONE_ERA_CAPTURE_1') + struct.pack('<Q', len(data)) +
+            encode_blob(hashlib.sha256(data).hexdigest().encode()) + data)
+
+
 def main():
     loader, runtime, modules, scratch = map(lambda p: Path(p).resolve(), sys.argv[1:])
     # Synthetic output only; originals are read-only. Keep the failure log in the caller's scratch.
@@ -111,8 +172,22 @@ def main():
                 bad.write_bytes(changed_reference(capture.read_bytes(), mode))
                 run([runtime, 'replay', bad, '--system-modules', modules, '--report', report, '--passes', '2'], False)
                 assert not report.exists(), 'invalid output reference published a success report'
+            frame = work / 'frame.capture'
+            run([loader, '--xg-graphics', modules / 'combase.dll', modules / 'xg_x.dll', '--capture-frame', frame])
+            for warp in (False, True):
+                report = work / f'frame-{warp}.json'
+                run([runtime, 'replay', frame, '--system-modules', modules, '--report', report, '--passes', '4'] + (['--warp'] if warp else []))
+                data = json.loads(report.read_text())
+                assert data['scope'] == 'era_frame_stream' and data['frame_count'] == 1
+                assert data['equivalent'] and data['repeatable'] and data['rendering_replay_fps'] > 0
+                assert not data['title_sha256'] and len(data['frame_output_sha256']) == 64
+            for mode in ('boundary', 'terminal', 'operation', 'cpu_write', 'presented_pixels'):
+                bad, report = work / f'frame-bad-{mode}.capture', work / f'frame-bad-{mode}.json'
+                bad.write_bytes(changed_frame_reference(frame.read_bytes(), mode))
+                run([runtime, 'replay', bad, '--system-modules', modules, '--report', report, '--passes', '2'], False)
+                assert not report.exists(), 'incomplete or incorrect frame published a success report'
         assert log_path.stat().st_size < 2 * 1024 * 1024
-    print('Capture replay: clear/draw/copy order and exact GPU/WARP memory/pixels; modified references and unsupported operations refused')
+    print('Capture replay: command streams and adjacent-Present frames, CPU writes/readbacks, depth clears and exact GPU/WARP pixels; 11 invalid references refused')
 
 
 if __name__ == '__main__':

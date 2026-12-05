@@ -227,6 +227,7 @@ int usage() {
     std::cerr << "--warp selects the software GPU explicitly.\n"
                  "--trace-graphics enables bounded pixel hashing and graphics diagnostics (slower).\n";
     std::cerr << "--capture-graphics FILE records one self-contained ERA command-stream segment (1 GiB maximum).\n"
+                 "--capture-frame FILE records rendering between adjacent Presents, including CPU publications (1 GiB maximum).\n"
                  "--capture-after-draws N arms capture after a frame with at least N draws (default 4000).\n"
                  "--capture-min-commands N selects the minimum command-list length (default 16).\n";
     return 2;
@@ -257,7 +258,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!run && (command != L"check" || argc != 3)) return usage();
     DWORD timeout = 15000;
     std::wstring storage;
-    std::wstring graphics_capture;UINT capture_draws=4000,capture_commands=16;
+    std::wstring graphics_capture;UINT capture_draws=4000,capture_commands=16;bool capture_frame=false;
     bool stop_on_missing = false;
     bool stop_on_activation = false;
     bool warp = false;
@@ -273,7 +274,9 @@ int wmain(int argc, wchar_t** argv) {
         else if (option == L"--warp") warp = true;
         else if (option == L"--trace-graphics") trace_graphics = true;
         else if (option == L"--no-deadline") deadline = false;
-        else if (option == L"--capture-graphics" && i+1<argc)graphics_capture=std::filesystem::absolute(argv[++i]).wstring();
+        else if ((option == L"--capture-graphics" || option == L"--capture-frame") && i+1<argc) {
+            if(!graphics_capture.empty())return usage();graphics_capture=std::filesystem::absolute(argv[++i]).wstring();capture_frame=option==L"--capture-frame";
+        }
         else if ((option == L"--capture-after-draws" || option == L"--capture-min-commands") && i+1<argc) {
             wchar_t* end=nullptr;const auto value=std::wcstoul(argv[++i],&end,10);if(!end || *end || value>65536)return usage();
             if(option==L"--capture-after-draws")capture_draws=UINT(value);else {if(!value)return usage();capture_commands=UINT(value);}
@@ -347,7 +350,7 @@ int wmain(int argc, wchar_t** argv) {
     xboxone::era::set_title_package_root(title.parent_path().wstring(),std::string(selected.begin(),selected.end()),title_identity);
     if(!graphics_capture.empty()) {
         const auto configured=xboxone::era::configure_graphics_capture(graphics_capture,capture_draws,capture_commands,title_identity,
-            (title.parent_path().parent_path()/L"EmbeddedXvd/Windows/System32/combase.dll").wstring());
+            (title.parent_path().parent_path()/L"EmbeddedXvd/Windows/System32/combase.dll").wstring(),capture_frame);
         if(FAILED(configured)){std::cerr<<"cannot configure graphics capture: HRESULT 0x"<<std::hex<<UINT(configured)<<'\n';return 2;}
     }
     xboxone::era::set_stop_on_missing_activation(stop_on_activation);

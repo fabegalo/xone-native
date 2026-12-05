@@ -113,8 +113,9 @@ struct TitleGpuCaptureWatch {std::shared_ptr<void> state;};
 // GPU publication and clean CPU reads do not. Remap/decommit invalidates the watch explicitly.
 HRESULT observe_title_gpu_capture(TitleGpuResource& resource,UINT first_mip,std::shared_ptr<void> owner,TitleGpuCaptureWatch& watch);
 HRESULT title_gpu_capture_cpu_generation(const TitleGpuCaptureWatch& watch,UINT64& generation);
+HRESULT title_gpu_capture_cpu_epochs(const TitleGpuCaptureWatch& watch,UINT64& writes,UINT64& publications);
 // Snapshot under the existing queued read lease, so the returned generation and bytes agree.
-HRESULT snapshot_title_gpu_capture_observed(const TitleGpuCaptureWatch& watch,std::vector<TitleGpuCaptureSpan>& spans,SIZE_T byte_budget,UINT64& generation);
+HRESULT snapshot_title_gpu_capture_observed(const TitleGpuCaptureWatch& watch,std::vector<TitleGpuCaptureSpan>& spans,SIZE_T byte_budget,UINT64& generation,UINT64* publications=nullptr);
 // Linear native rows exclude XG tiling and D3D row padding; false retains legacy capture hashes.
 HRESULT snapshot_title_gpu_capture_image(TitleGpuResource& resource,std::string& sha256,UINT64& bytes,bool linear_pixels=false);
 void* allocate_title_gpu_capture_region(const TitleGpuCaptureSpan& region);

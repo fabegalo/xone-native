@@ -239,7 +239,7 @@ struct GpuWindow {
     bool queued = false; // Page guard for an operation not yet promoted to an active GPU interval.
     SIZE_T queued_readers=0,queued_writers=0;
     SIZE_T capture_observers=0;
-    UINT64 capture_cpu_generation=0,capture_registration=0;
+    UINT64 capture_cpu_generation=0,capture_cpu_publications=0,capture_registration=0;
     std::shared_ptr<GpuWindow> queued_guard; // Reuse this representation's physical-page registration.
     void(*queued_notify)(void*)=nullptr;
     void* queued_context=nullptr;
@@ -1947,6 +1947,7 @@ HRESULT seal_tracked_window(GpuWindow& window) {
     }
     SetLastError(last_error);return hr;
 }
+thread_local UINT capture_snapshot_depth=0;
 HRESULT access_watched(WatchedPage& page,bool write,bool wait=true) {
     for(auto* window:page.windows) {
         if(window->queued && (write || !window->read_only)) {window->request_queued();return E_PENDING;}
@@ -1957,7 +1958,10 @@ HRESULT access_watched(WatchedPage& page,bool write,bool wait=true) {
             window->request_batch(3);
             return E_PENDING;
         }
+        const bool pending=window->pending_cpu;
         const HRESULT hr=flush_gpu_window(*window,write ? "cpu-write" : "cpu-read");if(FAILED(hr))return hr;
+        if(!write && pending && !capture_snapshot_depth)
+            for(auto* observed:page.windows)if(observed->capture_observers)++observed->capture_cpu_publications;
     }
     if(write) {
         // Reference 1401de320 -> 1401de250 unseals the invalidated range, not one faulting page.
@@ -2234,7 +2238,7 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
             if(first && (!source->texture.context || entry.write))return decline(TitleGpuQueuedFallback::streaming);
             // Native ingress can retain an earlier, wider tracked image.
             if(source->texture.context && source->tracked)first=(std::min)(first,source->first_mip);
-            if(const auto& guard=source->queued_guard;guard && guard->tracked && guard->queued) {
+            if(const auto& guard=source->queued_guard;guard && guard->tracked && (guard->queued || guard->capture_observers)) {
                 if(first<guard->first_mip)return decline(TitleGpuQueuedFallback::streaming);
                 first=guard->first_mip;
             }
@@ -2597,13 +2601,16 @@ HRESULT observe_title_gpu_capture(TitleGpuResource& resource,UINT first_mip,std:
     watch.state=std::move(observation);return S_OK;
 } catch(const std::bad_alloc&){return E_OUTOFMEMORY;}
 HRESULT title_gpu_capture_cpu_generation(const TitleGpuCaptureWatch& watch,UINT64& generation) {
+    UINT64 publications=0;return title_gpu_capture_cpu_epochs(watch,generation,publications);
+}
+HRESULT title_gpu_capture_cpu_epochs(const TitleGpuCaptureWatch& watch,UINT64& generation,UINT64& publications) {
     if(!watch.state)return E_INVALIDARG;
     const auto observation=std::static_pointer_cast<CaptureObservation>(watch.state);
     std::lock_guard lock(memory_mutex);
     if(!observation->valid())return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
-    generation=observation->guard->capture_cpu_generation;return S_OK;
+    generation=observation->guard->capture_cpu_generation;publications=observation->guard->capture_cpu_publications;return S_OK;
 }
-HRESULT snapshot_title_gpu_capture_observed(const TitleGpuCaptureWatch& watch,std::vector<TitleGpuCaptureSpan>& spans,SIZE_T byte_budget,UINT64& generation) {
+HRESULT snapshot_title_gpu_capture_observed(const TitleGpuCaptureWatch& watch,std::vector<TitleGpuCaptureSpan>& spans,SIZE_T byte_budget,UINT64& generation,UINT64* publications) {
     if(!watch.state)return E_INVALIDARG;
     const auto observation=std::static_pointer_cast<CaptureObservation>(watch.state);
     drain_current_gpu_batch();
@@ -2616,7 +2623,8 @@ HRESULT snapshot_title_gpu_capture_observed(const TitleGpuCaptureWatch& watch,st
     std::vector<TitleGpuCaptureSpan> captured;
     const auto copied=snapshot_title_gpu_capture(*observation->resource,observation->first_mip,captured,byte_budget);
     if(copied!=S_OK)return copied;
-    spans=std::move(captured);generation=observation->guard->capture_cpu_generation;return S_OK;
+    spans=std::move(captured);generation=observation->guard->capture_cpu_generation;
+    if(publications)*publications=observation->guard->capture_cpu_publications;return S_OK;
 }
 HRESULT realize_title_gpu_buffer(TitleGpuResource& buffer) {
     std::lock_guard lock(memory_mutex);auto* backing=gpu_backing(buffer);auto* window=gpu_window(buffer,backing);
@@ -3858,6 +3866,7 @@ HRESULT title_gpu_texture_first_resident_mip(const TitleGpuResource& texture,UIN
     return first_resident_mip(texture,first_mip);
 }
 HRESULT snapshot_title_gpu_capture(TitleGpuResource& resource,UINT first_mip,std::vector<TitleGpuCaptureSpan>& spans,SIZE_T byte_budget) try {
+    struct Snapshot {Snapshot(){++capture_snapshot_depth;}~Snapshot(){--capture_snapshot_depth;}} snapshot;
     drain_current_gpu_batch();
     std::lock_guard lock(memory_mutex);
     auto* window=gpu_window(resource,gpu_backing(resource));if(!window)return E_INVALIDARG;

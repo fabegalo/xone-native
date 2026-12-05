@@ -3769,6 +3769,26 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
                 captured[0].bytes[0]==0x72 && captured[0].bytes[5000]==0x66,
                 "observed snapshots wait for the actual GPU fence and preserve GPU results without fabricating CPU changes");
             submission.reset();
+            UINT64 publications=UINT64_MAX;
+            check(title_gpu_capture_cpu_epochs(capture_watch,generation,publications)==S_OK && publications==0,
+                "diagnostic snapshots do not invent guest CPU readback events");
+            if(FAILED(input->Map(0,nullptr,&bytes)))return 1;
+            std::memset(bytes,0xc7,16);input->Unmap(0,nullptr);
+            if(reserve_title_gpu_access(write_access,owner,[](void*){},nullptr,reservation)!=S_OK || FAILED(allocator->Reset()) ||
+                FAILED(list->Reset(allocator.Get(),nullptr)) || begin_title_gpu_buffer(read_input,list.Get(),D3D12_RESOURCE_STATE_COPY_DEST,false,queue.Get())!=S_OK)return 1;
+            list->CopyBufferRegion(read_input.resource,32,input.Get(),0,16);
+            if(end_title_gpu_buffer(read_input,list.Get())!=S_OK || FAILED(list->Close()) ||
+                prepare_title_gpu_submission(watched_outputs,submission)!=S_OK || FAILED(queue->Wait(gate.Get(),3)))return 1;
+            queue->ExecuteCommandLists(1,lists);
+            if(FAILED(queue->Signal(done.Get(),3)) || publish_title_gpu_submission(submission,queue.Get(),done.Get(),3)!=S_OK){gate->Signal(3);return 1;}
+            reservation.reset();
+            auto guest_read=std::async(std::launch::async,[&]{return *static_cast<volatile BYTE*>(read_alias+32);});
+            const bool read_waited=guest_read.wait_for(std::chrono::milliseconds(20))==std::future_status::timeout;
+            gate->Signal(3);const auto read_result=guest_read.get();
+            check(read_waited && read_result==0xc7 && title_gpu_capture_cpu_epochs(capture_watch,generation,publications)==S_OK &&
+                generation==clean_generation && publications>0,
+                "actual CPU reads retain the GPU fence and advance readback epochs without inventing CPU writes");
+            submission.reset();
             if(physical) {
                 const UINT replacement=507;
                 check(map_title_esram(1,alias,1,&replacement)==S_OK &&
@@ -3778,7 +3798,7 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             capture_watch.state.reset();
             check(capture_lifetime.expired(),"capture observation releases its retained owner exactly at retirement");
             if(physical && map_title_esram(1,alias,1,&page)!=S_OK)return 1;
-            if(release_title_gpu_resource(watched_input,done.Get(),2)!=S_OK || release_title_gpu_resource(read_input,done.Get(),2)!=S_OK)return 1;
+            if(release_title_gpu_resource(watched_input,done.Get(),3)!=S_OK || release_title_gpu_resource(read_input,done.Get(),3)!=S_OK)return 1;
             hooks(nullptr,nullptr);queued_free_metadata=nullptr;
             if(physical)virtual_free(alias,0,MEM_RELEASE);
             virtual_free(canonical,0,MEM_RELEASE);

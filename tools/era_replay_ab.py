@@ -7,6 +7,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -69,14 +70,23 @@ def ratio_interval(pairs):
 
 
 def checked_mean(report):
-    if report.get('scope') != 'era_command_stream' or report.get('equivalent') is not True or report.get('repeatable') is not True:
+    scope = report.get('scope')
+    if scope not in ('era_command_stream', 'era_frame_stream') or report.get('equivalent') is not True or report.get('repeatable') is not True:
         raise ValueError('replay did not verify image/memory equivalence and repeatability')
+    if scope == 'era_frame_stream' and (report.get('frame_count') != 1 or
+            len(report.get('frame_output_sha256', '')) != 64):
+        raise ValueError('replay did not verify a complete presented frame')
     rows = report.get('passes', [])
     # The second pass may compile the first restore/upload path after validation readback.
     warm = [row['wall_ms'] for row in rows if row.get('pass', 0) >= 2]
-    if not warm or any(not isinstance(value, (int, float)) or not 0 < value < 120000 for value in warm):
+    if not warm or any(not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 < value < 120000 for value in warm):
         raise ValueError('invalid warm replay measurements')
     return statistics.mean(warm)
+
+
+def rendering_fps(report):
+    mean = checked_mean(report)
+    return 1000 / mean if report['scope'] == 'era_frame_stream' else None
 
 
 def execute(executable, capture, modules, report, log, passes, warp, record_builds=False):
@@ -145,6 +155,16 @@ def self_test():
     good = dict(scope='era_command_stream', equivalent=True, repeatable=True,
                 passes=[{'pass': 0, 'wall_ms': 500}, {'pass': 1, 'wall_ms': 300}, {'pass': 2, 'wall_ms': 10}])
     assert checked_mean(good) == 10
+    assert rendering_fps(good) is None
+    frame = {**good, 'scope': 'era_frame_stream', 'frame_count': 1, 'frame_output_sha256': 'a' * 64}
+    assert rendering_fps(frame) == 100
+    for invalid in ({**frame, 'frame_count': 0}, {**frame, 'frame_output_sha256': ''}):
+        try:
+            checked_mean(invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('incomplete frame accepted as FPS evidence')
     try:
         checked_mean({**good, 'equivalent': False})
     except ValueError:
@@ -216,7 +236,8 @@ def main():
             report = work / f'{round_index}-{name}.json'
             log = work / f'{round_index}-{name}.log'
             data = execute(executable, capture, modules, report, log, args.passes, args.warp, args.record_builds)
-            current = tuple(data.get(key) for key in ('capture_sha256', 'output_sha256', 'adapter_luid', 'commands', 'memory_checks', 'image_checks'))
+            current = tuple(data.get(key) for key in ('capture_sha256', 'output_sha256', 'adapter_luid', 'commands', 'memory_checks', 'image_checks', 'scope'))
+            current += (data.get('frame_count', 0), data.get('frame_output_sha256', ''), data.get('title_sha256', ''))
             if any(value is None for value in current) or (contract is not None and contract != current):
                 raise RuntimeError('A/B arms did not replay the same input/output/hardware contract')
             contract = current
@@ -239,7 +260,9 @@ def main():
             verdict = 'faster'
         elif low > 1:
             verdict = 'slower'
-    result = dict(scope='era_command_stream', hashes=hashes, equivalent=True, repeatable=True,
+    result = dict(scope=records[0]['report']['scope'], hashes=hashes, equivalent=True, repeatable=True,
+                  rendering_replay_fps={arm: [rendering_fps(row['report']) for row in records if row['arm'] == arm]
+                                        for arm in ('baseline', 'candidate')},
                   performance_controlled=controlled, build_policy='record' if args.record_builds else 'reject',
                   same_runtime_control=hashes['baseline'] == hashes['candidate'], warmup_passes=2,
                   paired_wall_ratio=ratio, confidence_95=[low, high], verdict=verdict, runs=records,

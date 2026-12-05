@@ -79,10 +79,12 @@ def checked_mean(report):
     return statistics.mean(warm)
 
 
-def execute(executable, capture, modules, report, log, passes, warp):
+def execute(executable, capture, modules, report, log, passes, warp, record_builds=False):
     builds = active_builds()
-    if builds:
+    if builds and not record_builds:
         raise RuntimeError(f'external build detected; measurement not started: {builds}')
+    observations = [dict(seconds=0, builds=builds)]
+    recording_complete = True
     args = [str(executable), 'replay', str(capture), '--system-modules', str(modules),
             '--report', str(report), '--passes', str(passes)] + (['--warp'] if warp else [])
     flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
@@ -106,7 +108,12 @@ def execute(executable, capture, modules, report, log, passes, warp):
                 if limited.is_set() or time.monotonic() - started > 125:
                     raise RuntimeError('owned replay exceeded its log/duration limit')
                 builds = active_builds()
-                if builds:
+                if builds != observations[-1]['builds']:
+                    if len(observations) < 256:
+                        observations.append(dict(seconds=round(time.monotonic() - started, 3), builds=builds))
+                    else:
+                        recording_complete = False
+                if builds and not record_builds:
                     raise RuntimeError(f'external build contaminated measurement: {builds}')
                 try:
                     process.wait(timeout=1)
@@ -122,10 +129,16 @@ def execute(executable, capture, modules, report, log, passes, warp):
             reader.join(timeout=5)
     data = json.loads(report.read_text(encoding='utf-8'))
     checked_mean(data)
+    data.update(build_observations=observations, build_recording_complete=recording_complete,
+                performance_controlled=recording_complete and not any(row['builds'] for row in observations))
     return data
 
 
 def self_test():
+    import io
+    import tempfile
+    from unittest.mock import MagicMock, patch
+
     assert ratio_interval([(10, 5)] * 5) == (0.5, 0.5, 0.5)
     assert ratio_interval([(10, 10)] * 5) == (1, 1, 1)
     assert ratio_interval([(10, 20)] * 5) == (2, 2, 2)
@@ -138,7 +151,32 @@ def self_test():
         pass
     else:
         raise AssertionError('non-equivalent replay was accepted')
-    print('ERA replay statistics and equivalence gates passed')
+    with tempfile.TemporaryDirectory(prefix='era-replay-policy-') as directory:
+        work = Path(directory)
+        report = work / 'report.json'
+        report.write_text(json.dumps(good), encoding='utf-8')
+        for index, (initial, during, record, accepted) in enumerate([
+                ([('cl.exe', '1')], [], False, False),
+                ([], [('cl.exe', '2')], False, False),
+                ([], [('cl.exe', '2')], True, True),
+                ([], [], True, True)]):
+            process = MagicMock()
+            process.stdout = io.BytesIO(b'bounded diagnostic\n')
+            process.returncode = 0
+            process.poll.side_effect = [None, 0, 0]
+            with patch(__name__ + '.active_builds', side_effect=[initial, during]), \
+                    patch.object(subprocess, 'Popen', return_value=process) as launch:
+                try:
+                    data = execute(Path('runtime'), Path('capture'), work, report,
+                                   work / f'{index}.log', 3, False, record)
+                except RuntimeError:
+                    assert not accepted
+                    assert launch.called == (not initial)
+                else:
+                    assert accepted and data['build_recording_complete']
+                    assert data['performance_controlled'] == (not initial and not during)
+                    assert data['build_observations'][-1]['builds'] == during
+    print('ERA replay statistics, equivalence and build policies passed')
 
 
 def main():
@@ -151,6 +189,8 @@ def main():
     parser.add_argument('--rounds', type=int, default=5)
     parser.add_argument('--passes', type=int, default=6)
     parser.add_argument('--warp', action='store_true')
+    parser.add_argument('--record-builds', action='store_true',
+                        help='Explicitly allow builds, record their activity and withhold a controlled speed verdict.')
     args = parser.parse_args()
     if not 1 <= args.rounds <= 20 or not 3 <= args.passes <= 128:
         parser.error('rounds must be 1..20 and passes 3..128 (first two are warmup)')
@@ -162,7 +202,7 @@ def main():
     hashes = dict(capture=identity(capture), baseline=identity(baseline), candidate=identity(candidate),
                   combase=identity(modules / 'combase.dll'), xg=identity(modules / 'xg_x.dll'))
     builds = active_builds()
-    if builds:
+    if builds and not args.record_builds:
         raise RuntimeError(f'external build detected; comparison not started: {builds}')
     work.mkdir()
     records, pairs = [], []
@@ -175,7 +215,7 @@ def main():
         for name, executable in arms:
             report = work / f'{round_index}-{name}.json'
             log = work / f'{round_index}-{name}.log'
-            data = execute(executable, capture, modules, report, log, args.passes, args.warp)
+            data = execute(executable, capture, modules, report, log, args.passes, args.warp, args.record_builds)
             current = tuple(data.get(key) for key in ('capture_sha256', 'output_sha256', 'adapter_luid', 'commands', 'memory_checks', 'image_checks'))
             if any(value is None for value in current) or (contract is not None and contract != current):
                 raise RuntimeError('A/B arms did not replay the same input/output/hardware contract')
@@ -191,12 +231,16 @@ def main():
         raise RuntimeError('an immutable input/runtime changed during measurement')
     ratio, low, high = ratio_interval(pairs)
     verdict = 'inconclusive'
-    if args.rounds >= 5 and hashes['baseline'] != hashes['candidate']:
+    controlled = all(run['report']['performance_controlled'] for run in records)
+    if not controlled:
+        verdict = 'uncontrolled_build_activity'
+    elif args.rounds >= 5 and hashes['baseline'] != hashes['candidate']:
         if high < 1:
             verdict = 'faster'
         elif low > 1:
             verdict = 'slower'
     result = dict(scope='era_command_stream', hashes=hashes, equivalent=True, repeatable=True,
+                  performance_controlled=controlled, build_policy='record' if args.record_builds else 'reject',
                   same_runtime_control=hashes['baseline'] == hashes['candidate'], warmup_passes=2,
                   paired_wall_ratio=ratio, confidence_95=[low, high], verdict=verdict, runs=records,
                   limitation='Restored graphics-stream timing including native uploads. GPU queue span includes producer idle; not GPU busy time, gameplay FPS, audio or simulation certification.')

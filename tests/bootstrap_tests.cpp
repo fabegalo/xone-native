@@ -220,7 +220,31 @@ void structural() {
         check(create && section && remove && disconnect,"host ALPC lifetime fixture exports available");
         if(create && section && remove && disconnect) {
             HANDLE port=nullptr;
-            check(create(&port,nullptr,nullptr)==0 && port,"create owned unnamed ALPC port");
+            // Alpha RPC 74e50 writes only the first 64 bytes. The current host probes 72.
+            std::vector<unsigned char> attributes(72);
+            put(attributes,4,12);attributes[12]=attributes[13]=1;
+            put(attributes,16,4096,8);
+            for(const auto offset:{32u,40u,48u,56u})put(attributes,offset,0xffffffffu,8);
+            SYSTEM_INFO info{};GetSystemInfo(&info);
+            auto* pages=static_cast<unsigned char*>(VirtualAlloc(nullptr,2*info.dwPageSize,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
+            check(pages!=nullptr,"allocate bounded ALPC ABI guard fixture");
+            if(pages) {
+                DWORD previous=0;
+                const bool guarded=VirtualProtect(pages+info.dwPageSize,info.dwPageSize,PAGE_NOACCESS,&previous)!=FALSE;
+                check(guarded,"ALPC ABI fixture ends at an inaccessible page");
+                if(guarded) {
+                    auto* legacy=pages+info.dwPageSize-64;
+                    std::copy_n(attributes.begin(),64,legacy);
+                    const auto status=create(&port,nullptr,legacy);
+                    check(status==static_cast<LONG>(0xc0000005u) && !port,
+                          "unadapted Alpha ALPC attributes fail instead of reading beyond their 64-byte extent");
+                    if(port){CloseHandle(port);port=nullptr;}
+                    auto* current=pages+info.dwPageSize-attributes.size();
+                    std::copy(attributes.begin(),attributes.end(),current);
+                    check(create(&port,nullptr,current)==0 && port,"host ALPC accepts the extended 72-byte layout with the same scalar fields");
+                }
+                check(VirtualFree(pages,0,MEM_RELEASE)!=FALSE,"release ALPC ABI guard fixture");
+            }
             if(port) {
                 struct Outputs { SIZE_T before=0x11223344; HANDLE section=nullptr; SIZE_T bytes=0,after=0x55667788; } out;
                 const LONG status=section(port,0x40000,nullptr,4096,&out.section,&out.bytes);

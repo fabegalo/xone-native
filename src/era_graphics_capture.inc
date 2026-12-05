@@ -15,6 +15,11 @@ std::unique_ptr<CaptureConfig> capture_configuration;
 thread_local bool inside_graphics_capture=false;
 void capture_require(HRESULT result,const char* what) {if(FAILED(result))throw capture::Error(std::string(what)+" HRESULT="+std::to_string(UINT(result)));}
 template<class T> CaptureBytes capture_pod_bytes(const T& value) {capture::Writer out;out.pod(value);return std::move(out.bytes);}
+bool capture_draw_operation(UINT kind) {return kind==RecordedCommand::draw || kind==RecordedCommand::draw_indexed || kind==RecordedCommand::dispatch;}
+bool capture_supported_operation(UINT kind) {
+    return capture_draw_operation(kind) || kind==RecordedCommand::clear_color || kind==RecordedCommand::clear_depth ||
+        kind==RecordedCommand::clear_uav || kind==RecordedCommand::copy_resource || kind==RecordedCommand::resolve;
+}
 
 struct CaptureBuilder {
     Device* device;
@@ -120,7 +125,7 @@ struct CaptureBuilder {
         out.pod(UINT(patches.size()));for(const auto& patch:patches){out.pod(patch.region);out.pod(patch.offset);out.blob(patch.bytes);}
     }
     CaptureBytes file(UINT flags,const std::vector<CaptureBytes>& commands,const CaptureConfig& provenance) {
-        capture::Writer out;out.string("era_command_stream");out.pod(UINT(4));out.pod(flags);
+        capture::Writer out;out.string("era_command_stream");out.pod(UINT(5));out.pod(flags);
         out.string(provenance.title_hash);out.string(provenance.abi_hash);out.string(xg_identity);out.string(provenance.runtime_hash);
         out.pod(UINT(regions.size()));for(const auto& [key,region]:regions)out.pod(region);
         out.pod(UINT(mappings.size()));for(const auto& [key,mapping]:mappings)out.pod(mapping);
@@ -138,7 +143,7 @@ HRESULT capture_command_list(Context* self,CommandList* list,const std::shared_p
     if(inside_graphics_capture || !self->device->legacy)return S_FALSE;
     std::unique_lock configuration(capture_configuration_mutex);
     if(!capture_configuration || !capture_configuration->armed || list->commands.size()<capture_configuration->commands)return S_FALSE;
-    for(const auto& command:list->commands)if(command->kind!=RecordedCommand::draw && command->kind!=RecordedCommand::draw_indexed && command->kind!=RecordedCommand::dispatch)return S_FALSE;
+    for(const auto& command:list->commands)if(!capture_supported_operation(command->kind))return S_FALSE;
     const auto provenance=*capture_configuration;const auto path=provenance.path;configuration.unlock();
     return graphics_call(self->device,[&]() -> HRESULT {
         struct Inside {Inside(){inside_graphics_capture=true;}~Inside(){inside_graphics_capture=false;}} inside;
@@ -150,11 +155,25 @@ HRESULT capture_command_list(Context* self,CommandList* list,const std::shared_p
                 if(next==slot)return;if(next)add_ref(next);if(slot)buffer_release(slot);slot=next;};
             std::vector<std::unique_ptr<Context>> owners;
             for(const auto& original:list->commands) {
+                capture::Writer command;command.pod(UINT(original->kind));
+                if(!capture_draw_operation(original->kind)) {
+                    if(original->kind==RecordedCommand::copy_resource || original->kind==RecordedCommand::resolve) {
+                        auto* destination=reinterpret_cast<GraphicsObject*>(original->update_resource.Get());
+                        command.pod(builder.object(destination));command.pod(builder.object(reinterpret_cast<GraphicsObject*>(original->copy_source.Get())));
+                        const auto& r=original->copy_region;
+                        command.pod(std::array<UINT,5>{r.destination_subresource,r.x,r.y,r.z,r.source_subresource});command.pod(r.box);
+                        command.pod(UINT(r.has_box));command.pod(UINT(original->partial_copy));command.pod(original->count);builder.use(destination,true);
+                    } else {
+                        command.pod(builder.object(original->view));command.pod(original->color);command.pod(original->depth);
+                        command.pod(original->clear_flags);command.pod(original->stencil);command.pod(original->clear_values);command.pod(UINT(original->uav_float));
+                    }
+                    builder.account(command.bytes.size()+8);commands.push_back(std::move(command.bytes));continue;
+                }
                 auto state=capture_draw_state(original->state.get());resolve_command_bindings(*state,*inherited);
                 for(auto& stage:state->constants)for(auto& slot:stage)version(slot);for(auto& slot:state->vertex_buffers)version(slot);version(state->index_buffer);
                 if(original->kind==RecordedCommand::dispatch)capture_require(refresh_compute_shader(state.get()),"capture compute state");
                 else capture_require(refresh_graphics_bindings(state.get()),"capture draw state");
-                capture::Writer command;command.pod(UINT(original->kind));command.pod(original->count);command.pod(original->first);command.pod(original->base);
+                command.pod(original->count);command.pod(original->first);command.pod(original->base);
                 command.pod(original->instances);command.pod(original->first_instance);command.pod(builder.object(reinterpret_cast<GraphicsObject*>(original->indirect_buffer.Get())));command.pod(original->indirect_offset);
                 command.blob(builder.state(*state));builder.account(command.bytes.size()+8);commands.push_back(std::move(command.bytes));owners.push_back(std::move(state));
             }
@@ -163,7 +182,7 @@ HRESULT capture_command_list(Context* self,CommandList* list,const std::shared_p
             executed=true;execution_result=execute_command_list(self,list,*inherited,*versions);capture_require(execution_result,"captured command list");
             finish_draw_batch(self);retire_graphics_submissions(self->device,true);
             for(const auto& entry:builder.used)if(entry.write && entry.object->vtable==texture_vtable().data()) {
-                CaptureImage image{builder.ids.at(entry.object),0,{}};const auto hr=snapshot_title_gpu_capture_image(builder.gpu(entry.object),image.hash,image.bytes);
+                CaptureImage image{builder.ids.at(entry.object),0,{}};const auto hr=snapshot_title_gpu_capture_image(builder.gpu(entry.object),image.hash,image.bytes,true);
                 capture_require(hr,"capture native output image");if(hr==S_OK)builder.images.push_back(std::move(image));
             }
             for(const auto& entry:builder.used)if(entry.write)builder.memory(entry.object,0,builder.expected);
@@ -204,7 +223,7 @@ HRESULT configure_graphics_capture(const std::wstring& path,UINT minimum_frame_d
 namespace {
 struct CaptureDocument {
     CaptureBytes storage;
-    UINT flags=0;
+    UINT schema=0,flags=0;
     std::string title_hash,abi_hash,xg_hash,capture_runtime_hash;
     std::vector<CaptureRegion> regions;
     std::vector<CaptureMapping> mappings;
@@ -221,7 +240,8 @@ struct CaptureDocument {
         throw capture::Error("capture pointer escapes its owned regions");
     }
     explicit CaptureDocument(const std::wstring& path):storage(capture::load(path)) {
-        capture::Reader in{storage};if(in.string(64)!="era_command_stream" || in.pod<UINT>()!=4)throw capture::Error("unsupported capture schema");
+        capture::Reader in{storage};if(in.string(64)!="era_command_stream")throw capture::Error("unsupported capture scope");
+        schema=in.pod<UINT>();if(schema!=4 && schema!=5)throw capture::Error("unsupported capture schema");
         flags=in.pod<UINT>();if(flags!=0x04000000)throw capture::Error("unsupported captured device profile");
         title_hash=in.string(64);abi_hash=in.string(64);xg_hash=in.string(64);capture_runtime_hash=in.string(64);
         for(const auto* hash:{&title_hash,&abi_hash,&xg_hash,&capture_runtime_hash})if(!hash->empty() && (hash->size()!=64 || hash->find_first_not_of("0123456789abcdef")!=std::string::npos))throw capture::Error("invalid capture provenance hash");
@@ -453,17 +473,36 @@ struct CaptureObjects {
         auto list=std::make_unique<CommandList>();list->device=device;list->vtable=command_list_vtable().data();list->flags=1;list->refcount=0;retain_device(device);
         for(auto bytes:document.commands) {
             capture::Reader in{bytes};auto command=std::make_shared<RecordedCommand>();const auto kind=in.pod<UINT>();
-            if(kind!=RecordedCommand::draw && kind!=RecordedCommand::draw_indexed && kind!=RecordedCommand::dispatch)throw capture::Error("unsupported captured operation");
-            command->kind=RecordedCommand::Kind(kind);command->count=in.pod<UINT>();command->first=in.pod<UINT>();command->base=in.pod<INT>();command->instances=in.pod<UINT>();command->first_instance=in.pod<UINT>();
-            command->indirect_buffer=reinterpret_cast<IUnknown*>(get<Buffer>(in.pod<UINT>()));command->indirect_offset=in.pod<UINT>();command->state=state(in.blob(1u<<20));in.end();list->commands.push_back(std::move(command));
+            if(!capture_supported_operation(kind) || (document.schema==4 && !capture_draw_operation(kind)))throw capture::Error("unsupported captured operation");
+            command->kind=RecordedCommand::Kind(kind);
+            if(capture_draw_operation(kind)) {
+                command->count=in.pod<UINT>();command->first=in.pod<UINT>();command->base=in.pod<INT>();command->instances=in.pod<UINT>();command->first_instance=in.pod<UINT>();
+                command->indirect_buffer=reinterpret_cast<IUnknown*>(get<Buffer>(in.pod<UINT>()));command->indirect_offset=in.pod<UINT>();command->state=state(in.blob(1u<<20));
+            } else if(kind==RecordedCommand::copy_resource || kind==RecordedCommand::resolve) {
+                auto* destination=get<GraphicsObject>(in.pod<UINT>());auto* source=get<GraphicsObject>(in.pod<UINT>());
+                if(!destination || !source || (kind==RecordedCommand::resolve &&
+                    (destination->vtable!=texture_vtable().data() || source->vtable!=texture_vtable().data())))throw capture::Error("invalid captured copy resources");
+                command->update_resource=reinterpret_cast<IUnknown*>(destination);command->copy_source=reinterpret_cast<IUnknown*>(source);
+                const auto r=in.pod<std::array<UINT,5>>();command->copy_region={r[0],r[1],r[2],r[3],r[4]};command->copy_region.box=in.pod<D3D11_BOX>();
+                const auto box=in.pod<UINT>(),partial=in.pod<UINT>();if(box>1 || partial>1)throw capture::Error("invalid captured copy mode");command->copy_region.has_box=box!=0;
+                command->partial_copy=partial!=0;command->count=in.pod<UINT>();
+            } else {
+                field(in,command->view);if(!command->view)throw capture::Error("captured operation has no view");
+                const UINT type=kind==RecordedCommand::clear_color ? 0:kind==RecordedCommand::clear_depth ? 1:3;
+                if(command->view->view_type!=type)throw capture::Error("captured operation view type mismatch");
+                command->color=in.pod<decltype(command->color)>();command->depth=in.pod<FLOAT>();command->clear_flags=in.pod<UINT>();command->stencil=in.pod<UINT8>();
+                command->clear_values=in.pod<decltype(command->clear_values)>();const auto floating=in.pod<UINT>();if(floating>1)throw capture::Error("invalid captured UAV clear mode");command->uav_float=floating!=0;
+            }
+            in.end();list->commands.push_back(std::move(command));
         }
         return list;
     }
     void verify_images() const {
         for(const auto& expected:document.images) {
             auto* texture=get<Texture>(expected.object);std::string hash;UINT64 bytes=0;
-            const auto hr=snapshot_title_gpu_capture_image(texture->gpu,hash,bytes);capture_require(hr,"replay native output image");
-            if(hr!=S_OK || bytes!=expected.bytes || hash!=expected.hash)throw capture::Error("replay native pixel mismatch");
+            const auto hr=snapshot_title_gpu_capture_image(texture->gpu,hash,bytes,document.schema>=5);capture_require(hr,"replay native output image");
+            if(hr!=S_OK || bytes!=expected.bytes || hash!=expected.hash)throw capture::Error("replay native pixel mismatch object="+std::to_string(expected.object)+
+                " bytes="+std::to_string(bytes)+" expected="+expected.hash+" actual="+hash);
         }
     }
 };

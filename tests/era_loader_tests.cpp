@@ -230,7 +230,7 @@ int main(int argc, char** argv) {
     const bool capture_fixture=argc>=4 && std::string(argv[argc-2])=="--capture";
     if(capture_fixture) {
         const auto path=std::filesystem::u8path(argv[argc-1]);
-        if(FAILED(xboxone::era::configure_graphics_capture(path.wstring(),0,1)))return 1;
+        if(FAILED(xboxone::era::configure_graphics_capture(path.wstring(),0,40)))return 1;
         argc-=2;
     }
     if(argc==3 && std::string(argv[1])=="--capture-file") {
@@ -2915,6 +2915,8 @@ int main(int argc, char** argv) {
                                         std::memcpy(batch_data+0x180,&shaders[0],sizeof(void*));
                                         std::memcpy(batch_data+0x188,&batch_shader,sizeof batch_shader);
                                         if(capture_fixture) {
+                                            const FLOAT capture_clear[]{.125f,.25f,.5f,1};
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(batch_producer)[50])(batch_producer,queued_view,capture_clear);
                                             // FH2 retains volume/1D bindings even when the selected shader does not read them.
                                             struct VolumeDesc {D3D11_TEXTURE3D_DESC standard;std::array<UINT,2> extension;};
                                             const VolumeDesc volume{{4,4,4,1,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE,0,0},{}};
@@ -2938,6 +2940,16 @@ int main(int argc, char** argv) {
                                             reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*,const UINT*)>(vt(batch_producer)[123])(
                                                 batch_producer,0,1,&batch_constants,&first_constant,&constant_count);
                                             draw(batch_producer,3,0);
+                                        }
+                                        if(capture_fixture) {
+                                            void* copied_texture=nullptr;
+                                            const auto made=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const Desc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[5])(device,&color,nullptr,&copied_texture);
+                                            if(FAILED(made) || !copied_texture)return 1;
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,void*)>(vt(batch_producer)[47])(batch_producer,copied_texture,queued_texture);
+                                            const D3D11_BOX capture_box{0,0,0,4,16,1};
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT,UINT,UINT,UINT,void*,UINT,const D3D11_BOX*)>(vt(batch_producer)[46])(
+                                                batch_producer,copied_texture,0,1,0,0,queued_texture,0,&capture_box);
+                                            reinterpret_cast<Count>(vt(copied_texture)[2])(copied_texture);
                                         }
                                         if(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**)>(vt(batch_producer)[114])(batch_producer,FALSE,&batch_list)!=S_OK || !batch_list)return 1;
                                         BYTE* batch_canonical=nullptr;std::memcpy(&batch_canonical,static_cast<BYTE*>(batch_constants)+48,sizeof batch_canonical);

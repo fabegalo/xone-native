@@ -30,7 +30,7 @@ def encode_blob(data):
     return struct.pack('<Q', len(data)) + data
 
 
-def changed_reference(source, pixels):
+def changed_reference(source, mode):
     envelope = Cursor(source)
     envelope.blob()
     size = envelope.number('Q')
@@ -39,7 +39,7 @@ def changed_reference(source, pixels):
     assert size == len(data)
     c = Cursor(data)
     c.blob()
-    assert c.number() == 4
+    assert c.number() in (4, 5)
     c.number()
     for _ in range(4):
         c.blob()
@@ -52,8 +52,13 @@ def changed_reference(source, pixels):
         c.blob()
     for _ in range(c.number()):
         c.blob()  # objects
+    kinds, command_offsets = [], []
     for _ in range(c.number()):
-        c.blob()  # commands
+        start, size = c.blob()
+        assert size >= 4
+        kinds.append(struct.unpack_from('<I', data, start)[0])
+        command_offsets.append(start)
+    assert kinds == [2] + [0] * 43 + [12, 12], 'fixture must capture clear, draws, full copy and boxed copy in order'
     memory_byte = None
     for _ in range(c.number()):
         c.offset += 16
@@ -66,7 +71,15 @@ def changed_reference(source, pixels):
     c.number('Q')
     image_hash, size = c.blob()
     assert size == 64
-    if pixels:
+    if mode == 'operation':
+        struct.pack_into('<I', data, command_offsets[0], 0xffffffff)
+    elif mode == 'view_reference':
+        struct.pack_into('<I', data, command_offsets[0] + 4, 0)
+    elif mode == 'copy_reference':
+        struct.pack_into('<I', data, command_offsets[-1] + 4, 0)
+    elif mode == 'copy_mode':
+        struct.pack_into('<I', data, command_offsets[-1] + 60, 2)
+    elif mode == 'pixels':
         data[image_hash] = ord('0') if data[image_hash] != ord('0') else ord('1')
     else:
         data[memory_byte] ^= 1
@@ -92,14 +105,14 @@ def main():
                 run([runtime, 'replay', capture, '--system-modules', modules, '--report', report, '--passes', '4'] + (['--warp'] if warp else []))
                 data = json.loads(report.read_text())
                 assert data['equivalent'] and data['repeatable'] and data['memory_checks'] and data['image_checks']
-            for pixels in (False, True):
-                bad = work / f'bad-{pixels}.capture'
-                report = work / f'bad-{pixels}.json'
-                bad.write_bytes(changed_reference(capture.read_bytes(), pixels))
+            for mode in ('memory', 'pixels', 'operation', 'view_reference', 'copy_reference', 'copy_mode'):
+                bad = work / f'bad-{mode}.capture'
+                report = work / f'bad-{mode}.json'
+                bad.write_bytes(changed_reference(capture.read_bytes(), mode))
                 run([runtime, 'replay', bad, '--system-modules', modules, '--report', report, '--passes', '2'], False)
                 assert not report.exists(), 'invalid output reference published a success report'
         assert log_path.stat().st_size < 2 * 1024 * 1024
-    print('Capture replay: real GPU/WARP exact memory and pixels; modified memory/pixel references refused')
+    print('Capture replay: clear/draw/copy order and exact GPU/WARP memory/pixels; modified references and unsupported operations refused')
 
 
 if __name__ == '__main__':

@@ -108,7 +108,8 @@ struct TitleGpuCaptureSpan {
     std::vector<std::uint8_t> bytes;
 };
 HRESULT snapshot_title_gpu_capture(TitleGpuResource& resource,UINT first_mip,std::vector<TitleGpuCaptureSpan>& spans,SIZE_T byte_budget);
-HRESULT snapshot_title_gpu_capture_image(TitleGpuResource& resource,std::string& sha256,UINT64& bytes);
+// Linear native rows exclude XG tiling and D3D row padding; false retains legacy capture hashes.
+HRESULT snapshot_title_gpu_capture_image(TitleGpuResource& resource,std::string& sha256,UINT64& bytes,bool linear_pixels=false);
 void* allocate_title_gpu_capture_region(const TitleGpuCaptureSpan& region);
 enum class TitleGpuQueuedFallback { none, source_unavailable, cpu_owner, texture_coherence, allocator_callback,
     active_buffer, streaming, page_budget, worker_mismatch, tracking_busy, mixed_alias, count };

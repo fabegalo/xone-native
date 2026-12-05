@@ -3327,8 +3327,8 @@ static void interleave_samples(GpuWindow& window, void* mapped, bool into_array)
 }
 
 namespace {
-HRESULT record_texture_readback(GpuWindow* window,ID3D12GraphicsCommandList* list,D3D12_RESOURCE_STATES before,ID3D12QueryHeap* timestamps=nullptr,bool cpu_readback=true) {
-    if(window->gpu_layout_active) {
+HRESULT record_texture_readback(GpuWindow* window,ID3D12GraphicsCommandList* list,D3D12_RESOURCE_STATES before,ID3D12QueryHeap* timestamps=nullptr,bool cpu_readback=true,bool linear_pixels=false) {
+    if(window->gpu_layout_active && !linear_pixels) {
         if(timestamps)list->EndQuery(timestamps,D3D12_QUERY_TYPE_TIMESTAMP,1);
         gpu_transition(list,window->resource.Get(),before,D3D12_RESOURCE_STATE_COPY_SOURCE);
         window->layout_transfer->retile(list,window->resource.Get(),cpu_readback);
@@ -3337,7 +3337,7 @@ HRESULT record_texture_readback(GpuWindow* window,ID3D12GraphicsCommandList* lis
         return S_OK;
     }
     // Read-only images and GPU layout transfers do not need a second CPU staging allocation.
-    if(!window->gpu_sample_layout_active && !window->readback) {
+    if((!window->gpu_sample_layout_active || linear_pixels) && !window->readback) {
         if(!cpu_readback || !window->staging_bytes)return E_UNEXPECTED;
         Microsoft::WRL::ComPtr<ID3D12Device> device;
         auto hr=window->resource->GetDevice(IID_PPV_ARGS(&device));if(FAILED(hr))return hr;
@@ -3366,7 +3366,7 @@ HRESULT record_texture_readback(GpuWindow* window,ID3D12GraphicsCommandList* lis
         gpu_transition(list, copy_source, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
     } else gpu_transition(list, window->resource.Get(), before, D3D12_RESOURCE_STATE_COPY_SOURCE);
     if(timestamps)list->EndQuery(timestamps,D3D12_QUERY_TYPE_TIMESTAMP,1);
-    if(window->gpu_sample_layout_active)window->sample_layout_transfer->retile_samples(list,copy_source,cpu_readback);
+    if(window->gpu_sample_layout_active && !linear_pixels)window->sample_layout_transfer->retile_samples(list,copy_source,cpu_readback);
     else for (UINT i = 0; i < window->footprints.size(); ++i) {
         D3D12_TEXTURE_COPY_LOCATION source{};
         source.pResource = copy_source; source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -3486,7 +3486,7 @@ HRESULT import_gpu_alias(GpuWindow& window,ID3D12CommandQueue* queue) {
         window.tracked_resource.size,source->texture.resource_desc.Format,source->texture.resource_desc.SampleDesc.Count,window.texture.resource_desc.Format);
     return S_OK;
 }
-HRESULT capture_gpu_image(GpuWindow& window) {
+HRESULT capture_gpu_image(GpuWindow& window,bool linear_pixels=false) {
     auto* backing=gpu_backing(window.tracked_resource);if(!backing)return E_INVALIDARG;
     auto found=capture_copy_pool.find(backing->device.Get());
     if(found==capture_copy_pool.end() && capture_copy_pool.size()<8) {
@@ -3528,7 +3528,7 @@ HRESULT capture_gpu_image(GpuWindow& window) {
     auto* timestamps=observe ? copy.timestamps.Get():nullptr;
     hr=copy.allocator->Reset();if(SUCCEEDED(hr))hr=copy.list->Reset(copy.allocator.Get(),nullptr);
     if(SUCCEEDED(hr) && timestamps)copy.list->EndQuery(timestamps,D3D12_QUERY_TYPE_TIMESTAMP,0);
-    if(SUCCEEDED(hr))hr=record_texture_readback(&window,copy.list.Get(),D3D12_RESOURCE_STATE_COMMON,timestamps);
+    if(SUCCEEDED(hr))hr=record_texture_readback(&window,copy.list.Get(),D3D12_RESOURCE_STATE_COMMON,timestamps,true,linear_pixels);
     if(SUCCEEDED(hr) && timestamps)copy.list->ResolveQueryData(timestamps,D3D12_QUERY_TYPE_TIMESTAMP,0,3,copy.timing_readback.Get(),0);
     if(SUCCEEDED(hr))hr=copy.list->Close();if(FAILED(hr))return hr;
     ID3D12CommandList* lists[]{copy.list.Get()};copy.queue->ExecuteCommandLists(1,lists);
@@ -3824,15 +3824,15 @@ HRESULT snapshot_title_gpu_capture(TitleGpuResource& resource,UINT first_mip,std
     }
     return S_OK;
 } catch(const std::bad_alloc&){return E_OUTOFMEMORY;}
-HRESULT snapshot_title_gpu_capture_image(TitleGpuResource& resource,std::string& sha256,UINT64& bytes) try {
+HRESULT snapshot_title_gpu_capture_image(TitleGpuResource& resource,std::string& sha256,UINT64& bytes,bool linear_pixels) try {
     drain_current_gpu_batch();std::lock_guard lock(memory_mutex);
     auto* window=gpu_window(resource,gpu_backing(resource));if(!window)return E_INVALIDARG;
     if(!window->texture.context || !window->resident)return S_FALSE;
     if(window->active || window->preparing || window->completing)return E_PENDING;
     auto hr=wait_gpu_window(*window);if(FAILED(hr))return hr;
-    hr=capture_gpu_image(*window);if(FAILED(hr))return hr;
-    const bool tiled=window->gpu_layout_active || window->gpu_sample_layout_active;
-    auto* readback=window->gpu_layout_active ? window->layout_transfer->readback():
+    hr=capture_gpu_image(*window,linear_pixels);if(FAILED(hr))return hr;
+    const bool tiled=!linear_pixels && (window->gpu_layout_active || window->gpu_sample_layout_active);
+    auto* readback=linear_pixels ? window->readback.Get():window->gpu_layout_active ? window->layout_transfer->readback():
         window->gpu_sample_layout_active ? window->sample_layout_transfer->readback():window->readback.Get();
     if(!readback)return E_UNEXPECTED;
     const D3D12_RANGE range{0,tiled ? resource.size:SIZE_T(window->staging_bytes)};

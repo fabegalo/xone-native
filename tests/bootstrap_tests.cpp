@@ -171,6 +171,70 @@ void structural() {
         }
         write(path,bytes);
     }
+    {
+        const std::string library="ntdll.dll";
+        for(const std::string symbol : {"NtAlpcCreatePortSection", "NtAlpcDeletePortSection", "NtAlpcDisconnectPort"}) {
+            auto contract=bytes;
+            std::fill(contract.begin()+0x280,contract.begin()+0x2e0,0);
+            std::copy(library.begin(),library.end(),contract.begin()+0x280);
+            std::copy(symbol.begin(),symbol.end(),contract.begin()+0x2a2);
+            write(path,contract);
+            auto audited=profile(path);
+            audited.desktop_gui_audit="Approved Alpha RPC ALPC adapter; preparation only";
+            audited.imports[0]={"entry",library,"host:system32","verified AMD64 scalar ALPC contract"};
+            Session alpc;
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+            check(alpc.prepare(audited),"explicit ALPC import prepares: "+symbol);
+            check(alpc.report().dependencies.size()==1 && alpc.report().dependencies[0].status=="host_exports_verified",
+                  "ALPC preparation checks the named native host export");
+            check(!alpc.run() && has(alpc,"gui_execution_environment_required") && !alpc.report().process_id,
+                  "ALPC preparation does not authorize original GUI execution");
+#else
+            check(!alpc.prepare(audited) && has(alpc,"native_backend_unavailable"),"ALPC provider requires native Windows AMD64");
+#endif
+            audited.imports.clear();reject(audited,"missing_import");
+            audited.imports.push_back({"entry",library,"host:system32","ordinal is not audited"});
+            put(contract,0x260,0x8000000000000001ULL,8);write(path,contract);
+            audited.artifacts[0].sha256=audited.source_sha256=hash(path);
+            reject(audited,"host_contract_unaudited");
+        }
+        auto contract=bytes;
+        std::fill(contract.begin()+0x280,contract.begin()+0x2e0,0);
+        std::copy(library.begin(),library.end(),contract.begin()+0x280);
+        const std::string unaudited="NtAlpcCreatePort"; // Its original structures are not covered by the scalar contract.
+        std::copy(unaudited.begin(),unaudited.end(),contract.begin()+0x2a2);write(path,contract);
+        auto audited=profile(path);
+        audited.imports[0]={"entry",library,"host:system32","no wildcard native passthrough"};
+        reject(audited,"host_contract_unaudited");
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+        // Host-only fixture: no original binary, public endpoint, registration or activation.
+        const auto nt=GetModuleHandleW(L"ntdll.dll");
+        using CreatePort=LONG(NTAPI*)(HANDLE*,void*,void*);
+        using CreateSection=LONG(NTAPI*)(HANDLE,ULONG,HANDLE,SIZE_T,HANDLE*,SIZE_T*);
+        using DeleteSection=LONG(NTAPI*)(HANDLE,ULONG,HANDLE);
+        using Disconnect=LONG(NTAPI*)(HANDLE,ULONG);
+        const auto create=reinterpret_cast<CreatePort>(GetProcAddress(nt,"NtAlpcCreatePort"));
+        const auto section=reinterpret_cast<CreateSection>(GetProcAddress(nt,"NtAlpcCreatePortSection"));
+        const auto remove=reinterpret_cast<DeleteSection>(GetProcAddress(nt,"NtAlpcDeletePortSection"));
+        const auto disconnect=reinterpret_cast<Disconnect>(GetProcAddress(nt,"NtAlpcDisconnectPort"));
+        check(create && section && remove && disconnect,"host ALPC lifetime fixture exports available");
+        if(create && section && remove && disconnect) {
+            HANDLE port=nullptr;
+            check(create(&port,nullptr,nullptr)==0 && port,"create owned unnamed ALPC port");
+            if(port) {
+                struct Outputs { SIZE_T before=0x11223344; HANDLE section=nullptr; SIZE_T bytes=0,after=0x55667788; } out;
+                const LONG status=section(port,0x40000,nullptr,4096,&out.section,&out.bytes);
+                check(status==0 && out.section && out.bytes>=4096,"native ALPC section returns handle and SIZE_T capacity");
+                check(out.before==0x11223344 && out.after==0x55667788,"ALPC native output widths preserve guards");
+                if(status==0)check(remove(port,0,out.section)==0,"delete owned ALPC section through native ABI");
+                check(disconnect(port,0)==0,"disconnect owned ALPC port through native ABI");
+                check(CloseHandle(port)!=FALSE,"close owned ALPC port");
+            }
+            check(disconnect(nullptr,0)==static_cast<LONG>(0xc0000008u),"ALPC adapter preserves invalid-handle NTSTATUS");
+        }
+#endif
+        write(path,bytes);
+    }
     p.artifacts[0].version = "other-version"; reject(p, "version_mismatch");
     p = base; p.artifacts[0].sha256 = std::string(64, '0'); reject(p, "hash_mismatch");
     p = base; p.artifacts[0].provenance.clear(); reject(p, "missing_provenance");

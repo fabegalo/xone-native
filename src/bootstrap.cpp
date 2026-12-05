@@ -85,6 +85,8 @@ bool host_symbol(const std::string& symbol) {
 // Alpha 8422 uses the desktop AMD64 contracts below. Presence alone never authorizes other imports.
 bool system32_contract(const std::string& library, const std::string& symbol) {
     static const std::map<std::string, std::set<std::string>> contracts{
+        // Alpha RPC 1a1b5/c9826/57075: scalar AMD64 ALPC section/lifetime ABI, not guest syscall IDs.
+        {"ntdll.dll", {"NtAlpcCreatePortSection", "NtAlpcDeletePortSection", "NtAlpcDisconnectPort"}},
         {"api-ms-win-core-errorhandling-l1-1-1.dll", {"RaiseException", "SetUnhandledExceptionFilter", "UnhandledExceptionFilter"}},
         {"api-ms-win-core-libraryloader-l1-1-1.dll", {"GetModuleHandleW"}},
         {"api-ms-win-core-processthreads-l1-1-1.dll", {"GetCurrentProcess", "GetCurrentProcessId", "GetCurrentThreadId", "TerminateProcess"}},

@@ -93,12 +93,13 @@ bool system32_contract(const std::string& library, const std::string& symbol) {
         {"api-ms-win-core-synch-l1-2-0.dll", {"Sleep"}},
         {"api-ms-win-core-sysinfo-l1-2-0.dll", {"GetSystemTimeAsFileTime", "GetTickCount"}},
         {"api-ms-win-core-winrt-l1-1-0.dll", {"RoActivateInstance", "RoInitialize", "RoUninitialize"}},
-        {"api-ms-win-core-winrt-string-l1-1-0.dll", {"WindowsCreateStringReference"}},
+        {"api-ms-win-core-winrt-string-l1-1-0.dll", {"WindowsCreateStringReference", "WindowsCreateString", "WindowsDeleteString",
+            "WindowsDuplicateString", "WindowsGetStringLen", "WindowsGetStringRawBuffer", "WindowsIsStringEmpty", "WindowsStringHasEmbeddedNull"}},
         {"msvcrt.dll", {"??0exception@@QEAA@AEBQEBD@Z", "??0exception@@QEAA@AEBQEBDH@Z", "??0exception@@QEAA@AEBV0@@Z",
             "??1exception@@UEAA@XZ", "??1type_info@@UEAA@XZ", "??3@YAXPEAX@Z", "?terminate@@YAXXZ", "?what@exception@@UEBAPEBDXZ",
             "_CxxThrowException", "_XcptFilter", "__C_specific_handler", "__CxxFrameHandler3", "__dllonexit", "__set_app_type",
             "__setusermatherr", "__wgetmainargs", "_amsg_exit", "_callnewh", "_cexit", "_commode", "_exit", "_fmode",
-            "_initterm", "_iob", "_lock", "_onexit", "_unlock", "exit", "fprintf", "malloc", "memcpy", "memmove", "printf", "wprintf"}}
+            "_initterm", "_iob", "_lock", "_onexit", "_unlock", "_purecall", "exit", "fprintf", "free", "malloc", "memcpy", "memmove", "memset", "printf", "wprintf"}}
     };
     const auto found = contracts.find(library);
     return found != contracts.end() && found->second.contains(symbol);

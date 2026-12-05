@@ -117,6 +117,18 @@ void structural() {
 #else
         check(!crt.prepare(audited) && has(crt, "native_backend_unavailable"), "System32 contract requires native Windows AMD64");
 #endif
+        for(const std::string next : {"free", "memset", "_purecall"}) {
+            std::fill(contract.begin()+0x2a2,contract.begin()+0x2e0,0);
+            std::copy(next.begin(),next.end(),contract.begin()+0x2a2);write(path,contract);
+            audited.artifacts[0].sha256=audited.source_sha256=hash(path);
+            Session crt_lifetime;
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+            check(crt_lifetime.prepare(audited),"audited CRT allocation/lifetime import prepares: "+next);
+#else
+            check(!crt_lifetime.prepare(audited) && has(crt_lifetime,"native_backend_unavailable"),"CRT provider requires Windows AMD64");
+#endif
+        }
+        std::fill(contract.begin()+0x2a2,contract.begin()+0x2e0,0);
         const std::string unaudited = "strlen"; // Real export, deliberately outside this contract.
         std::copy(unaudited.begin(), unaudited.end(), contract.begin() + 0x2a2);
         write(path, contract);
@@ -129,6 +141,35 @@ void structural() {
         p.imports[0].provider = "host:system32";
         reject(p, "host_contract_unaudited"); // No implicit kernel32 or arbitrary module expansion.
         p = base;
+    }
+    {
+        const std::string library="api-ms-win-core-winrt-string-l1-1-0.dll";
+        for(const std::string symbol : {"WindowsCreateString", "WindowsDeleteString", "WindowsDuplicateString", "WindowsGetStringLen",
+                                       "WindowsGetStringRawBuffer", "WindowsIsStringEmpty", "WindowsStringHasEmbeddedNull"}) {
+            auto contract=bytes;
+            std::fill(contract.begin()+0x280,contract.begin()+0x330,0);
+            put(contract,0x260,0x20d0,8);
+            std::copy(library.begin(),library.end(),contract.begin()+0x280);
+            std::copy(symbol.begin(),symbol.end(),contract.begin()+0x2d2);
+            write(path,contract);
+            auto audited=profile(path);
+            audited.desktop_gui_audit="Alpha 8422 HSTRING imports; preparation only";
+            audited.imports[0]={"entry",library,"host:system32","named AMD64 HSTRING ABI, no activation provider"};
+            Session strings;
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+            check(strings.prepare(audited),"audited HSTRING import prepares: "+symbol);
+            check(!strings.run() && has(strings,"gui_execution_environment_required") && !strings.report().process_id,
+                  "HSTRING preparation does not authorize GUI execution");
+#else
+            check(!strings.prepare(audited) && has(strings,"native_backend_unavailable"),"HSTRING provider requires Windows AMD64");
+#endif
+            audited.imports.clear();reject(audited,"api_set_mapping_missing");
+            audited.imports.push_back({"entry",library,"host:system32","ordinal is not audited"});
+            put(contract,0x260,0x8000000000000050ULL,8);write(path,contract);
+            audited.artifacts[0].sha256=audited.source_sha256=hash(path);
+            reject(audited,"host_contract_unaudited");
+        }
+        write(path,bytes);
     }
     p.artifacts[0].version = "other-version"; reject(p, "version_mismatch");
     p = base; p.artifacts[0].sha256 = std::string(64, '0'); reject(p, "hash_mismatch");

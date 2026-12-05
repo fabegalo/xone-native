@@ -5519,6 +5519,14 @@ struct ReplaySubmission {
 struct QueuedConstant {Context* context;Buffer* buffer;UINT stage,slot;};
 struct QueuedBindings {Context* context;Microsoft::WRL::ComPtr<IUnknown>* indirect;};
 constexpr SIZE_T queued_graphics_packet_bytes=8u<<20;
+bool reserve_static_buffer_input(const Buffer& buffer) {
+    const auto& d=buffer.desc.standard;
+    constexpr UINT bindings=D3D11_BIND_VERTEX_BUFFER|D3D11_BIND_INDEX_BUFFER|D3D11_BIND_SHADER_RESOURCE;
+    // Small suballocations keep snapshots: sealing a shared 4-KiB allocator page costs more than their copy.
+    // The queued page lease freezes larger owned DDR inputs; dynamic/constant/placement inputs keep snapshots.
+    return d.ByteWidth>=4096 && !buffer.borrowed && !buffer.gpu.deferred_native && !d.CPUAccessFlags && d.BindFlags && !(d.BindFlags&~bindings) &&
+        (d.Usage==D3D11_USAGE_DEFAULT || d.Usage==D3D11_USAGE_IMMUTABLE) && !(d.MiscFlags&0x20000u);
+}
 UINT vertex_input_slots(const Context* state) {
     UINT slots=0;if(state->input_layout)for(const auto& element:state->input_layout->elements)slots|=1u<<element.InputSlot;
     return slots;
@@ -5567,6 +5575,7 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
         if(!source)return;
         add(&source->gpu,write);
         if(write)return; // Guarded writers use native staging, not a private canonical image in this packet.
+        if(reserve_static_buffer_input(*source))return;
         if(std::find(buffers.begin(),buffers.end(),source)!=buffers.end())return;
         // Private canonical storage uses the existing 64-KiB allocation granularity.
         const SIZE_T charge=(SIZE_T(source->desc.standard.ByteWidth)+65535)&~SIZE_T(65535);

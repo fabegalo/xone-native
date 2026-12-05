@@ -4649,6 +4649,8 @@ int main(int argc, char** argv) {
                                             check(SUCCEEDED(compiled) && replacement,"compute replacement fixture compiles its different output");
                                             if(FAILED(compiled) || !replacement)return 1;
                                             for(UINT epoch=0;epoch<3;++epoch) {
+                                                // Retire queued snapshots before checking ownership of the pipeline cache alone.
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[111])(context);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(context)[69])(context,nullptr);
                                                 check(reinterpret_cast<Count>(vt(compute_objects[0])[2])(compute_objects[0])==0,
                                                     "native compute pipeline cache does not retain the guest shader object");compute_objects[0]=nullptr;

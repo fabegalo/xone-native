@@ -96,11 +96,13 @@ void release_title_gpu_allocation(void* address,UINT64 attributes,bool worker);
 void drain_title_gpu_allocation_callbacks();
 HRESULT set_title_gpu_batch_request(TitleGpuResource& resource,std::atomic<bool>* request,void(*notify)(void*)=nullptr,void* context=nullptr);
 struct TitleGpuQueuedAccess {TitleGpuResource* resource=nullptr;bool write=false;};
+enum class TitleGpuQueuedFallback { none, source_unavailable, cpu_owner, texture_coherence, allocator_callback,
+    active_buffer, streaming, page_budget, worker_mismatch, tracking_busy, mixed_alias, count };
 // Reserve canonical pages before enqueue. owner retains the actual resource handles; releasing
 // the lease hands CPU exclusion back to the existing active/fenced GPU intervals, without a gap.
 // S_FALSE requires synchronous execution; writable buffers use guarded canonical mirrors.
 HRESULT reserve_title_gpu_access(std::span<const TitleGpuQueuedAccess> access,std::shared_ptr<void> owner,
-                                void(*notify)(void*),void* context,std::shared_ptr<void>& lease);
+                                void(*notify)(void*),void* context,std::shared_ptr<void>& lease,TitleGpuQueuedFallback* fallback=nullptr);
 // Recorder-only immutable copy, with existing CPU ownership when the source is idle,
 // or current canonical input of this thread's read-only batch. S_FALSE requires
 // normal drain/map synchronization; this never grants a guest CPU map.

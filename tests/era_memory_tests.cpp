@@ -3550,6 +3550,11 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             UINT frees=0;
             output.allocation_owner=std::shared_ptr<void>(canonical,[&](void*){++frees;});
             std::weak_ptr<void> lifetime=output.allocation_owner;
+            TitleGpuBufferToken input_proof;
+            std::array<BYTE,64> input_snapshot{};
+            if(!physical)check(copy_title_gpu_batch_input(output,0,input_snapshot.size(),input_snapshot.data(),&input_proof)==S_OK &&
+                input_proof.unchanged() && std::all_of(input_snapshot.begin(),input_snapshot.end(),[](BYTE value){return value==0x42;}),
+                "a DDR input snapshot has a current page-generation proof before writer admission");
             auto owner=std::make_shared<int>(1);std::shared_ptr<void> reservation,submission;
             const TitleGpuQueuedAccess access[]{ {&output,true} };
             check(reserve_title_gpu_access(access,owner,[](void*){},nullptr,reservation)==S_OK,
@@ -3561,11 +3566,14 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             release_title_gpu_allocation(canonical+512,attributes,true);
             check(queued_free_calls==0,"worker allocation hooks defer metadata writes while later buffer writers protect the same page");
             std::shared_ptr<void> refused_reservation;
-            check(reserve_title_gpu_access(access,owner,[](void*){},nullptr,refused_reservation)==S_FALSE && !refused_reservation,
+            TitleGpuQueuedFallback reason{};
+            check(reserve_title_gpu_access(access,owner,[](void*){},nullptr,refused_reservation,&reason)==S_FALSE && !refused_reservation && reason==TitleGpuQueuedFallback::allocator_callback,
                 "pending allocator callbacks stop new writable reservations while the admitted worker drains");
             void* refused=nullptr;
             check(map_title_gpu_resource(output,&refused,false,false)==E_PENDING && !refused,
                 "queued writable buffers refuse CPU reads before the worker publishes a fence");
+            if(!physical)check(!input_proof.unchanged(),
+                "writer admission invalidates the earlier input proof before native execution starts");
             ComPtr<ID3D12Resource> input;ComPtr<ID3D12Fence> gate,done;
             D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_UPLOAD;
             D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=256;
@@ -3640,7 +3648,8 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             "disjoint buffer and texture bytes still share a protected allocator page for queued-input safety");
         if(release_title_gpu_resource(page_sibling,fence.Get(),fence->GetCompletedValue())!=S_OK)return 1;
         const TitleGpuQueuedAccess mixed_access[]{ {&buf,false},{&mixed_texture,true} };
-        check(reserve_title_gpu_access(mixed_access,queued_owner,notify,queued_wakeup,queued_lease)==S_FALSE && !queued_lease &&
+        TitleGpuQueuedFallback reason{};
+        check(reserve_title_gpu_access(mixed_access,queued_owner,notify,queued_wakeup,queued_lease,&reason)==S_FALSE && !queued_lease && reason==TitleGpuQueuedFallback::mixed_alias &&
             prepare_title_cpu_access(region,bytes,true)==S_OK,
             "buffer and writable texture aliases in one call retain synchronous ownership without exposing a partial reservation");
         if(release_title_gpu_resource(mixed_texture,fence.Get(),fence->GetCompletedValue())!=S_OK)return 1;
@@ -3648,7 +3657,7 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         if(acquire_title_gpu_buffer(region+4096,4096,device.Get(),cpu_alias,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
         void* aliased_map=nullptr;
         if(map_title_gpu_resource(cpu_alias,&aliased_map,false,true)!=S_OK)return 1;
-        check(reserve_title_gpu_access(queued_access,queued_owner,notify,queued_wakeup,queued_lease)==S_FALSE && !queued_lease && aliased_map==region+4096,
+        check(reserve_title_gpu_access(queued_access,queued_owner,notify,queued_wakeup,queued_lease,&reason)==S_FALSE && !queued_lease && reason==TitleGpuQueuedFallback::cpu_owner && aliased_map==region+4096,
             "a CPU map through another logical buffer prevents queued ownership before the producer returns");
         if(unmap_title_gpu_resource(cpu_alias)!=S_OK || release_title_gpu_resource(cpu_alias,fence.Get(),fence->GetCompletedValue())!=S_OK)return 1;
         if(reserve_title_gpu_access(queued_access,queued_owner,notify,queued_wakeup,queued_lease)!=S_OK)return 1;

@@ -2144,8 +2144,10 @@ GpuWindow::~GpuWindow() {
     if(tracked)detach_gpu_tracking(*this);
 }
 HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> access,std::shared_ptr<void> owner,
-                                void(*notify)(void*),void* context,std::shared_ptr<void>& lease) {
+                                void(*notify)(void*),void* context,std::shared_ptr<void>& lease,TitleGpuQueuedFallback* fallback) {
     lease.reset();
+    if(fallback)*fallback=TitleGpuQueuedFallback::none;
+    const auto decline=[&](TitleGpuQueuedFallback reason){if(fallback)*fallback=reason;return S_FALSE;};
     if(!owner || !notify)return E_INVALIDARG;
     static SIZE_T pending_pages=0; // Guard metadata is bounded independently of the command count.
     struct Reservation {
@@ -2174,27 +2176,28 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
             if(!entry.resource)return E_INVALIDARG;
             auto* backing=gpu_backing(*entry.resource);
             auto* source=gpu_window(*entry.resource,backing);
-            if(!source || source->cpu)return S_FALSE;
+            if(!source)return decline(TitleGpuQueuedFallback::source_unavailable);
+            if(source->cpu)return decline(TitleGpuQueuedFallback::cpu_owner);
             for(const auto& [range,alias]:backing->engaged_windows())if(alias->cpu) {
                 const auto first=entry.resource->canonical_offset,last=first+entry.resource->size;
                 const bool overlap=source->texture.context ? first/4096<=(range.first+range.second-1)/4096 && range.first/4096<=(last-1)/4096 :
                     first<range.first+range.second && range.first<last;
-                if(overlap)return S_FALSE;
+                if(overlap)return decline(TitleGpuQueuedFallback::cpu_owner);
             }
-            if(source->texture.context && !source->texture.demand_coherence)return S_FALSE;
-            if(!source->texture.context && entry.write && (active_graphics_frees || !pending_graphics_frees.empty()))return S_FALSE;
+            if(source->texture.context && !source->texture.demand_coherence)return decline(TitleGpuQueuedFallback::texture_coherence);
+            if(!source->texture.context && entry.write && (active_graphics_frees || !pending_graphics_frees.empty()))return decline(TitleGpuQueuedFallback::allocator_callback);
             if(!source->texture.context && entry.write && !source->tracked) {
-                if(source->active || source->queued_fence)return S_FALSE;
+                if(source->active || source->queued_fence)return decline(TitleGpuQueuedFallback::active_buffer);
                 const auto tracked=initialize_gpu_tracking(*entry.resource,*source,{},true);
-                if(tracked!=S_OK)return tracked==S_FALSE || tracked==E_PENDING ? S_FALSE:tracked;
+                if(tracked!=S_OK)return tracked==S_FALSE || tracked==E_PENDING ? decline(TitleGpuQueuedFallback::tracking_busy):tracked;
                 source->staged_buffer=true;
             }
-            if(source->texture.streaming)return S_FALSE; // Resident-mip reservations need the view's verified byte ranges.
+            if(source->texture.streaming)return decline(TitleGpuQueuedFallback::streaming); // Resident-mip reservations need the view's verified byte ranges.
             const SIZE_T pages=(entry.resource->size+8190)/4096;
-            if(pages>65536 || pending_pages>65536-pages)return S_FALSE;
+            if(pages>65536 || pending_pages>65536-pages)return decline(TitleGpuQueuedFallback::page_budget);
             pending_pages+=pages;reservation->pages+=pages;
             if(source->queued_guard && source->queued_guard->queued &&
-                (source->queued_guard->queued_notify!=notify || source->queued_guard->queued_context!=context))return S_FALSE;
+                (source->queued_guard->queued_notify!=notify || source->queued_guard->queued_context!=context))return decline(TitleGpuQueuedFallback::worker_mismatch);
             if(!source->queued_guard)source->queued_guard=std::make_shared<GpuWindow>();
             auto guard=source->queued_guard;auto* window=guard.get();
             guard->texture=source->texture;guard->queued_notify=notify;guard->queued_context=context;
@@ -2203,18 +2206,18 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
             // The opaque reservation owner retains the actual handles. An idle cached registration
             // must not prolong an allocation callback after those handles have been released.
             window->tracked_resource.allocation_owner.reset();
-            if(hr==E_INVALIDARG || hr==E_PENDING || hr==HRESULT_FROM_WIN32(ERROR_BUSY))return S_FALSE;
+            if(hr==E_INVALIDARG || hr==E_PENDING || hr==HRESULT_FROM_WIN32(ERROR_BUSY))return decline(TitleGpuQueuedFallback::tracking_busy);
             if(hr!=S_OK)return hr;
-            for(UINT page=0;page<window->physical_pages.size();++page)if(window->physical_pages[page] && esram.pages[page].cpu)return S_FALSE;
+            for(UINT page=0;page<window->physical_pages.size();++page)if(window->physical_pages[page] && esram.pages[page].cpu)return decline(TitleGpuQueuedFallback::cpu_owner);
             // A buffer recorder reads canonical input directly. Do not enqueue it behind guards
             // for a texture sharing its physical page, whose ingestion uses a private mirror.
             for(auto* page:window->watch_pages)for(auto* alias:page->windows)if(alias!=window) {
-                if(alias->cpu)return S_FALSE;
+                if(alias->cpu)return decline(TitleGpuQueuedFallback::cpu_owner);
                 const bool same_call=std::any_of(reservation->guards.begin(),reservation->guards.end(),
                     [alias](const auto& held){return held.window.get()==alias;});
                 if(bool(alias->texture.context)!=bool(window->texture.context) &&
-                    (same_call || alias->queued || alias->resident || alias->active || alias->pending_cpu))return S_FALSE;
-                if(alias->queued && (alias->queued_notify!=notify || alias->queued_context!=context))return S_FALSE;
+                    (same_call || alias->queued || alias->resident || alias->active || alias->pending_cpu))return decline(TitleGpuQueuedFallback::mixed_alias);
+                if(alias->queued && (alias->queued_notify!=notify || alias->queued_context!=context))return decline(TitleGpuQueuedFallback::worker_mismatch);
             }
         }
         for(auto& entry:reservation->guards) {
@@ -2495,8 +2498,8 @@ void* WINAPI allocate_title_gpu_input_storage(std::size_t bytes,UINT64 attribute
     return allocate_xmem_default(bytes,attributes,true);
 }
 HRESULT reserve_title_gpu_access(std::span<const TitleGpuQueuedAccess> access,std::shared_ptr<void> owner,
-                                void(*notify)(void*),void* context,std::shared_ptr<void>& lease) {
-    return reserve_title_gpu_access_impl(access,std::move(owner),notify,context,lease);
+                                void(*notify)(void*),void* context,std::shared_ptr<void>& lease,TitleGpuQueuedFallback* fallback) {
+    return reserve_title_gpu_access_impl(access,std::move(owner),notify,context,lease,fallback);
 }
 HRESULT realize_title_gpu_buffer(TitleGpuResource& buffer) {
     std::lock_guard lock(memory_mutex);auto* backing=gpu_backing(buffer);auto* window=gpu_window(buffer,backing);

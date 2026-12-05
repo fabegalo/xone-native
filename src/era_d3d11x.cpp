@@ -1048,6 +1048,7 @@ std::atomic<UINT64> graphics_queued_lists{0},graphics_large_lists{0},graphics_co
 std::atomic<UINT64> queued_prepare_ticks{0},queued_constant_ticks{0},queued_buffer_ticks{0},queued_reserve_ticks{0};
 std::atomic<UINT64> queued_prepare_sync{0},queued_buffer_sync{0},queued_reserve_sync{0},queued_buffer_copies{0},queued_buffer_bytes{0};
 std::atomic<UINT64> queued_buffer_reuses{0};
+std::array<std::atomic<UINT64>,SIZE_T(TitleGpuQueuedFallback::count)> queued_reserve_fallbacks{};
 std::atomic<UINT64> queued_budget_sync{0},queued_layout_sync{0},queued_alias_sync{0},queued_busy_sync{0};
 template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_batch=false) -> std::invoke_result_t<F> {
     using Result=std::invoke_result_t<F>;
@@ -3910,6 +3911,12 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
                 queued_buffer_copies.exchange(0),queued_buffer_bytes.exchange(0),queued_prepare_sync.exchange(0),queued_buffer_sync.exchange(0),queued_reserve_sync.exchange(0),queued_buffer_reuses.exchange(0));
             std::fprintf(stderr,"xone-era: timing-queued-fallback budget=%llu layout=%llu buffer_alias=%llu buffer_busy=%llu\n",
                 queued_budget_sync.exchange(0),queued_layout_sync.exchange(0),queued_alias_sync.exchange(0),queued_busy_sync.exchange(0));
+            std::fputs("xone-era: timing-queued-reserve",stderr);
+            constexpr const char* reasons[]{"none","source_unavailable","cpu_owner","texture_coherence","allocator_callback",
+                "active_buffer","streaming","page_budget","worker_mismatch","tracking_busy","mixed_alias"};
+            static_assert(std::size(reasons)==queued_reserve_fallbacks.size());
+            for(SIZE_T i=0;i<std::size(reasons);++i)std::fprintf(stderr," %s=%llu",reasons[i],queued_reserve_fallbacks[i].exchange(0));
+            std::fputc('\n',stderr);
             std::fprintf(stderr,"xone-era: timing-dma ordered_ops=%llu cpu_drains=%llu\n",dma_ordered_ops.exchange(0),dma_cpu_drains.exchange(0));
             std::fprintf(stderr,"xone-era: timing-release lists=%.3f buffers=%.3f cached_states=%.3f ms (inclusive)\n",timing_ms(LONGLONG(list_release_ticks.exchange(0))),timing_ms(LONGLONG(buffer_release_ticks.exchange(0))),timing_ms(LONGLONG(cached_release_ticks.exchange(0))));
             std::fprintf(stderr,"xone-era: timing-memory dirty_handler=%llu/%.3f gpu_handler=%llu/%.3f flush=%llu/%.3f cpu_access=%llu/%.3f calls/ms\n",tmp_batch_request(22),double(tmp_batch_request(23))/1e6,tmp_batch_request(24),double(tmp_batch_request(25))/1e6,tmp_batch_request(26),double(tmp_batch_request(27))/1e6,tmp_batch_request(28),double(tmp_batch_request(29))/1e6);
@@ -5595,7 +5602,7 @@ HRESULT capture_queued_buffers(std::span<Buffer* const> buffers,std::span<const 
     std::unordered_map<BufferView*,Microsoft::WRL::ComPtr<IUnknown>> views;
     for(auto* source:buffers) {
         if(auto cached=source->queued_input.load().lock();cached && cached->proof.unchanged()) {
-            // Page generations alone cannot rule out a queued writer that has not executed yet.
+            // Page generations do not grant CPU ownership; preserve the canonical map contract.
             void* canonical=nullptr;const auto mapped=map_title_gpu_resource(source->gpu,&canonical,false,false);
             if(mapped==E_PENDING || mapped==HRESULT_FROM_WIN32(ERROR_BUSY)){if(measure)++queued_busy_sync;return S_FALSE;}
             if(FAILED(mapped))return mapped;
@@ -5732,7 +5739,10 @@ template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run r
         std::shared_ptr<void> reservation;
         const auto reserved=[&] {
             OperationTiming timing(measure ? &queued_reserve_ticks:nullptr);
-            return reserve_title_gpu_access(access,state,[](void* p){static_cast<GraphicsCallStream*>(p)->request_drain();},stream,reservation);
+            TitleGpuQueuedFallback reason{};
+            const auto result=reserve_title_gpu_access(access,state,[](void* p){static_cast<GraphicsCallStream*>(p)->request_drain();},stream,reservation,measure ? &reason:nullptr);
+            if(measure && result==S_FALSE)++queued_reserve_fallbacks[SIZE_T(reason)];
+            return result;
         }();
         if(reserved==S_FALSE) {if(measure){++graphics_guarded_sync;++queued_reserve_sync;}return graphics_call(self->device,std::move(operation),preserve_batch);}
         if(FAILED(reserved))return reserved;
@@ -7489,7 +7499,10 @@ HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr
         std::shared_ptr<void> reservation;
         const auto reserved=[&] {
             OperationTiming timing(started ? &queued_reserve_ticks:nullptr);
-            return reserve_title_gpu_access(access,prepared,[](void* p){static_cast<GraphicsCallStream*>(p)->request_drain();},stream,reservation);
+            TitleGpuQueuedFallback reason{};
+            const auto result=reserve_title_gpu_access(access,prepared,[](void* p){static_cast<GraphicsCallStream*>(p)->request_drain();},stream,reservation,frame_timing() ? &reason:nullptr);
+            if(frame_timing() && result==S_FALSE)++queued_reserve_fallbacks[SIZE_T(reason)];
+            return result;
         }();
         if(reserved!=S_OK){if(reserved==S_FALSE && started)++queued_reserve_sync;return reserved;}
         post_queued_graphics(stream,[self,prepared,inherited,versions] {return execute_command_list(self,prepared.get(),*inherited,*versions);},

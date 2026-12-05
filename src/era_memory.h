@@ -94,7 +94,7 @@ HRESULT title_gpu_resources_overlap(const TitleGpuResource& first,const TitleGpu
 void set_title_gpu_batch_drain(void(*drain)(void*),void* context);
 void drain_title_gpu_batch();
 // Original allocation hooks may touch neighboring bytes on a protected page.
-// Worker frees wait until queued buffer writers have handed off their guards.
+// Worker frees wait until queued buffer users have handed off their guards.
 void release_title_gpu_allocation(void* address,UINT64 attributes,bool worker);
 void drain_title_gpu_allocation_callbacks();
 HRESULT set_title_gpu_batch_request(TitleGpuResource& resource,std::atomic<bool>* request,void(*notify)(void*)=nullptr,void* context=nullptr);

@@ -4,7 +4,7 @@ Captures contain title data and stay local. Replay times describe the recorded
 graphics stream, not gameplay FPS. No title executable is started by this tool.
 """
 import argparse
-import csv
+import ctypes
 import hashlib
 import json
 import os
@@ -25,15 +25,38 @@ def identity(path):
 def active_builds():
     if os.name != 'nt':
         return []
-    result = subprocess.run(['tasklist', '/fo', 'csv', '/nh'], capture_output=True,
-                            timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
-    if result.returncode or len(result.stdout) > 4 * 1024 * 1024:
-        raise RuntimeError('cannot verify the build-free measurement window')
+    # Same direct snapshot as the title supervisor; tasklist can block on host services.
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    dword, handle = ctypes.c_uint32, ctypes.c_void_p
+    class Process(ctypes.Structure):
+        _fields_ = [('size', dword), ('usage', dword), ('pid', dword), ('heap', ctypes.c_size_t),
+                    ('module', dword), ('threads', dword), ('parent', dword), ('priority', ctypes.c_int32),
+                    ('flags', dword), ('exe', ctypes.c_wchar * 260)]
+    kernel.CreateToolhelp32Snapshot.argtypes = [dword, dword]
+    kernel.CreateToolhelp32Snapshot.restype = handle
+    kernel.Process32FirstW.argtypes = [handle, ctypes.POINTER(Process)]
+    kernel.Process32NextW.argtypes = kernel.Process32FirstW.argtypes
+    kernel.CloseHandle.argtypes = [handle]
+    snapshot = kernel.CreateToolhelp32Snapshot(2, 0)
+    if snapshot == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
     names = {'cmake.exe', 'ninja.exe', 'cl.exe', 'clang-cl.exe', 'clang++.exe',
              'link.exe', 'lld-link.exe', 'msbuild.exe', 'rustc.exe', 'cargo.exe',
              'gcc.exe', 'g++.exe', 'cc1.exe', 'cc1plus.exe'}
-    rows = csv.reader(result.stdout.decode(errors='replace').splitlines())
-    return [(row[0], row[1]) for row in rows if len(row) > 1 and row[0].lower() in names]
+    found = []
+    try:
+        entry = Process()
+        entry.size = ctypes.sizeof(entry)
+        valid = kernel.Process32FirstW(snapshot, ctypes.byref(entry))
+        while valid:
+            if entry.exe.lower() in names:
+                found.append((entry.exe, str(entry.pid)))
+            valid = kernel.Process32NextW(snapshot, ctypes.byref(entry))
+        if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES; other errors invalidate the window.
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.CloseHandle(snapshot)
+    return found
 
 
 def ratio_interval(pairs):

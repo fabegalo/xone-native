@@ -3678,6 +3678,25 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             check(lifetime.expired() && frees==1,"the writable allocation callback runs exactly once after final fence retirement");
             drain_title_gpu_allocation_callbacks();
             check(queued_free_calls==1 && canonical[16]==0x79,"retired writable guards release the original metadata callback exactly once");
+            TitleGpuResource read_input;
+            if(acquire_title_gpu_buffer(canonical+128,64,device.Get(),read_input,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+            const TitleGpuQueuedAccess read_access[]{ {&read_input,false} };
+            if(reserve_title_gpu_access(read_access,owner,[](void*){},nullptr,reservation)!=S_OK)return 1;
+            queued_free_calls=0;
+            release_title_gpu_allocation(canonical+512,attributes,true);
+            check(queued_free_calls==0,"static buffer readers defer allocator metadata writes sharing their guarded page");
+            check(reserve_title_gpu_access(read_access,owner,[](void*){},nullptr,refused_reservation,&reason)==S_FALSE &&
+                !refused_reservation && reason==TitleGpuQueuedFallback::allocator_callback,
+                "pending allocator callbacks also stop new static buffer readers");
+            auto* read_alias=physical ? alias+128:canonical+128;
+            const BYTE observed=*read_alias;
+            auto writer=std::async(std::launch::async,[&]{*static_cast<volatile BYTE*>(read_alias)=0x61;});
+            const bool read_excludes_write=writer.wait_for(std::chrono::milliseconds(20))==std::future_status::timeout;
+            reservation.reset();writer.get();
+            drain_title_gpu_allocation_callbacks();
+            check(observed==0x42 && read_excludes_write && canonical[128]==0x61 && queued_free_calls==1,
+                "DDR and ESRAM static read leases allow CPU reads, exclude alias writes and release callbacks after handoff");
+            if(release_title_gpu_resource(read_input,done.Get(),1)!=S_OK)return 1;
             hooks(nullptr,nullptr);queued_free_metadata=nullptr;
             if(physical)virtual_free(alias,0,MEM_RELEASE);
             virtual_free(canonical,0,MEM_RELEASE);

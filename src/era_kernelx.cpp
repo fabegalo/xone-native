@@ -445,7 +445,7 @@ XAlloc allocation_hook = nullptr;
 XFree free_hook = nullptr;
 struct PendingGraphicsFree {XFree callback;void* address;ULONGLONG attributes;};
 std::deque<PendingGraphicsFree> pending_graphics_frees;
-SIZE_T queued_buffer_writers=0,active_graphics_frees=0;
+SIZE_T queued_buffer_accesses=0,active_graphics_frees=0;
 struct GraphicsFreeScope {
     ~GraphicsFreeScope(){std::lock_guard lock(memory_mutex);--active_graphics_frees;}
 };
@@ -1185,7 +1185,7 @@ void release_title_gpu_allocation(void* address,UINT64 attributes,bool worker) {
     if(!callback){era_XMemFreeDefault(address,attributes);return;}
     {
         std::lock_guard lock(memory_mutex);
-        if(worker && queued_buffer_writers){pending_graphics_frees.push_back({callback,address,attributes});return;}
+        if(worker && queued_buffer_accesses){pending_graphics_frees.push_back({callback,address,attributes});return;}
         ++active_graphics_frees;
     }
     GraphicsFreeScope active;
@@ -1197,7 +1197,7 @@ void drain_title_gpu_allocation_callbacks() {
         PendingGraphicsFree pending{};
         {
             std::lock_guard lock(memory_mutex);
-            if(queued_buffer_writers || active_graphics_frees || pending_graphics_frees.empty())return;
+            if(queued_buffer_accesses || active_graphics_frees || pending_graphics_frees.empty())return;
             pending=pending_graphics_frees.front();pending_graphics_frees.pop_front();++active_graphics_frees;
         }
         GraphicsFreeScope active;
@@ -2181,7 +2181,7 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
     static SIZE_T pending_pages=0; // Guard metadata is bounded independently of the command count.
     struct Reservation {
         std::shared_ptr<void> owner;
-        struct Entry {std::shared_ptr<GpuWindow> window;bool write=false,active=false,buffer_write=false;};
+        struct Entry {std::shared_ptr<GpuWindow> window;bool write=false,active=false,buffer_access=false;};
         std::vector<Entry> guards;
         SIZE_T pages=0;
         ~Reservation() {
@@ -2189,7 +2189,7 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
             for(auto& entry:guards)if(entry.active) {
                 auto& guard=*entry.window;
                 if(entry.write)--guard.queued_writers;else --guard.queued_readers;
-                if(entry.buffer_write)--queued_buffer_writers;
+                if(entry.buffer_access)--queued_buffer_accesses;
                 guard.queued=guard.queued_readers || guard.queued_writers;guard.read_only=!guard.queued_writers;
                 // Weaken guards lazily through the existing CPU fault/map path; repeated GPU
                 // reservations can retain their verified protection without rescanning every page.
@@ -2214,7 +2214,7 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
                 if(overlap)return decline(TitleGpuQueuedFallback::cpu_owner);
             }
             if(source->texture.context && !source->texture.demand_coherence)return decline(TitleGpuQueuedFallback::texture_coherence);
-            if(!source->texture.context && entry.write && (active_graphics_frees || !pending_graphics_frees.empty()))return decline(TitleGpuQueuedFallback::allocator_callback);
+            if(!source->texture.context && (active_graphics_frees || !pending_graphics_frees.empty()))return decline(TitleGpuQueuedFallback::allocator_callback);
             if(!source->texture.context && entry.write && !source->tracked) {
                 if(source->active || source->queued_fence)return decline(TitleGpuQueuedFallback::active_buffer);
                 const auto tracked=initialize_gpu_tracking(*entry.resource,*source,{},true);
@@ -2249,7 +2249,7 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
             }
             if(!window->tracked)window->first_mip=first;
             guard->texture=source->texture;guard->queued_notify=notify;guard->queued_context=context;
-            reservation->guards.push_back({std::move(guard),entry.write,false,!source->texture.context && entry.write});
+            reservation->guards.push_back({std::move(guard),entry.write,false,!source->texture.context});
             const auto hr=initialize_gpu_tracking(*entry.resource,*window,ranges,true);
             // The opaque reservation owner retains the actual handles. An idle cached registration
             // must not prolong an allocation callback after those handles have been released.
@@ -2259,7 +2259,11 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
             for(UINT page=0;page<window->physical_pages.size();++page)if(window->physical_pages[page] && esram.pages[page].cpu)return decline(TitleGpuQueuedFallback::cpu_owner);
             // A buffer recorder reads canonical input directly. Do not enqueue it behind guards
             // for a texture sharing its physical page, whose ingestion uses a private mirror.
+            std::vector<GpuWindow*> checked_aliases;
             for(auto* page:window->watch_pages)for(auto* alias:page->windows)if(alias!=window) {
+                // memory_mutex keeps alias state fixed while thousands of shared pages name it again.
+                if(std::find(checked_aliases.begin(),checked_aliases.end(),alias)!=checked_aliases.end())continue;
+                checked_aliases.push_back(alias);
                 if(alias->cpu)return decline(TitleGpuQueuedFallback::cpu_owner);
                 const bool same_call=std::any_of(reservation->guards.begin(),reservation->guards.end(),
                     [alias](const auto& held){return held.window.get()==alias;});
@@ -2271,7 +2275,7 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
         for(auto& entry:reservation->guards) {
             auto& guard=*entry.window;entry.active=true;
             if(entry.write)++guard.queued_writers;else ++guard.queued_readers;
-            if(entry.buffer_write)++queued_buffer_writers;
+            if(entry.buffer_access)++queued_buffer_accesses;
             guard.queued=true;guard.read_only=!guard.queued_writers;
             const auto hr=seal_tracked_window(guard);if(FAILED(hr))return hr;
         }

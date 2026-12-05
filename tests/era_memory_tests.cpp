@@ -3529,6 +3529,13 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         mixed_desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;mixed_desc.SampleDesc.Count=1;
         TitleGpuResource mixed_texture;
         if(acquire_title_gpu_texture(region+8192,mixed_layout,device.Get(),mixed_texture)!=S_OK)return 1;
+        TitleGpuResource page_sibling;
+        if(acquire_title_gpu_buffer(region+8192+256,216,device.Get(),page_sibling,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+        bool exact_alias=false,protected_alias=false;
+        check(title_gpu_resources_overlap(page_sibling,mixed_texture,exact_alias)==S_OK && !exact_alias &&
+            title_gpu_resources_overlap(page_sibling,mixed_texture,protected_alias,true)==S_OK && protected_alias,
+            "disjoint buffer and texture bytes still share a protected allocator page for queued-input safety");
+        if(release_title_gpu_resource(page_sibling,fence.Get(),fence->GetCompletedValue())!=S_OK)return 1;
         const TitleGpuQueuedAccess mixed_access[]{ {&buf,false},{&mixed_texture,true} };
         check(reserve_title_gpu_access(mixed_access,queued_owner,notify,queued_wakeup,queued_lease)==S_FALSE && !queued_lease &&
             prepare_title_cpu_access(region,bytes,true)==S_OK,

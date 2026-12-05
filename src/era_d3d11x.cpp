@@ -1049,6 +1049,8 @@ template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_
             if(!device->call_stream) {
                 device->call_stream=std::make_unique<GraphicsCallStream>([] {drain_title_gpu_batch();});
                 device->published_call_stream.store(device->call_stream.get(),std::memory_order_release);
+                if(GetEnvironmentVariableW(L"XONE_ERA_DIAG_GPU_WAIT",nullptr,0))
+                    std::fprintf(stderr,"xone-era: graphics worker_thread=%lu\n",GetThreadId(device->call_stream->native_handle()));
             }
             stream=device->call_stream.get();
         }
@@ -2009,9 +2011,9 @@ constexpr UINT64 buffer_graphics_attributes = 0x64804000;
 constexpr UINT legacy_expanded_auxiliary = 0x40000;
 using AllocateBufferMemory = void* (WINAPI*)(SIZE_T, UINT64);
 using FreeBufferMemory = void (WINAPI*)(void*, UINT64);
-std::shared_ptr<void> own_graphics_allocation(void* address,UINT64 attributes) {
-    return std::shared_ptr<void>(address,[attributes](void* allocation) {
-        const auto release=reinterpret_cast<FreeBufferMemory>(resolve_kernelx({"kernelx.dll","XMemFree",0}));
+std::shared_ptr<void> own_graphics_allocation(void* address,UINT64 attributes,bool private_input=false) {
+    return std::shared_ptr<void>(address,[attributes,private_input](void* allocation) {
+        const auto release=reinterpret_cast<FreeBufferMemory>(resolve_kernelx({"kernelx.dll",private_input ? "XMemFreeDefault":"XMemFree",0}));
         if(!release)default_trap("graphics memory service",2);
         release(allocation,attributes);
     });
@@ -2099,7 +2101,7 @@ const std::array<const void*, vtable_slots>& buffer_vtable() {
     }();
     return table;
 }
-HRESULT create_buffer(Device* self, const LegacyBufferDesc* input, const D3D11_SUBRESOURCE_DATA* initial, void** out, void* placement=nullptr) {
+HRESULT create_buffer(Device* self, const LegacyBufferDesc* input, const D3D11_SUBRESOURCE_DATA* initial, void** out, void* placement=nullptr,bool private_input=false) {
     if (out) *out = nullptr;
     if (!self->legacy && !modern_display_abi_bound) return DXGI_ERROR_UNSUPPORTED;
     LegacyBufferDesc desc{};
@@ -2169,11 +2171,11 @@ HRESULT create_buffer(Device* self, const LegacyBufferDesc* input, const D3D11_S
             if(buffer->esram_reservation)buffer->allocation_owner=std::shared_ptr<void>(std::exchange(buffer->esram_reservation,nullptr),release_esram_alias);
             if (FAILED(hr)) return hr;
         } else {
-            const auto allocate = reinterpret_cast<AllocateBufferMemory>(resolve_kernelx({"kernelx.dll", "XMemAlloc", 0}));
+            const auto allocate = reinterpret_cast<AllocateBufferMemory>(resolve_kernelx({"kernelx.dll", private_input ? "XMemAllocDefault":"XMemAlloc", 0}));
             if (!allocate) return E_NOINTERFACE;
             buffer->allocation_start = allocate(d.ByteWidth, buffer_graphics_attributes);
             if (!buffer->allocation_start) return E_OUTOFMEMORY;
-            buffer->allocation_owner=own_graphics_allocation(buffer->allocation_start,buffer_graphics_attributes);
+            buffer->allocation_owner=own_graphics_allocation(buffer->allocation_start,buffer_graphics_attributes,private_input);
         }
         if (initial) {
             hr=prepare_title_cpu_access(data.pSysMem,d.ByteWidth,false);if(FAILED(hr))return rejected("prepare-source",hr,buffer->allocation_start);
@@ -5462,12 +5464,20 @@ struct ReplaySubmission {
     }
 };
 struct QueuedConstant {Context* context;Buffer* buffer;UINT stage,slot;};
+struct QueuedBindings {Context* context;Microsoft::WRL::ComPtr<IUnknown>* indirect;};
 constexpr SIZE_T queued_graphics_packet_bytes=8u<<20;
-HRESULT prepare_queued_state(Context* state,bool preserve_batch,Buffer* indirect,std::vector<TitleGpuQueuedAccess>& access,
-                             std::vector<QueuedConstant>& constants,SIZE_T& bytes) {
+UINT vertex_input_slots(const Context* state) {
+    UINT slots=0;if(state->input_layout)for(const auto& element:state->input_layout->elements)slots|=1u<<element.InputSlot;
+    return slots;
+}
+HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buffer* indirect,std::vector<TitleGpuQueuedAccess>& access,
+                             std::vector<QueuedConstant>& constants,std::vector<Buffer*>& buffers,SIZE_T& bytes) {
     if(bytes>queued_graphics_packet_bytes)return S_FALSE;
     state->immediate_snapshot=true;
-    for(UINT i=0;i<state->vertex_buffers.size();++i)if(auto* buffer=state->vertex_buffers[i];buffer && state->vertex_offsets[i]>buffer->desc.standard.ByteWidth)return S_FALSE;
+    const UINT vertex_slots=preserve_batch ? vertex_input_slots(state):0;
+    for(UINT32 slots=vertex_slots&state->vb_bound_mask;slots;slots&=slots-1) {
+        const auto i=std::countr_zero(slots);if(state->vertex_offsets[i]>state->vertex_buffers[i]->desc.standard.ByteWidth)return S_FALSE;
+    }
     std::array<UINT16,6> constant_slots{};
     if(preserve_batch) {
         for(UINT stage=0;stage<3;++stage)if(auto* shader=state->shaders[stage])for(UINT slot:shader->precomputed_tables[0].slots) {
@@ -5495,18 +5505,28 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,Buffer* indirect
         access.push_back({resource,write});
     };
     bool eligible=true;
+    const auto buffer=[&](Buffer* source,bool write=false) {
+        if(!source)return;
+        add(&source->gpu,write);
+        if(write){eligible=false;return;}
+        if(std::find(buffers.begin(),buffers.end(),source)!=buffers.end())return;
+        // Private canonical storage uses the existing 64-KiB allocation granularity.
+        const SIZE_T charge=(SIZE_T(source->desc.standard.ByteWidth)+65535)&~SIZE_T(65535);
+        if(bytes>queued_graphics_packet_bytes || charge>queued_graphics_packet_bytes-bytes){eligible=false;return;}
+        bytes+=charge;buffers.push_back(source);
+    };
     const auto view=[&](BufferView* binding,bool write) {
         if(!binding)return;
-        if(binding->resource->vtable==buffer_vtable().data()) {if(write)eligible=false;add(&static_cast<Buffer*>(binding->resource)->gpu,write);}
+        if(binding->resource->vtable==buffer_vtable().data())buffer(static_cast<Buffer*>(binding->resource),write);
         else if(binding->resource->vtable==texture_vtable().data())add(&static_cast<Texture*>(binding->resource)->gpu,write);
         if(binding->metadata_texture)add(&binding->metadata_texture->gpu,false);
-        if(binding->counter_buffer) {if(write)eligible=false;add(&binding->counter_buffer->gpu,write);}
+        if(binding->counter_buffer)buffer(binding->counter_buffer,write);
     };
     if(preserve_batch) {
-        for(auto* buffer:state->vertex_buffers)if(buffer)add(&buffer->gpu,false);
-        if(state->index_buffer)add(&state->index_buffer->gpu,false);
+        for(UINT32 slots=vertex_slots&state->vb_bound_mask;slots;slots&=slots-1)buffer(state->vertex_buffers[std::countr_zero(slots)]);
+        if(indexed)buffer(state->index_buffer);
     }
-    if(indirect)add(&indirect->gpu,false);
+    buffer(indirect);
     if(preserve_batch) {
         for(UINT stage=0;stage<3;++stage)if(auto* shader=state->shaders[stage]) {
             const UINT resource_stage=stage==2 ? 3:stage==1 ? 0:4;
@@ -5522,10 +5542,75 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,Buffer* indirect
         for(auto* binding:state->render_targets)view(binding,true);
         view(state->depth_target,true);
     } else {
-        for(auto* binding:state->shader_resources[5])view(binding,false);
-        for(auto* binding:state->compute_uavs)view(binding,true);
+        UINT srvs=0,uavs=0;
+        if(state->compute_shader)for(const auto& binding:state->compute_shader->bindings) {
+            if(binding.Type==D3D_SIT_CBUFFER || binding.Type==D3D_SIT_SAMPLER)continue;
+            const bool read=binding.Type==D3D_SIT_TBUFFER || binding.Type==D3D_SIT_TEXTURE || binding.Type==D3D_SIT_STRUCTURED || binding.Type==D3D_SIT_BYTEADDRESS;
+            auto& count=read ? srvs:uavs;count=(std::max)(count,binding.BindPoint+binding.BindCount);
+        }
+        if(srvs>state->shader_resources[5].size() || uavs>state->compute_uavs.size())return S_FALSE;
+        for(UINT i=0;i<srvs;++i)view(state->shader_resources[5][i],false);
+        for(UINT i=0;i<uavs;++i)view(state->compute_uavs[i],true);
     }
     return eligible ? S_OK:S_FALSE;
+}
+HRESULT capture_queued_buffers(std::span<Buffer* const> buffers,std::span<const QueuedBindings> bindings,std::vector<TitleGpuQueuedAccess>& access) {
+    // A previous write in this packet must retain execution-time ingestion, including physical aliases.
+    for(auto* buffer:buffers)for(const auto& entry:access)if(entry.write) {
+        bool overlap=false;const auto hr=title_gpu_resources_overlap(buffer->gpu,*entry.resource,overlap);
+        if(FAILED(hr) || overlap)return S_FALSE;
+    }
+    // Preserve the registry's mixed buffer/texture page fallback: freeing an original
+    // buffer can also touch its allocator metadata outside the copied byte range.
+    for(auto* buffer:buffers)for(const auto& entry:access) {
+        if(std::any_of(buffers.begin(),buffers.end(),[&](auto* b){return entry.resource==&b->gpu;}))continue;
+        bool shared=false;const auto hr=title_gpu_resources_overlap(buffer->gpu,*entry.resource,shared,true);
+        if(FAILED(hr) || shared)return S_FALSE;
+    }
+    std::unordered_map<Buffer*,Microsoft::WRL::ComPtr<IUnknown>> snapshots;
+    std::unordered_map<BufferView*,Microsoft::WRL::ComPtr<IUnknown>> views;
+    for(auto* source:buffers) {
+        auto desc=source->desc;desc.standard.Usage=D3D11_USAGE_DEFAULT;desc.standard.CPUAccessFlags=0;
+        desc.standard.MiscFlags&=~0x20000u;desc.extension=0;
+        void* raw=nullptr;auto hr=create_buffer(source->device,&desc,nullptr,&raw,nullptr,true);if(FAILED(hr))return hr;
+        Microsoft::WRL::ComPtr<IUnknown> owner;owner.Attach(reinterpret_cast<IUnknown*>(raw));
+        auto* copy=static_cast<Buffer*>(raw);
+        void* canonical=nullptr;
+        hr=map_title_gpu_resource(source->gpu,&canonical,false,false);
+        if(hr==E_PENDING || hr==HRESULT_FROM_WIN32(ERROR_BUSY))return S_FALSE;
+        if(FAILED(hr))return hr;
+        void* destination=nullptr;
+        hr=map_title_gpu_resource(copy->gpu,&destination,false,true);
+        if(FAILED(hr)){unmap_title_gpu_resource(source->gpu);return hr;}
+        // The private version is already registered: publish its CPU write through the same
+        // map contract as renamed buffers, including recycled native-input invalidation.
+        const auto copied=copy_title_cpu_memory(destination,canonical,desc.standard.ByteWidth);
+        const auto written=unmap_title_gpu_resource(copy->gpu);hr=unmap_title_gpu_resource(source->gpu);
+        if(FAILED(copied))return copied;if(FAILED(written))return written;if(FAILED(hr))return hr;
+        snapshots.emplace(source,std::move(owner));
+    }
+    // Immutable inputs have no guest CPU writer. Their retained private versions need no page guard.
+    std::erase_if(access,[&](const auto& entry){return std::any_of(buffers.begin(),buffers.end(),[&](auto* b){return entry.resource==&b->gpu;});});
+    const auto replace=[&](Buffer*& slot) {
+        const auto found=snapshots.find(slot);if(found==snapshots.end())return;
+        auto* copy=reinterpret_cast<Buffer*>(found->second.Get());add_ref(copy);buffer_release(slot);slot=copy;
+    };
+    for(const auto& binding:bindings) {
+        auto* state=binding.context;
+        for(auto& slot:state->vertex_buffers)replace(slot);replace(state->index_buffer);
+        for(auto& stage:state->shader_resources)for(auto*& view:stage)if(view && view->resource->vtable==buffer_vtable().data()) {
+            const auto copy=snapshots.find(static_cast<Buffer*>(view->resource));if(copy==snapshots.end())continue;
+            auto found=views.find(view);
+            if(found==views.end()) {
+                void* raw=nullptr;const auto hr=device_create_buffer_srv(state->device,reinterpret_cast<Buffer*>(copy->second.Get()),&view->srv_desc,&raw);
+                if(FAILED(hr))return hr;
+                Microsoft::WRL::ComPtr<IUnknown> owner;owner.Attach(reinterpret_cast<IUnknown*>(raw));found=views.emplace(view,std::move(owner)).first;
+            }
+            auto* copied=reinterpret_cast<BufferView*>(found->second.Get());view_add_ref(copied);view_release(view);view=copied;
+        }
+        if(binding.indirect)if(const auto found=snapshots.find(reinterpret_cast<Buffer*>(binding.indirect->Get()));found!=snapshots.end())*binding.indirect=found->second;
+    }
+    return S_OK;
 }
 HRESULT capture_queued_constants(std::span<const QueuedConstant> constants) {
     // A prepared packet has no intervening constant writes. Share equal windows inside it,
@@ -5562,14 +5647,13 @@ template<class Run> void post_queued_graphics(GraphicsCallStream* stream,Run ope
     if(measure) {++graphics_calls;++graphics_queued_calls;graphics_call_ticks+=timing_tick()-started;}
 }
 // Capture the producer's bindings, then register the operation on the existing ordered worker.
-template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run run,bool preserve_batch) {
+template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run run,bool preserve_batch,bool indexed=false) {
     const bool measure=frame_timing();const auto started=measure ? timing_tick():0;
     std::shared_ptr<Context> state;
     try {state=capture_draw_state(self);} catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
     state->immediate_snapshot=true;
-    if(indirect)add_ref(indirect);
-    const std::shared_ptr<Buffer> indirect_owner(indirect,[](Buffer* p){if(p)buffer_release(p);});
-    auto operation=[self,state,indirect,indirect_owner,run] {
+    const auto indirect_owner=std::make_shared<Microsoft::WRL::ComPtr<IUnknown>>(reinterpret_cast<IUnknown*>(indirect));
+    auto operation=[self,state,indirect_owner,run] {
         HRESULT hr=S_OK;
         if(frame_timing()) {
             self->device->timing.constant_copies+=state->captured_constant_copies;
@@ -5583,7 +5667,7 @@ template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run r
             }
             // Immediate windows reuse a snapshot only while its shared page generations remain unchanged.
             ReplaySubmission submission(self,state.get());
-            try {hr=run(state.get());} catch(const std::bad_alloc&) {hr=E_OUTOFMEMORY;}
+            try {hr=run(state.get(),reinterpret_cast<Buffer*>(indirect_owner->Get()));} catch(const std::bad_alloc&) {hr=E_OUTOFMEMORY;}
         }
         return hr;
     };
@@ -5591,12 +5675,16 @@ template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run r
         auto* stream=self->device->published_call_stream.load(std::memory_order_acquire);
         if(!stream) {graphics_call(self->device,[] {});stream=self->device->published_call_stream.load(std::memory_order_acquire);}
         if(!stream || !self->device->legacy)return graphics_call(self->device,std::move(operation),preserve_batch);
-        std::vector<TitleGpuQueuedAccess> access;std::vector<QueuedConstant> constants;
+        std::vector<TitleGpuQueuedAccess> access;std::vector<QueuedConstant> constants;std::vector<Buffer*> buffers;
         SIZE_T bytes=sizeof(Context);
-        const auto prepared=prepare_queued_state(state.get(),preserve_batch,indirect,access,constants,bytes);
+        const auto prepared=prepare_queued_state(state.get(),preserve_batch,indexed,indirect,access,constants,buffers,bytes);
         if(prepared==S_FALSE) {if(measure)++graphics_guarded_sync;return graphics_call(self->device,std::move(operation),preserve_batch);}
         if(FAILED(prepared))return prepared;
         const auto captured=capture_queued_constants(constants);if(FAILED(captured))return captured;
+        const QueuedBindings bindings[]{ {state.get(),indirect_owner.get()} };
+        const auto copied=capture_queued_buffers(buffers,bindings,access);
+        if(copied==S_FALSE) {if(measure)++graphics_guarded_sync;return graphics_call(self->device,std::move(operation),preserve_batch);}
+        if(FAILED(copied))return copied;
         std::shared_ptr<void> reservation;
         const auto reserved=reserve_title_gpu_access(access,state,[](void* p){static_cast<GraphicsCallStream*>(p)->request_drain();},stream,reservation);
         if(reserved==S_FALSE) {if(measure)++graphics_guarded_sync;return graphics_call(self->device,std::move(operation),preserve_batch);}
@@ -5613,7 +5701,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         const auto refreshed=refresh_graphics_bindings(self);if(FAILED(refreshed))return refreshed;
         if((!indirect && (!count || !instances)) || !self->viewport_count)
             return graphics_call(self->device,[=] {return execute_draw(self,count,first,base,indexed,instances,first_instance,indirect,argument_offset);},true);
-        return queue_immediate(self,indirect,[=](Context* state) {return execute_draw(state,count,first,base,indexed,instances,first_instance,indirect,argument_offset);},true);
+        return queue_immediate(self,indirect,[=](Context* state,Buffer* captured_indirect) {return execute_draw(state,count,first,base,indexed,instances,first_instance,captured_indirect,argument_offset);},true,indexed);
     }
     if(self->device->legacy && !self->deferred && !self->replaying) {
         if(!self->draw_batch)self->draw_batch=std::make_unique<Context::DrawBatch>();
@@ -5942,8 +6030,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     }
     std::array<D3D12_VERTEX_BUFFER_VIEW,D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertices{};
     // Reference 1401fca90 clears unused VBVs and prepares only the input layout's slot mask.
-    UINT vertex_slots=0;
-    if(self->input_layout)for(const auto& element:self->input_layout->elements)vertex_slots|=1u<<element.InputSlot;
+    const UINT vertex_slots=vertex_input_slots(self);
     if(measure)for(UINT32 m=self->vb_bound_mask&~vertex_slots;m;m&=m-1)
         self->device->timing.unused_vertex_bytes+=self->vertex_buffers[std::countr_zero(m)]->desc.standard.ByteWidth;
     for(UINT32 m=vertex_slots&self->vb_bound_mask;m;m&=m-1) {
@@ -6178,6 +6265,11 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     }
     ID3D12DescriptorHeap* heaps[2]{};UINT heap_count=0;
     if(resource_heap) heaps[heap_count++]=resource_heap.Get();if(sampler_heap) heaps[heap_count++]=sampler_heap.Get();
+    if(cmd_state && !valid_state) {
+        // Reset creates a command list with no bound heaps. A draw using no tables must
+        // not validate heap pointers left over from an earlier recording in this cache.
+        cmd_state->heap_count=0;cmd_state->heaps[0]=cmd_state->heaps[1]=nullptr;
+    }
     if(heap_count && (!valid_state || cmd_state->heap_count!=heap_count || cmd_state->heaps[0]!=heaps[0] || (heap_count>1 && cmd_state->heaps[1]!=heaps[1]))) {
         self->command_list->SetDescriptorHeaps(heap_count,heaps);
         if(cmd_state){cmd_state->heap_count=heap_count;cmd_state->heaps[0]=heaps[0];cmd_state->heaps[1]=heaps[1];}
@@ -6410,7 +6502,7 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
         if(self->device->suspended)return DXGI_ERROR_INVALID_CALL;
         if(x>65535 || y>65535 || z>65535)return E_INVALIDARG;
         const auto refreshed=refresh_compute_shader(self);if(FAILED(refreshed))return refreshed;
-        return queue_immediate(self,indirect,[=](Context* state) {return execute_compute(state,x,y,z,indirect,argument_offset);},false);
+        return queue_immediate(self,indirect,[=](Context* state,Buffer* captured_indirect) {return execute_compute(state,x,y,z,captured_indirect,argument_offset);},false);
     }
     std::unique_lock submission(self->device->list_execution,std::defer_lock);
     if(!self->deferred)submission.lock();
@@ -7307,7 +7399,8 @@ HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr
         if(!stream)return E_FAIL;
         auto prepared=std::make_shared<CommandList>();prepared->device=self->device;prepared->context_flags=list->context_flags;prepared->queued_snapshot=true;
         prepared->references.emplace_back(reinterpret_cast<IUnknown*>(list));
-        std::vector<TitleGpuQueuedAccess> access;std::vector<QueuedConstant> constants;SIZE_T bytes=0;
+        std::vector<TitleGpuQueuedAccess> access;std::vector<QueuedConstant> constants;std::vector<Buffer*> buffers;
+        std::vector<QueuedBindings> bindings;SIZE_T bytes=0;
         const auto version=[&](Buffer*& slot) {
             const auto found=versions->find(slot);if(found==versions->end())return;
             auto* current=reinterpret_cast<Buffer*>(found->second.Get());if(current==slot)return;
@@ -7330,7 +7423,9 @@ HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr
             if(draw && ((!indirect && (!command->count || !command->instances)) || !state->viewport_count)) {
                 prepared->commands.push_back(std::move(command));continue;
             }
-            const auto ready=prepare_queued_state(state,draw,indirect,access,constants,bytes);if(ready!=S_OK)return ready;
+            const auto ready=prepare_queued_state(state,draw,command->kind==RecordedCommand::draw_indexed,indirect,access,constants,buffers,bytes);if(ready!=S_OK)return ready;
+            // WRL's overloaded operator& is an output operation that releases the current argument.
+            bindings.push_back({state,std::addressof(command->indirect_buffer)});
             prepared->commands.push_back(std::move(command));
         }
         // A later draw may read a constant image written earlier inside this list. Such lists
@@ -7340,6 +7435,7 @@ HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr
             if(FAILED(hr) || overlap)return S_FALSE;
         }
         const auto copied=capture_queued_constants(constants);if(FAILED(copied))return copied;
+        const auto inputs=capture_queued_buffers(buffers,bindings,access);if(inputs!=S_OK)return inputs;
         std::shared_ptr<void> reservation;
         const auto reserved=reserve_title_gpu_access(access,prepared,[](void* p){static_cast<GraphicsCallStream*>(p)->request_drain();},stream,reservation);
         if(reserved!=S_OK)return reserved;

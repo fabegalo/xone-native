@@ -151,6 +151,34 @@ GraphicsFree graphics_default_free = nullptr;
 unsigned graphics_hook_allocations = 0, graphics_hook_frees = 0, graphics_hook_wrong_allocator = 0;
 void* graphics_suballocation = nullptr;
 bool graphics_suballocation_released = false;
+struct QueuedRetirementFixture {
+    BYTE* arena=nullptr;
+    HANDLE entered=nullptr,ready=nullptr,written=nullptr;
+    UINT allocations=0;
+    std::atomic<UINT> frees{0};
+    std::atomic<DWORD> free_thread{0};
+    std::atomic<HRESULT> header_write{E_PENDING};
+};
+QueuedRetirementFixture* queued_retirement_fixture=nullptr;
+void* WINAPI queued_arena_allocate(SIZE_T bytes,ULONGLONG attributes) {
+    auto& state=*queued_retirement_fixture;
+    if(bytes==216 && state.allocations<3)return state.arena+512*(++state.allocations);
+    return graphics_default_allocate(bytes,attributes);
+}
+void WINAPI queued_arena_free(void* address,ULONGLONG attributes) {
+    auto& state=*queued_retirement_fixture;
+    if(address==state.arena+512 || address==state.arena+1024 || address==state.arena+1536) {
+        if(address==state.arena+512) {
+            state.free_thread=GetCurrentThreadId();SetEvent(state.entered);
+            const BYTE value=0x79;
+            state.header_write=WaitForSingleObject(state.ready,3000)==WAIT_OBJECT_0 ?
+                xboxone::era::copy_title_cpu_memory(state.arena+256,&value,1):HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            SetEvent(state.written);
+        }
+        ++state.frees;return;
+    }
+    graphics_default_free(address,attributes);
+}
 void* WINAPI shared_page_allocate_hook(SIZE_T size,ULONGLONG attributes) {
     return size==2256 ? graphics_suballocation : graphics_default_allocate(size,attributes);
 }
@@ -197,6 +225,19 @@ std::vector<std::uint8_t> read(const char* path) {
 } // namespace
 
 int main(int argc, char** argv) {
+    SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
+    SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* exception)->LONG {
+        const auto* record=exception->ExceptionRecord;
+        HMODULE module=nullptr;GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<const wchar_t*>(record->ExceptionAddress),&module);
+        std::fprintf(stderr,"loader unhandled exception=%08lX at=%p module=%p rva=%llX thread=%lu address=%p\n",
+            record->ExceptionCode,record->ExceptionAddress,module,
+            static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(record->ExceptionAddress)-reinterpret_cast<std::uintptr_t>(module)),
+            GetCurrentThreadId(),record->NumberParameters>=2 ? reinterpret_cast<void*>(record->ExceptionInformation[1]):nullptr);
+        void* frames[32]{};const auto count=xboxone::era::capture_registered_stack(frames,32);
+        for(SIZE_T i=0;i<count;++i)std::fprintf(stderr,"loader unhandled caller=%p\n",frames[i]);
+        return EXCEPTION_EXECUTE_HANDLER;
+    });
     {
         // Declarations remain available when a title strips reflection; reject truncated operands before reading them.
         const std::vector<UINT> declared{0x43425844,0,0,0,0,1,68,1,36,0x58454853,24,0x50,6,0x04000059,0x00208e46,12,8};
@@ -2900,6 +2941,73 @@ int main(int argc, char** argv) {
                                             check(SUCCEEDED(copied) && std::all_of(linear.begin(),linear.end(),[](auto value){return value==96;}),
                                                 "queued ExecuteCommandList captures constants for each execution and retains its list after producer release and context clear");
                                             std::memcpy(batch_canonical+168*16,&restored,4);
+                                        }
+                                        {
+                                            // The worker frees an unused old binding while two later packets read
+                                            // different 216-byte buffers on that allocator page (the FH2 self-wait).
+                                            using Finish=HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**);
+                                            using Execute=void(STDMETHODCALLTYPE*)(void*,void*,BOOL);
+                                            using Hooks=void(WINAPI*)(GraphicsAllocate,GraphicsFree);
+                                            const auto hooks=reinterpret_cast<Hooks>(resolve_kernelx({"kernelx.dll","XMemSetAllocationHooks",0}));
+                                            graphics_default_allocate=reinterpret_cast<GraphicsAllocate>(resolve_kernelx({"kernelx.dll","XMemAllocDefault",0}));
+                                            graphics_default_free=reinterpret_cast<GraphicsFree>(resolve_kernelx({"kernelx.dll","XMemFreeDefault",0}));
+                                            constexpr ULONGLONG arena_attributes=0x60800000ull;
+                                            QueuedRetirementFixture retirement;
+                                            retirement.arena=static_cast<BYTE*>(graphics_default_allocate(65536,arena_attributes));
+                                            retirement.entered=CreateEventW(nullptr,TRUE,FALSE,nullptr);retirement.ready=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+                                            retirement.written=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+                                            if(!retirement.arena || !retirement.entered || !retirement.ready || !retirement.written)return 1;
+                                            std::memset(retirement.arena,0x5a,65536);queued_retirement_fixture=&retirement;hooks(queued_arena_allocate,queued_arena_free);
+                                            const char* sampled_source="Buffer<uint> input:register(t0);float4 main():SV_Target{return (input.Load(1)*.75).xxxx;}";
+                                            Microsoft::WRL::ComPtr<ID3DBlob> sampled_code;void* sampled_shader=nullptr;
+                                            if(FAILED(compile(sampled_source,std::strlen(sampled_source),nullptr,nullptr,nullptr,"main","ps_5_0",0,0,&sampled_code,nullptr)) ||
+                                                reinterpret_cast<CreateShader>(vt(device)[15])(device,sampled_code->GetBufferPointer(),sampled_code->GetBufferSize(),nullptr,&sampled_shader)!=S_OK)return 1;
+                                            const BatchBufferDesc input_desc{{216,D3D11_USAGE_DEFAULT,D3D11_BIND_VERTEX_BUFFER|D3D11_BIND_INDEX_BUFFER|D3D11_BIND_SHADER_RESOURCE,0,0,0},0};
+                                            const UINT16 indices[108]{0,1,2};const D3D11_SUBRESOURCE_DATA data{indices,0,0};
+                                            std::array<void*,3> packets{};
+                                            for(UINT packet=0;packet<packets.size();++packet) {
+                                                void* input=nullptr;void* producer=nullptr;
+                                                if(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[3])(
+                                                    device,&input_desc,&data,&input)!=S_OK || reinterpret_cast<Deferred>(vt(device)[27])(device,0,&producer)!=S_OK)return 1;
+                                                bind_targets(producer,1,&queued_view,nullptr);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(producer)[44])(producer,1,&viewport);
+                                                auto* state=static_cast<char*>(producer);state[0x390]=1;
+                                                std::memcpy(state+0x170,&topology,sizeof topology);std::memcpy(state+0x178,&empty_layout,sizeof empty_layout);
+                                                std::memcpy(state+0x180,&shaders[0],sizeof(void*));std::memcpy(state+0x188,&shaders[2],sizeof(void*));
+                                                if(packet) {
+                                                    D3D11_SHADER_RESOURCE_VIEW_DESC desc{};desc.Format=DXGI_FORMAT_R16_UINT;desc.ViewDimension=D3D11_SRV_DIMENSION_BUFFER;desc.Buffer.NumElements=108;
+                                                    void* srv=nullptr;
+                                                    if(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**)>(vt(device)[7])(device,input,&desc,&srv)!=S_OK)return 1;
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(producer)[9])(producer,0,1,&srv);
+                                                    std::memcpy(state+0x188,&sampled_shader,sizeof sampled_shader);
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,void*,UINT)>(vt(producer)[20])(producer,0,input,0);
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT64,INT)>(vt(producer)[13])(producer,UINT64(3)<<32,0);
+                                                    reinterpret_cast<Count>(vt(srv)[2])(srv);
+                                                } else {
+                                                    const UINT stride=4,offset=0;
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*,const UINT*)>(vt(producer)[19])(
+                                                        producer,0,1,&input,&stride,&offset); // No layout consumes it.
+                                                    draw(producer,3,0);
+                                                }
+                                                if(reinterpret_cast<Finish>(vt(producer)[114])(producer,FALSE,&packets[packet])!=S_OK)return 1;
+                                                reinterpret_cast<Count>(vt(producer)[2])(producer);reinterpret_cast<Count>(vt(input)[2])(input);
+                                            }
+                                            reinterpret_cast<Execute>(vt(context)[58])(context,packets[0],FALSE);reinterpret_cast<Count>(vt(packets[0])[2])(packets[0]);
+                                            const bool entered=WaitForSingleObject(retirement.entered,2000)==WAIT_OBJECT_0;
+                                            for(UINT packet=1;packet<packets.size();++packet) {
+                                                reinterpret_cast<Execute>(vt(context)[58])(context,packets[packet],FALSE);reinterpret_cast<Count>(vt(packets[packet])[2])(packets[packet]);
+                                            }
+                                            SetEvent(retirement.ready);
+                                            const bool written=WaitForSingleObject(retirement.written,6000)==WAIT_OBJECT_0;
+                                            std::memset(retirement.arena+1024,0,216);std::memset(retirement.arena+1536,0,216);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);
+                                            const auto copied=pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr);
+                                            check(entered && written && retirement.free_thread!=GetCurrentThreadId() && retirement.header_write==S_OK && retirement.frees==3 &&
+                                                retirement.arena[256]==0x79 && SUCCEEDED(copied) && std::all_of(linear.begin(),linear.end(),[](auto x){return x==191;}),
+                                                "worker allocation retirement cannot wait for later queued buffer readers; immutable indices and SRVs preserve pixels after producer overwrite and release");
+                                            hooks(nullptr,nullptr);queued_retirement_fixture=nullptr;
+                                            CloseHandle(retirement.entered);CloseHandle(retirement.ready);CloseHandle(retirement.written);graphics_default_free(retirement.arena,arena_attributes);
+                                            reinterpret_cast<Count>(vt(sampled_shader)[2])(sampled_shader);
                                         }
                                         std::fill(linear.begin(),linear.end(),0);
                                         check(pixels.copy(pixels.context.get(),true,linear.data(),queued_base,0,32,512,nullptr)==S_OK,

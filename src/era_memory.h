@@ -81,7 +81,7 @@ HRESULT realize_title_gpu_buffer(TitleGpuResource& buffer);
 HRESULT acquire_title_gpu_texture(void* address, const TitleTextureLayout& layout, ID3D12Device* device, TitleGpuResource& out);
 HRESULT title_gpu_texture_first_resident_mip(const TitleGpuResource& texture,UINT& first_mip);
 // Query the existing ownership registry, including distinct virtual views of ESRAM.
-HRESULT title_gpu_resources_overlap(const TitleGpuResource& first,const TitleGpuResource& second,bool& overlap);
+HRESULT title_gpu_resources_overlap(const TitleGpuResource& first,const TitleGpuResource& second,bool& overlap,bool shared_pages=false);
 // A batch stays inside the existing recording interval. CPU observers request its submission;
 // the recording thread drains it before entering a blocking CPU operation.
 // The flag and notification context stay alive until submission/completion clears the request.

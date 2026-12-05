@@ -1971,7 +1971,14 @@ LONG CALLBACK gpu_memory_fault(EXCEPTION_POINTERS* exception) {
         if(!ready()) {
             for(auto* window:watched_physical.at(entry->second).windows)
                 if(window->active_thread==GetCurrentThreadId()) {blocked("same-thread-owner");return EXCEPTION_CONTINUE_SEARCH;}
-            if(!memory_changed.wait_for(lock,std::chrono::seconds(5),ready)) {blocked("wait-timeout");return EXCEPTION_CONTINUE_SEARCH;}
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+            static const bool diagnose=GetEnvironmentVariableW(L"XONE_ERA_DIAG_GPU_WAIT",nullptr,0)!=0;
+            if(diagnose && !memory_changed.wait_for(lock,std::chrono::seconds(1),ready)) {
+                static std::atomic<UINT> reports{0};if(reports.fetch_add(1)<3)
+                    std::fprintf(stderr,"xone-era: tracked CPU fault waiting at=%p write=%u thread=%lu\n",
+                        reinterpret_cast<void*>(address),UINT(record->ExceptionInformation[0]==1),GetCurrentThreadId());
+            }
+            if(!memory_changed.wait_until(lock,deadline,ready)) {blocked("wait-timeout");return EXCEPTION_CONTINUE_SEARCH;}
             entry=watched_virtual.find(address);if(entry==watched_virtual.end())return EXCEPTION_CONTINUE_SEARCH;
             if(!entry->second.first)return retired_fault();
         }
@@ -4080,12 +4087,16 @@ HRESULT map_title_gpu_resource(TitleGpuResource& buffer,void** address,bool wait
     return map_title_gpu_resource_impl(buffer,address,wait,write,true);
 }
 
-HRESULT title_gpu_resources_overlap(const TitleGpuResource& first,const TitleGpuResource& second,bool& overlap) {
+HRESULT title_gpu_resources_overlap(const TitleGpuResource& first,const TitleGpuResource& second,bool& overlap,bool shared_pages) {
     overlap=false;
     std::lock_guard lock(memory_mutex);
     auto* a=gpu_backing(first);auto* b=gpu_backing(second);
     if(!gpu_window(first,a) || !gpu_window(second,b))return E_INVALIDARG;
-    if(a==b && first.canonical_offset<second.canonical_offset+second.size && second.canonical_offset<first.canonical_offset+first.size) {
+    const auto first_start=shared_pages ? first.canonical_offset&~SIZE_T(4095):first.canonical_offset;
+    const auto second_start=shared_pages ? second.canonical_offset&~SIZE_T(4095):second.canonical_offset;
+    const auto first_end=shared_pages ? (first.canonical_offset+first.size+4095)&~SIZE_T(4095):first.canonical_offset+first.size;
+    const auto second_end=shared_pages ? (second.canonical_offset+second.size+4095)&~SIZE_T(4095):second.canonical_offset+second.size;
+    if(a==b && first_start<second_end && second_start<first_end) {
         overlap=true;return S_OK;
     }
     std::array<bool,512> left{},right{};

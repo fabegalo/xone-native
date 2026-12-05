@@ -29,6 +29,7 @@ public:
         worker_.join();
     }
     bool on_worker() const {return std::this_thread::get_id()==worker_.get_id();}
+    std::thread::native_handle_type native_handle() {return worker_.native_handle();}
     // CPU observers wake the existing consumer without waiting for queue space.
     void request_drain() {
         {std::lock_guard lock(mutex_);drain_requested_=true;}

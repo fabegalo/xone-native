@@ -127,7 +127,8 @@ bool native_adapter_contract(std::string_view version,std::string_view library,s
     return version=="alpha-8422" && fold(std::string(library))=="ntdll.dll" &&
         (symbol=="NtAlpcCreatePort" || symbol=="NtAlpcCreatePortSection" ||
          symbol=="NtAlpcDeletePortSection" || symbol=="NtAlpcDisconnectPort" ||
-         symbol=="NtAlpcCreateSectionView" || symbol=="NtAlpcDeleteSectionView");
+         symbol=="NtAlpcCreateSectionView" || symbol=="NtAlpcDeleteSectionView" ||
+         symbol=="NtAlpcCreateSecurityContext" || symbol=="NtAlpcDeleteSecurityContext");
 }
 
 #ifdef _WIN32

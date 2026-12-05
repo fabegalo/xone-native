@@ -215,6 +215,8 @@ void structural() {
         using DeleteSection=LONG(NTAPI*)(HANDLE,ULONG,HANDLE);
         using CreateView=LONG(NTAPI*)(HANDLE,ULONG,void*);
         using DeleteView=LONG(NTAPI*)(HANDLE,ULONG,void*);
+        using CreateSecurity=LONG(NTAPI*)(HANDLE,ULONG,void*);
+        using DeleteSecurity=LONG(NTAPI*)(HANDLE,ULONG,UINT_PTR);
         using Disconnect=LONG(NTAPI*)(HANDLE,ULONG);
         const auto create=reinterpret_cast<CreatePort>(GetProcAddress(nt,"NtAlpcCreatePort"));
         const auto adapted=reinterpret_cast<CreatePort>(resolve_native_adapter("alpha-8422","ntdll.dll","NtAlpcCreatePort"));
@@ -223,6 +225,8 @@ void structural() {
         const auto disconnect=reinterpret_cast<Disconnect>(GetProcAddress(nt,"NtAlpcDisconnectPort"));
         const auto create_view=reinterpret_cast<CreateView>(resolve_native_adapter("alpha-8422","ntdll.dll","NtAlpcCreateSectionView"));
         const auto delete_view=reinterpret_cast<DeleteView>(resolve_native_adapter("alpha-8422","ntdll.dll","NtAlpcDeleteSectionView"));
+        const auto create_security=reinterpret_cast<CreateSecurity>(resolve_native_adapter("alpha-8422","ntdll.dll","NtAlpcCreateSecurityContext"));
+        const auto delete_security=reinterpret_cast<DeleteSecurity>(resolve_native_adapter("alpha-8422","ntdll.dll","NtAlpcDeleteSecurityContext"));
         check(create && adapted && section && remove && disconnect,"host ALPC lifetime fixture and versioned adapter available");
         check(!resolve_native_adapter("alpha-8421","ntdll.dll","NtAlpcCreatePort") &&
               !resolve_native_adapter("alpha-8422","kernel32.dll","NtAlpcCreatePort") &&
@@ -310,6 +314,28 @@ void structural() {
                     }
                     check(remove(port,0,out.section)==0,"delete owned ALPC section through native ABI");
                 }
+                check(create_security && delete_security,"native ALPC security context contracts available");
+                if(pages && create_security && delete_security) {
+                    SECURITY_QUALITY_OF_SERVICE quality{sizeof(quality),SecurityIdentification,SECURITY_DYNAMIC_TRACKING,TRUE};
+                    // Alpha RPC 9e40/9e76 uses Flags +0, QoS +8 and ContextHandle +16.
+                    std::vector<unsigned char> security(24);
+                    put(security,0,0x20000);put(security,8,reinterpret_cast<UINT_PTR>(&quality),8);
+                    auto* guarded=pages+info.dwPageSize-security.size();
+                    std::fill_n(guarded-16,16,0x84);std::copy(security.begin(),security.end(),guarded);
+                    const auto created=create_security(port,0,guarded);
+                    check(created==0,"ALPC creates a real security context from the guarded 24-byte Alpha layout");
+                    check(std::all_of(guarded-16,guarded,[](unsigned char b){return b==0x84;}) &&
+                          std::equal(security.begin(),security.begin()+16,guarded),"ALPC security output preserves flags, QoS and guards");
+                    if(created==0) {
+                        UINT_PTR context=0;std::memcpy(&context,guarded+16,sizeof(context));
+                        check(context!=0,"ALPC returns a native-width context handle at the Alpha offset");
+                        check(delete_security(port,0,context)==0,"delete owned ALPC security context through native ABI");
+                        check(delete_security(port,0,context)<0,"ALPC repeated context deletion preserves native failure");
+                    }
+                    std::copy(security.begin(),security.end(),guarded);
+                    check(create_security(nullptr,0,guarded)==static_cast<LONG>(0xc0000008u) && std::equal(security.begin(),security.end(),guarded),
+                          "ALPC security creation preserves invalid-handle status and untouched outputs");
+                }
                 check(disconnect(port,0)==0,"disconnect owned ALPC port through native ABI");
                 check(CloseHandle(port)!=FALSE,"close owned ALPC port");
             }
@@ -319,7 +345,7 @@ void structural() {
 #endif
         write(path,bytes);
     }
-    for(const std::string symbol:{"NtAlpcCreatePort","NtAlpcCreateSectionView","NtAlpcDeleteSectionView"}) {
+    for(const std::string symbol:{"NtAlpcCreatePort","NtAlpcCreateSectionView","NtAlpcDeleteSectionView","NtAlpcCreateSecurityContext","NtAlpcDeleteSecurityContext"}) {
         auto contract=bytes;std::fill(contract.begin()+0x280,contract.begin()+0x2e0,0);
         const std::string library="ntdll.dll";
         std::copy(library.begin(),library.end(),contract.begin()+0x280);

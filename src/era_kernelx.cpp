@@ -489,12 +489,14 @@ bool destroy_region(std::map<std::uintptr_t, TitleRegion>::iterator region) {
 
 void* allocate_xmem_default(SIZE_T size, ULONGLONG attributes,bool host_shadow) {
     // XALLOC_ATTRIBUTES ABI: object:14, page:2, allocator:8, alignment:5, type:4.
+    // kernelx 11295 18000dc7c masks every field; callers leave the upper 31 bits unspecified.
+    attributes&=(ULONGLONG{1}<<33)-1;
     const auto page = (attributes >> 14) & 3;
     const auto alignment = (attributes >> 24) & 31;
     const auto type = (attributes >> 29) & 15;
     const bool audio = attributes == 0xec810000ull; // AcpHal 11295 XMem layout.
     if(host_shadow && (!type || audio)){SetLastError(ERROR_INVALID_PARAMETER);return nullptr;}
-    if (!size || (attributes >> 33) || page > 1 || (type > 6 && !audio)) {
+    if (!size || page > 1 || (type > 6 && !audio)) {
         SetLastError(ERROR_NOT_SUPPORTED); return nullptr;
     }
     constexpr SIZE_T granularity = 65536;

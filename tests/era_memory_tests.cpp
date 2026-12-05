@@ -485,8 +485,9 @@ int main(int argc, char** argv) {
               reinterpret_cast<std::uintptr_t>(memory) >= 0x100000000ull &&
               reinterpret_cast<std::uintptr_t>(memory) < 0x10000000000ull, "graphics alignment and virtual range");
     check(memory[0] == 0 && memory[0x129002] == 0, "new memory is zero initialized");
-    check(!allocate(1, attributes | (1ull << 63)) && GetLastError() == ERROR_NOT_SUPPORTED,
-          "reserved attributes rejected");
+    auto* unspecified=static_cast<unsigned char*>(allocate(1,attributes | 0x1EE00000000ull | (1ull<<63)));
+    check(unspecified && *unspecified==0,"original XMem masks unspecified upper bits in caller attributes");
+    if(unspecified)release(unspecified,attributes | (1ull<<63));
     check(!allocate(1, 7ull << 29) && GetLastError() == ERROR_NOT_SUPPORTED, "physical pages remain unsupported");
     std::memset(memory, 0x39, 64);
     TitleGpuResource pin;

@@ -282,7 +282,7 @@ struct GpuWindow {
     std::vector<WatchedPage*> watch_pages; // Parallel to watch_keys; map nodes are stable while watched.
     std::vector<std::pair<std::uintptr_t,WatchedPage*>> watch_aliases;
     // Only attachment/removal on these physical pages invalidates coherent_aliases().
-    std::vector<GpuWindow*> alias_cache; bool alias_cache_valid=false;
+    std::vector<GpuWindow*> alias_cache,page_alias_cache; bool alias_cache_valid=false;
     // Snapshot uploads still referenced by in-flight submissions, reused once their fence passes.
     struct SpareUpload { Microsoft::WRL::ComPtr<ID3D12Resource> resource; Microsoft::WRL::ComPtr<ID3D12Fence> fence; UINT64 value = 0; };
     std::vector<SpareUpload> spare_uploads;
@@ -2164,7 +2164,7 @@ void detach_gpu_tracking(GpuWindow& window,int TMPWHY) {
             watched_physical.erase(found);
         } else if(!window.watch_complete && FAILED(seal_watched(page)))__fastfail(FAST_FAIL_FATAL_APP_EXIT);
     }
-    window.watch_pages.clear();window.alias_cache.clear();window.alias_cache_valid=false;
+    window.watch_pages.clear();window.alias_cache.clear();window.page_alias_cache.clear();window.alias_cache_valid=false;
     window.watch_aliases.clear();window.watch_keys.clear();window.segments.clear();window.tracked=false;window.watch_complete=false;window.resident=false;window.pending_cpu=false;window.sealed=false;window.superseded.clear();
 }
 GpuWindow::~GpuWindow() {
@@ -2172,6 +2172,7 @@ GpuWindow::~GpuWindow() {
     queued_guard.reset(); // Retire cached watches before an original allocation callback can run.
     if(tracked)detach_gpu_tracking(*this);
 }
+const std::vector<GpuWindow*>& coherent_aliases(GpuWindow& window);
 HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> access,std::shared_ptr<void> owner,
                                 void(*notify)(void*),void* context,std::shared_ptr<void>& lease,TitleGpuQueuedFallback* fallback) {
     lease.reset();
@@ -2259,11 +2260,9 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
             for(UINT page=0;page<window->physical_pages.size();++page)if(window->physical_pages[page] && esram.pages[page].cpu)return decline(TitleGpuQueuedFallback::cpu_owner);
             // A buffer recorder reads canonical input directly. Do not enqueue it behind guards
             // for a texture sharing its physical page, whose ingestion uses a private mirror.
-            std::vector<GpuWindow*> checked_aliases;
-            for(auto* page:window->watch_pages)for(auto* alias:page->windows)if(alias!=window) {
-                // memory_mutex keeps alias state fixed while thousands of shared pages name it again.
-                if(std::find(checked_aliases.begin(),checked_aliases.end(),alias)!=checked_aliases.end())continue;
-                checked_aliases.push_back(alias);
+            coherent_aliases(*window);
+            // Queued guards are page-wide, including disjoint DDR bytes and independent ESRAM images.
+            for(auto* alias:window->page_alias_cache) {
                 if(alias->cpu)return decline(TitleGpuQueuedFallback::cpu_owner);
                 const bool same_call=std::any_of(reservation->guards.begin(),reservation->guards.end(),
                     [alias](const auto& held){return held.window.get()==alias;});
@@ -2448,7 +2447,7 @@ bool independent_esram_alias(const GpuWindow& a,const GpuWindow& b) {
 }
 const std::vector<GpuWindow*>& coherent_aliases(GpuWindow& window) {
     if(window.alias_cache_valid)return window.alias_cache;
-    std::vector<GpuWindow*> aliases,esram_aliases;
+    std::vector<GpuWindow*> aliases,esram_aliases,page_aliases;
     // DDR pages have one virtual address: windows packed into disjoint bytes of a shared page keep
     // independent native contents. Page protection and CPU publication stay page-wide.
     const auto overlaps=[&](const GpuWindow& alias) {
@@ -2459,12 +2458,14 @@ const std::vector<GpuWindow*>& coherent_aliases(GpuWindow& window) {
     for(SIZE_T i=0;i<window.watch_keys.size();++i) {
         const bool esram_page=window.watch_keys[i].first==reinterpret_cast<std::uintptr_t>(&esram);
         auto& found=esram_page ? esram_aliases : aliases;
-        for(auto* alias:window.watch_pages[i]->windows)
+        for(auto* alias:window.watch_pages[i]->windows) {
+            if(alias!=&window && std::find(page_aliases.begin(),page_aliases.end(),alias)==page_aliases.end())page_aliases.push_back(alias);
             if(alias!=&window && (esram_page || overlaps(*alias)) && std::find(found.begin(),found.end(),alias)==found.end())found.push_back(alias);
+        }
     }
     for(auto* alias:esram_aliases)
         if(!independent_esram_alias(window,*alias) && std::find(aliases.begin(),aliases.end(),alias)==aliases.end())aliases.push_back(alias);
-    window.alias_cache=std::move(aliases);window.alias_cache_valid=true;
+    window.alias_cache=std::move(aliases);window.page_alias_cache=std::move(page_aliases);window.alias_cache_valid=true;
     return window.alias_cache;
 }
 void publish_pending_gpu_window(GpuWindow& window) {

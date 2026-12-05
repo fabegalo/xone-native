@@ -3730,13 +3730,24 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         check(title_gpu_resources_overlap(page_sibling,mixed_texture,exact_alias)==S_OK && !exact_alias &&
             title_gpu_resources_overlap(page_sibling,mixed_texture,protected_alias,true)==S_OK && protected_alias,
             "disjoint buffer and texture bytes still share a protected allocator page for queued-input safety");
-        if(release_title_gpu_resource(page_sibling,fence.Get(),fence->GetCompletedValue())!=S_OK)return 1;
+        const TitleGpuQueuedAccess sibling_access[]{ {&page_sibling,false} };
+        if(reserve_title_gpu_access(sibling_access,queued_owner,notify,queued_wakeup,queued_lease)!=S_OK)return 1;
+        queued_lease.reset(); // Warm the alias cache before a texture guard joins the same physical page.
+        const TitleGpuQueuedAccess sibling_mixed_access[]{ {&page_sibling,false},{&mixed_texture,true} };
+        TitleGpuQueuedFallback sibling_reason{};
+        check(reserve_title_gpu_access(sibling_mixed_access,queued_owner,notify,queued_wakeup,queued_lease,&sibling_reason)==S_FALSE &&
+            !queued_lease && sibling_reason==TitleGpuQueuedFallback::mixed_alias,
+            "queued alias cache invalidates on attachment and includes disjoint bytes on the same page");
         const TitleGpuQueuedAccess mixed_access[]{ {&buf,false},{&mixed_texture,true} };
         TitleGpuQueuedFallback reason{};
         check(reserve_title_gpu_access(mixed_access,queued_owner,notify,queued_wakeup,queued_lease,&reason)==S_FALSE && !queued_lease && reason==TitleGpuQueuedFallback::mixed_alias &&
             prepare_title_cpu_access(region,bytes,true)==S_OK,
             "buffer and writable texture aliases in one call retain synchronous ownership without exposing a partial reservation");
         if(release_title_gpu_resource(mixed_texture,fence.Get(),fence->GetCompletedValue())!=S_OK)return 1;
+        check(reserve_title_gpu_access(sibling_access,queued_owner,notify,queued_wakeup,queued_lease)==S_OK,
+            "queued alias cache invalidates when the conflicting texture guard is removed");
+        queued_lease.reset();
+        if(release_title_gpu_resource(page_sibling,fence.Get(),fence->GetCompletedValue())!=S_OK)return 1;
         TitleGpuResource cpu_alias;
         if(acquire_title_gpu_buffer(region+4096,4096,device.Get(),cpu_alias,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
         void* aliased_map=nullptr;

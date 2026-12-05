@@ -336,6 +336,26 @@ int main(int argc, char** argv) {
             check(drains==2,"an idle graphics consumer wakes to publish pending GPU work");
         }
         check(drains==3,"graphics shutdown drains pending native recording before destroying its consumer");
+        {
+            GraphicsCallStream stream;
+            std::promise<void> release,entered;auto gate=release.get_future().share();auto running=entered.get_future();
+            auto lifetime=std::make_shared<int>(23);std::weak_ptr<int> pending=lifetime;
+            auto first=stream.submit([gate,lifetime,&entered] {entered.set_value();gate.wait();},40u<<20);
+            lifetime.reset();running.wait();
+            auto second=std::async(std::launch::async,[&] {return stream.submit([] {return 29;},40u<<20);});
+            check(second.wait_for(std::chrono::milliseconds(30))==std::future_status::timeout && !pending.expired(),
+                "graphics payload capacity includes the running command after it leaves the queue");
+            auto request=std::async(std::launch::async,[&] {stream.request_drain();});
+            check(request.wait_for(std::chrono::milliseconds(500))==std::future_status::ready,
+                "CPU drain notification bypasses a full graphics byte budget");
+            release.set_value();request.get();first.get();
+            auto last=second.get();check(last.get()==29,"retired payload permits the next large graphics packet in order");
+            stream.invoke([] {});
+            check(pending.expired(),"completed payload releases its captured owner before the stream admits more data");
+            bool refused=false;
+            try {stream.submit([] {},GraphicsCallStream::payload_capacity+1);}catch(const std::length_error&){refused=true;}
+            check(refused && stream.invoke([] {return 31;})==31,"an oversized graphics payload is refused without poisoning the consumer");
+        }
         return failures ? 1:0;
     }
 

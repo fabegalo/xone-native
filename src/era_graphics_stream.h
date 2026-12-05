@@ -2,6 +2,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <cstddef>
 #include <deque>
 #include <future>
 #include <functional>
@@ -15,6 +16,7 @@ namespace xboxone::era {
 // Reference 1401bf790/1401bf9e0/1401c11c0: publish, consume in order, drain before destruction.
 class GraphicsCallStream {
 public:
+    static constexpr std::size_t payload_capacity=64u<<20;
     explicit GraphicsCallStream(std::function<void()> drain={}):drain_(std::move(drain)),worker_([this] {run();}) {}
     GraphicsCallStream(const GraphicsCallStream&)=delete;
     GraphicsCallStream& operator=(const GraphicsCallStream&)=delete;
@@ -32,7 +34,8 @@ public:
         {std::lock_guard lock(mutex_);drain_requested_=true;}
         ready_.notify_one();
     }
-    template<class F> auto submit(F&& operation) -> std::future<std::invoke_result_t<F>> {
+    template<class F> auto submit(F&& operation,std::size_t payload_bytes=0) -> std::future<std::invoke_result_t<F>> {
+        if(payload_bytes>payload_capacity)throw std::length_error("graphics payload exceeds stream capacity");
         using Result=std::invoke_result_t<F>;
         std::packaged_task<Result()> task(std::forward<F>(operation));
         auto result=task.get_future();
@@ -41,9 +44,9 @@ public:
         else call=std::packaged_task<void()>([task=std::move(task)]() mutable {task();});
         {
             std::unique_lock lock(mutex_);
-            space_.wait(lock,[this] {return closing_ || calls_.size()<256;});
+            space_.wait(lock,[this,payload_bytes] {return closing_ || (calls_.size()<256 && payload_bytes<=payload_capacity-payload_bytes_);});
             if(closing_)throw std::runtime_error("graphics stream is closing");
-            calls_.push_back(std::move(call));
+            calls_.push_back({std::move(call),payload_bytes});payload_bytes_+=payload_bytes;
         }
         ready_.notify_one();
         return result;
@@ -53,9 +56,10 @@ public:
         return submit(std::forward<F>(operation)).get();
     }
 private:
+    struct Call {std::packaged_task<void()> operation;std::size_t bytes=0;};
     void run() {
         for(;;) {
-            std::packaged_task<void()> call;
+            Call call;
             bool drain=false,done=false;
             {
                 std::unique_lock lock(mutex_);
@@ -66,12 +70,20 @@ private:
             }
             space_.notify_one();
             if(drain) {if(drain_)drain_();if(done)return;}
-            else call();
+            else {
+                call.operation();
+                call.operation={}; // Release captured inputs before admitting another large payload.
+                if(call.bytes) {
+                    {std::lock_guard lock(mutex_);payload_bytes_-=call.bytes;}
+                    space_.notify_all();
+                }
+            }
         }
     }
     std::mutex mutex_;
     std::condition_variable ready_,space_;
-    std::deque<std::packaged_task<void()>> calls_;
+    std::deque<Call> calls_;
+    std::size_t payload_bytes_=0;
     bool closing_=false;
     bool drain_requested_=false;
     std::function<void()> drain_;

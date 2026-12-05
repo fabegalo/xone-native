@@ -5462,9 +5462,10 @@ struct ReplaySubmission {
     }
 };
 struct QueuedConstant {Context* context;Buffer* buffer;UINT stage,slot;};
+constexpr SIZE_T queued_graphics_packet_bytes=8u<<20;
 HRESULT prepare_queued_state(Context* state,bool preserve_batch,Buffer* indirect,std::vector<TitleGpuQueuedAccess>& access,
                              std::vector<QueuedConstant>& constants,SIZE_T& bytes) {
-    if(bytes>(256u<<10))return S_FALSE; // State and constant payload share the existing 64-MiB queue bound.
+    if(bytes>queued_graphics_packet_bytes)return S_FALSE;
     state->immediate_snapshot=true;
     for(UINT i=0;i<state->vertex_buffers.size();++i)if(auto* buffer=state->vertex_buffers[i];buffer && state->vertex_offsets[i]>buffer->desc.standard.ByteWidth)return S_FALSE;
     std::array<UINT16,6> constant_slots{};
@@ -5484,7 +5485,7 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,Buffer* indirect
         const auto range=state->constant_ranges[stage][std::countr_zero(mask)];
         const UINT64 first=UINT64(range.first)*16,width=buffer->desc.standard.ByteWidth;
         if(first<width)bytes+=((std::min)(width-first,range.count ? UINT64(range.count)*16:UINT64(65536))+255)&~SIZE_T(255);
-        if(bytes>(256u<<10))return S_FALSE;
+        if(bytes>queued_graphics_packet_bytes)return S_FALSE;
     }
     for(UINT stage=0;stage<state->constants.size();++stage)for(UINT slot=0;slot<state->constants[stage].size();++slot)if((constant_slots[stage]&(1u<<slot)) && state->constants[stage][slot])
         constants.push_back({state,state->constants[stage][slot],stage,slot});
@@ -5507,10 +5508,19 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,Buffer* indirect
     }
     if(indirect)add(&indirect->gpu,false);
     if(preserve_batch) {
-        for(UINT stage:{0u,3u,4u})for(auto* binding:state->shader_resources[stage])view(binding,false);
+        for(UINT stage=0;stage<3;++stage)if(auto* shader=state->shaders[stage]) {
+            const UINT resource_stage=stage==2 ? 3:stage==1 ? 0:4;
+            for(UINT slot:shader->precomputed_tables[1].slots) {
+                if(slot>=state->shader_resources[resource_stage].size())return S_FALSE;
+                view(state->shader_resources[resource_stage][slot],false);
+            }
+            for(UINT slot:shader->precomputed_tables[3].slots) {
+                if(slot>=state->pixel_uavs.size())return S_FALSE;
+                view(state->pixel_uavs[slot],true);
+            }
+        }
         for(auto* binding:state->render_targets)view(binding,true);
         view(state->depth_target,true);
-        for(auto* binding:state->pixel_uavs)view(binding,true);
     } else {
         for(auto* binding:state->shader_resources[5])view(binding,false);
         for(auto* binding:state->compute_uavs)view(binding,true);
@@ -5518,14 +5528,25 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,Buffer* indirect
     return eligible ? S_OK:S_FALSE;
 }
 HRESULT capture_queued_constants(std::span<const QueuedConstant> constants) {
+    // A prepared packet has no intervening constant writes. Share equal windows inside it,
+    // while a later ExecuteCommandList always takes a fresh snapshot of its current input.
+    std::unordered_map<ConstantCacheKey,Context::CapturedConstant,ConstantCacheKeyHash> snapshots;
     for(const auto& entry:constants) {
+        const auto range=entry.context->constant_ranges[entry.stage][entry.slot];
+        const UINT64 first=UINT64(range.first)*16,width=entry.buffer->desc.standard.ByteWidth;
+        const UINT64 bytes=first>=width ? 0:(std::min)(width-first,range.count ? UINT64(range.count)*16:UINT64(65536));
+        const ConstantCacheKey key{entry.buffer,first,bytes};
+        if(const auto found=snapshots.find(key);found!=snapshots.end()) {
+            entry.context->captured_constants.emplace(std::pair{entry.stage,entry.slot},found->second);continue;
+        }
         Context::CapturedConstant captured;
         const auto hr=constant_view(entry.context,entry.stage,entry.slot,captured.desc,captured.windows);if(FAILED(hr))return hr;
+        snapshots.emplace(key,captured);
         entry.context->captured_constants.emplace(std::pair{entry.stage,entry.slot},std::move(captured));
     }
     return S_OK;
 }
-template<class Run> void post_queued_graphics(GraphicsCallStream* stream,Run operation,std::shared_ptr<void> reservation,bool preserve_batch,LONGLONG started) {
+template<class Run> void post_queued_graphics(GraphicsCallStream* stream,Run operation,std::shared_ptr<void> reservation,bool preserve_batch,LONGLONG started,SIZE_T payload_bytes) {
     const bool measure=started!=0;
     // The callable handles failures before packaged_task can hide them in an unobserved future.
     stream->submit([operation=std::move(operation),reservation=std::move(reservation),preserve_batch,measure]() mutable noexcept {
@@ -5537,7 +5558,7 @@ template<class Run> void post_queued_graphics(GraphicsCallStream* stream,Run ope
             std::fprintf(stderr,"xone-era: queued graphics operation failed 0x%08lX\n",hr);
         } catch(...) {std::fputs("xone-era: queued graphics operation raised an exception\n",stderr);}
         default_trap("queued graphics operation",0);
-    });
+    },payload_bytes);
     if(measure) {++graphics_calls;++graphics_queued_calls;graphics_call_ticks+=timing_tick()-started;}
 }
 // Capture the producer's bindings, then register the operation on the existing ordered worker.
@@ -5580,7 +5601,7 @@ template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run r
         const auto reserved=reserve_title_gpu_access(access,state,[](void* p){static_cast<GraphicsCallStream*>(p)->request_drain();},stream,reservation);
         if(reserved==S_FALSE) {if(measure)++graphics_guarded_sync;return graphics_call(self->device,std::move(operation),preserve_batch);}
         if(FAILED(reserved))return reserved;
-        post_queued_graphics(stream,std::move(operation),std::move(reservation),preserve_batch,started);
+        post_queued_graphics(stream,std::move(operation),std::move(reservation),preserve_batch,started,bytes);
         return S_OK;
     } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
       catch(const std::system_error&) {return E_FAIL;}
@@ -7273,7 +7294,7 @@ using CurrentVersions=std::unordered_map<Buffer*,Microsoft::WRL::ComPtr<IUnknown
 HRESULT execute_command_list(Context* self,CommandList* list,const Context& inherited,const CurrentVersions& versions);
 HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr<Context>& inherited,const std::shared_ptr<CurrentVersions>& versions) {
     if(!self->device->legacy || self->device->suspended)return S_FALSE;
-    if(list->commands.size()>(256u<<10)/sizeof(Context)) {
+    if(list->commands.size()>queued_graphics_packet_bytes/sizeof(Context)) {
         if(frame_timing()) {++graphics_large_lists;graphics_large_commands+=list->commands.size();}return S_FALSE;
     }
     for(const auto& command:list->commands)if(command->kind!=RecordedCommand::draw && command->kind!=RecordedCommand::draw_indexed && command->kind!=RecordedCommand::dispatch) {
@@ -7323,7 +7344,7 @@ HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr
         const auto reserved=reserve_title_gpu_access(access,prepared,[](void* p){static_cast<GraphicsCallStream*>(p)->request_drain();},stream,reservation);
         if(reserved!=S_OK)return reserved;
         post_queued_graphics(stream,[self,prepared,inherited,versions] {return execute_command_list(self,prepared.get(),*inherited,*versions);},
-            std::move(reservation),true,started);
+            std::move(reservation),true,started,bytes);
         if(frame_timing())++graphics_queued_lists;
         return S_OK;
     } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}

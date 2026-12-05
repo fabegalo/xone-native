@@ -95,7 +95,7 @@ void drain_title_gpu_batch();
 void release_title_gpu_allocation(void* address,UINT64 attributes,bool worker);
 void drain_title_gpu_allocation_callbacks();
 HRESULT set_title_gpu_batch_request(TitleGpuResource& resource,std::atomic<bool>* request,void(*notify)(void*)=nullptr,void* context=nullptr);
-struct TitleGpuQueuedAccess {TitleGpuResource* resource=nullptr;bool write=false;};
+struct TitleGpuQueuedAccess {TitleGpuResource* resource=nullptr;bool write=false;UINT first_mip=0;};
 enum class TitleGpuQueuedFallback { none, source_unavailable, cpu_owner, texture_coherence, allocator_callback,
     active_buffer, streaming, page_budget, worker_mismatch, tracking_busy, mixed_alias, count };
 // Reserve canonical pages before enqueue. owner retains the actual resource handles; releasing

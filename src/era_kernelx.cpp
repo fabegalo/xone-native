@@ -2038,6 +2038,25 @@ LONG CALLBACK gpu_memory_fault(EXCEPTION_POINTERS* exception) {
         return EXCEPTION_CONTINUE_EXECUTION;
     } catch(...) { return EXCEPTION_CONTINUE_SEARCH; }
 }
+HRESULT texture_mip_ranges(const TitleTextureLayout& layout,SIZE_T bytes,UINT first,std::vector<TitleTextureRange>& access) try {
+    const auto& desc=layout.resource_desc;
+    if(!first)return S_OK;
+    if(first>=desc.MipLevels)return E_INVALIDARG;
+    if(!layout.subresource_range || desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count!=1)return DXGI_ERROR_UNSUPPORTED;
+    for(UINT slice=0;slice<desc.DepthOrArraySize;++slice)for(UINT mip=first;mip<desc.MipLevels;++mip) {
+        TitleTextureRange range;const auto hr=layout.subresource_range(layout.context.get(),slice*desc.MipLevels+mip,&range);
+        if(FAILED(hr))return hr;
+        if(!range.size || range.offset>bytes || range.size>bytes-range.offset)return E_INVALIDARG;
+        access.push_back(range);
+    }
+    std::sort(access.begin(),access.end(),[](const auto& a,const auto& b){return a.offset<b.offset;});
+    for(SIZE_T i=1;i<access.size();) {
+        auto& previous=access[i-1];const auto& next=access[i];
+        if(next.offset<=previous.offset+previous.size){previous.size=(std::max)(previous.offset+previous.size,next.offset+next.size)-previous.offset;access.erase(access.begin()+i);}
+        else ++i;
+    }
+    return S_OK;
+} catch(const std::bad_alloc&){return E_OUTOFMEMORY;}
 HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,std::span<const TitleTextureRange> access,bool queued=false) try {
     if(window.tracked)return S_OK;
     if(!queued && (!window.texture.context || !window.texture.demand_coherence))return S_FALSE;
@@ -2192,17 +2211,36 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
                 if(tracked!=S_OK)return tracked==S_FALSE || tracked==E_PENDING ? decline(TitleGpuQueuedFallback::tracking_busy):tracked;
                 source->staged_buffer=true;
             }
-            if(source->texture.streaming)return decline(TitleGpuQueuedFallback::streaming); // Resident-mip reservations need the view's verified byte ranges.
-            const SIZE_T pages=(entry.resource->size+8190)/4096;
+            UINT first=entry.first_mip;
+            if(source->texture.streaming && entry.write)return decline(TitleGpuQueuedFallback::streaming);
+            if(first && (!source->texture.context || entry.write))return decline(TitleGpuQueuedFallback::streaming);
+            // Native ingress can retain an earlier, wider tracked image.
+            if(source->texture.context && source->tracked)first=(std::min)(first,source->first_mip);
+            if(const auto& guard=source->queued_guard;guard && guard->tracked && guard->queued) {
+                if(first<guard->first_mip)return decline(TitleGpuQueuedFallback::streaming);
+                first=guard->first_mip;
+            }
+            std::vector<TitleTextureRange> ranges;
+            const auto ranged=texture_mip_ranges(source->texture,entry.resource->size,first,ranges);
+            if(ranged==E_INVALIDARG || ranged==DXGI_ERROR_UNSUPPORTED)return decline(TitleGpuQueuedFallback::streaming);
+            if(FAILED(ranged))return ranged;
+            SIZE_T pages=ranges.empty() ? (entry.resource->size+8190)/4096:0;
+            for(const auto& range:ranges)pages+=(range.size+8190)/4096;
             if(pages>65536 || pending_pages>65536-pages)return decline(TitleGpuQueuedFallback::page_budget);
             pending_pages+=pages;reservation->pages+=pages;
             if(source->queued_guard && source->queued_guard->queued &&
                 (source->queued_guard->queued_notify!=notify || source->queued_guard->queued_context!=context))return decline(TitleGpuQueuedFallback::worker_mismatch);
             if(!source->queued_guard)source->queued_guard=std::make_shared<GpuWindow>();
             auto guard=source->queued_guard;auto* window=guard.get();
+            if(window->tracked && first!=window->first_mip) {
+                if(window->queued) {
+                    if(first<window->first_mip)return decline(TitleGpuQueuedFallback::streaming);
+                } else detach_gpu_tracking(*window);
+            }
+            if(!window->tracked)window->first_mip=first;
             guard->texture=source->texture;guard->queued_notify=notify;guard->queued_context=context;
             reservation->guards.push_back({std::move(guard),entry.write,false,!source->texture.context && entry.write});
-            const auto hr=initialize_gpu_tracking(*entry.resource,*window,{},true);
+            const auto hr=initialize_gpu_tracking(*entry.resource,*window,ranges,true);
             // The opaque reservation owner retains the actual handles. An idle cached registration
             // must not prolong an allocation callback after those handles have been released.
             window->tracked_resource.allocation_owner.reset();
@@ -2725,14 +2763,7 @@ HRESULT can_begin_title_gpu_resource(TitleGpuResource& resource,ID3D12GraphicsCo
     const auto resumed=validate_texture_batch_resume(resource,window,state,first_mip,gpu_read_only(state));
     if(FAILED(resumed))return resumed;
     std::vector<TitleTextureRange> access;
-    if(first_mip) {
-        const auto& d=window->texture.resource_desc;
-        if(!window->texture.subresource_range || first_mip>=d.MipLevels)return E_INVALIDARG;
-        for(UINT slice=0;slice<d.DepthOrArraySize;++slice)for(UINT mip=first_mip;mip<d.MipLevels;++mip) {
-            TitleTextureRange range;const auto hr=window->texture.subresource_range(window->texture.context.get(),slice*d.MipLevels+mip,&range);
-            if(FAILED(hr))return hr;access.push_back(range);
-        }
-    }
+    const auto ranged=texture_mip_ranges(window->texture,resource.size,first_mip,access);if(FAILED(ranged))return ranged;
     GpuBacking* backing=nullptr;
     return claim_gpu_window(resource,list,state,window->texture.context!=nullptr,backing,window,queue,access,true);
 }
@@ -3779,21 +3810,7 @@ HRESULT begin_title_gpu_texture(TitleGpuResource& texture, ID3D12GraphicsCommand
     }
     if(existing->tracked)first_mip=(std::min)(first_mip,existing->first_mip);
     std::vector<TitleTextureRange> access;
-    if(first_mip) try {
-        if(!existing->texture.subresource_range || resource_desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || resource_desc.SampleDesc.Count!=1)return DXGI_ERROR_UNSUPPORTED;
-        for(UINT slice=0;slice<resource_desc.DepthOrArraySize;++slice)for(UINT mip=first_mip;mip<resource_desc.MipLevels;++mip) {
-            TitleTextureRange range;const auto span_hr=existing->texture.subresource_range(existing->texture.context.get(),slice*resource_desc.MipLevels+mip,&range);
-            if(FAILED(span_hr))return span_hr;
-            if(!range.size || range.offset>texture.size || range.size>texture.size-range.offset)return E_INVALIDARG;
-            access.push_back(range);
-        }
-        std::sort(access.begin(),access.end(),[](const auto& a,const auto& b){return a.offset<b.offset;});
-        for(SIZE_T i=1;i<access.size();) {
-            auto& previous=access[i-1];const auto& next=access[i];
-            if(next.offset<=previous.offset+previous.size){previous.size=(std::max)(previous.offset+previous.size,next.offset+next.size)-previous.offset;access.erase(access.begin()+i);}
-            else ++i;
-        }
-    } catch(const std::bad_alloc&){return E_OUTOFMEMORY;}
+    const auto ranged=texture_mip_ranges(existing->texture,texture.size,first_mip,access);if(FAILED(ranged))return ranged;
     GpuBacking* backing = nullptr; GpuWindow* window = nullptr;
     HRESULT hr = claim_gpu_window(texture, list, state, true, backing, window,ordered_queue,access);
     TMPS[2]=TMPT();

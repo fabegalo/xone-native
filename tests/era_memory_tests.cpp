@@ -1791,6 +1791,36 @@ int main(int argc, char** argv) {
                     UINT resident=UINT_MAX;
                     check(title_gpu_texture_first_resident_mip(texture,resident)==S_OK && resident==1,
                         "placement residency independently raises the effective minimum mip to its committed tail");
+                    auto owner=std::make_shared<int>(1);std::shared_ptr<void> lease,refused;
+                    HANDLE requested=CreateEventW(nullptr,TRUE,FALSE,nullptr);if(!requested)return false;
+                    const TitleGpuQueuedAccess tail_access[]{ {&texture,false,1} },full_access[]{ {&texture,false,0} };
+                    check(reserve_title_gpu_access(full_access,owner,[](void*){},nullptr,refused)==S_FALSE && !refused,
+                        "a queued full image still refuses the uncommitted top mip");
+                    check(reserve_title_gpu_access(tail_access,owner,[](void* p){SetEvent(p);},requested,lease)==S_OK && lease,
+                        "a queued streaming reader reserves only its committed mip tail");
+                    if(!lease)return false;
+                    check(reserve_title_gpu_access(full_access,owner,[](void*){},nullptr,refused)==S_FALSE && !refused,
+                        "a live tail guard cannot silently expand to unreserved mips");
+                    TitleGpuResource cpu_alias;
+                    const auto alias_acquired=acquire_title_gpu_buffer(canonical+tail,16,device.Get(),cpu_alias,D3D12_RESOURCE_FLAG_NONE,true);
+                    if(alias_acquired!=S_OK){std::fprintf(stderr,"queued mip CPU alias acquire 0x%08lX\n",alias_acquired);return false;}
+                    void* cpu=nullptr;
+                    check(map_title_gpu_resource(cpu_alias,&cpu,false,true)==E_PENDING && !cpu,
+                        "a queued mip reader excludes a CPU writer through another resource view");
+                    if(!read_mip(1,1))return false;
+                    const auto alias_released=release_title_gpu_resource(cpu_alias,ready_fence.Get(),value);
+                    if(FAILED(alias_released)){std::fprintf(stderr,"queued mip CPU alias release 0x%08lX\n",alias_released);return false;}
+                    ResetEvent(requested);
+                    auto removing=std::async(std::launch::async,[&] {
+                        const auto removed=virtual_free(canonical+tail,bytes-tail,MEM_DECOMMIT);
+                        return std::pair{removed,GetLastError()};
+                    });
+                    check(WaitForSingleObject(requested,3000)==WAIT_OBJECT_0 && removing.wait_for(std::chrono::milliseconds(0))==std::future_status::timeout,
+                        "decommit requests consumption and waits while the mip reservation owns its pages");
+                    lease.reset();const auto removed=removing.get();CloseHandle(requested);
+                    check(removed.first,"queued mip pages decommit only after reservation retirement and the real GPU fence");
+                    if(!removed.first || virtual_allocate(canonical+tail,bytes-tail,0x30001000,PAGE_READWRITE)!=canonical+tail){std::fprintf(stderr,"queued mip recommit Win32 %lu\n",GetLastError());return false;}
+                    std::memcpy(canonical+tail,source.data()+tail,streamed.bytes-tail);
                     if(!read_mip(1,1))return false;
                     check(true,"resident tail reaches the real GPU with bytes independently decoded by original XG");
                     for(SIZE_T i=tail;i<streamed.bytes;++i)source[i]^=0x6d;

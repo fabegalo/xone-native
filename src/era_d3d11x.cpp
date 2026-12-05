@@ -451,6 +451,7 @@ struct alignas(64) Context : GraphicsObject {
     struct CapturedConstant {D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};std::vector<ConstantWindow> windows;};
     std::map<std::pair<UINT,UINT>,CapturedConstant> captured_constants;
     std::vector<std::shared_ptr<QueuedBufferInput>> captured_buffer_inputs;
+    std::unordered_map<BufferView*,UINT> captured_resident_mips;
     UINT64 captured_constant_copies=0,captured_recording_copies=0;
     struct DrawBatch {
         bool enabled=false,flushing=false;
@@ -5217,17 +5218,23 @@ HRESULT set_srv_min_lod(Context* self,BufferView* view,FLOAT lod) try {
     view->applied_min_lod=lod;
     return S_OK;
 }catch(const std::bad_alloc&){if(self->deferred)self->recording_error=E_OUTOFMEMORY;return E_OUTOFMEMORY;}
-HRESULT prepare_srv_residency(Device* device,BufferView& view,UINT& first) {
-    auto native=view.native_srv;first=0;FLOAT* clamp=nullptr;
+FLOAT* srv_mip_clamp(D3D12_SHADER_RESOURCE_VIEW_DESC& native,UINT& first) {
     switch(native.ViewDimension) {
-    case D3D12_SRV_DIMENSION_TEXTURE2D:first=native.Texture2D.MostDetailedMip;clamp=&native.Texture2D.ResourceMinLODClamp;break;
-    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:first=native.Texture2DArray.MostDetailedMip;clamp=&native.Texture2DArray.ResourceMinLODClamp;break;
-    case D3D12_SRV_DIMENSION_TEXTURECUBE:first=native.TextureCube.MostDetailedMip;clamp=&native.TextureCube.ResourceMinLODClamp;break;
-    default:return S_OK;
+    case D3D12_SRV_DIMENSION_TEXTURE2D:first=native.Texture2D.MostDetailedMip;return &native.Texture2D.ResourceMinLODClamp;
+    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:first=native.Texture2DArray.MostDetailedMip;return &native.Texture2DArray.ResourceMinLODClamp;
+    case D3D12_SRV_DIMENSION_TEXTURECUBE:first=native.TextureCube.MostDetailedMip;return &native.TextureCube.ResourceMinLODClamp;
+    default:return nullptr;
     }
+}
+HRESULT prepare_srv_residency(Context* context,BufferView& view,UINT& first) {
+    auto* device=context->device;auto native=view.native_srv;first=0;
+    auto* clamp=srv_mip_clamp(native,first);if(!clamp)return S_OK;
     const auto* texture=static_cast<const Texture*>(view.resource);
     if(texture->layout.streaming) {
-        UINT resident=0;const auto hr=title_gpu_texture_first_resident_mip(texture->gpu,resident);if(FAILED(hr))return hr;
+        UINT resident=0;
+        const auto captured=context->captured_resident_mips.find(&view);
+        if(captured!=context->captured_resident_mips.end())resident=captured->second;
+        else {const auto hr=title_gpu_texture_first_resident_mip(texture->gpu,resident);if(FAILED(hr))return hr;}
         *clamp=(std::max)(*clamp,FLOAT(resident));
         // Keep the guest-requested clamp separately; commits may lower the effective value on the next use.
         if(view.applied_min_lod!=*clamp) {
@@ -5529,10 +5536,10 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
     }
     for(UINT stage=0;stage<state->constants.size();++stage)for(UINT slot=0;slot<state->constants[stage].size();++slot)if((constant_slots[stage]&(1u<<slot)) && state->constants[stage][slot])
         constants.push_back({state,state->constants[stage][slot],stage,slot});
-    const auto add=[&](TitleGpuResource* resource,bool write) {
+    const auto add=[&](TitleGpuResource* resource,bool write,UINT first_mip=0) {
         if(!resource)return;
-        for(auto& entry:access)if(entry.resource==resource) {entry.write|=write;return;}
-        access.push_back({resource,write});
+        for(auto& entry:access)if(entry.resource==resource) {entry.write|=write;entry.first_mip=(std::min)(entry.first_mip,first_mip);return;}
+        access.push_back({resource,write,first_mip});
     };
     bool eligible=true,streaming=false;
     const auto buffer=[&](Buffer* source,bool write=false) {
@@ -5550,7 +5557,19 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
         if(binding->resource->vtable==buffer_vtable().data())buffer(static_cast<Buffer*>(binding->resource),write);
         else if(binding->resource->vtable==texture_vtable().data()) {
             auto* texture=static_cast<Texture*>(binding->resource);
-            streaming|=texture->layout.streaming;add(&texture->gpu,write);
+            UINT first=0;
+            if(texture->layout.streaming) {
+                UINT resident=0;
+                auto native=binding->native_srv;auto* clamp=srv_mip_clamp(native,first);
+                if(write || binding->metadata_texture || !clamp || FAILED(title_gpu_texture_first_resident_mip(texture->gpu,resident)))streaming=true;
+                else {
+                    // A later commit may lower residency; this packet keeps the mip tail it reserved.
+                    const auto captured=state->captured_resident_mips.emplace(binding,resident).first;
+                    first=(std::max)(first,UINT((std::min)(double(texture->desc.standard.MipLevels-1),
+                        std::floor(double((std::max)(*clamp,FLOAT(captured->second)))))));
+                }
+            }
+            add(&texture->gpu,write,first);
         }
         if(binding->metadata_texture)add(&binding->metadata_texture->gpu,false);
         if(binding->counter_buffer)buffer(binding->counter_buffer,write);
@@ -5585,7 +5604,7 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
         for(UINT i=0;i<srvs;++i)view(state->shader_resources[5][i],false);
         for(UINT i=0;i<uavs;++i)view(state->compute_uavs[i],true);
     }
-    // The registry always refuses streaming reservations; avoid snapshots that would be discarded.
+    // Unproved view ranges retain the synchronous path before allocating private snapshots.
     if(streaming) {
         if(frame_timing())++queued_reserve_fallbacks[SIZE_T(TitleGpuQueuedFallback::streaming)];
         return S_FALSE;
@@ -6063,7 +6082,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
                 if(view->resource->vtable==texture_vtable().data()) {
                     // Prepare the SRV's native backing; FMASK GetResource still names its MSAA owner.
                     auto* texture=view->metadata_texture ? view->metadata_texture : static_cast<Texture*>(view->resource);
-                    UINT first_mip=0;hr=prepare_srv_residency(self->device,*view,first_mip);if(FAILED(hr))return failed(hr,__LINE__);
+                    UINT first_mip=0;hr=prepare_srv_residency(self,*view,first_mip);if(FAILED(hr))return failed(hr,__LINE__);
                     if(!use(texture,true,state,first_mip)) return DXGI_ERROR_INVALID_CALL;
                 } else if(view->resource->vtable==buffer_vtable().data()) {
                     if(!use(static_cast<Buffer*>(view->resource),false,state)) return unsupported(__LINE__);
@@ -6666,7 +6685,7 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
             const auto state=kind ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             if(view->resource->vtable==texture_vtable().data()) {
                 auto* texture=view->metadata_texture ? view->metadata_texture : static_cast<Texture*>(view->resource);
-                UINT first=0;if(!kind){hr=prepare_srv_residency(self->device,*view,first);if(FAILED(hr))return TMPFAIL(hr);}
+                UINT first=0;if(!kind){hr=prepare_srv_residency(self,*view,first);if(FAILED(hr))return TMPFAIL(hr);}
                 if(!use(texture->gpu,true,state,first)) return unsupported(__LINE__);
             } else if(view->resource->vtable==buffer_vtable().data()) {
                 if(!use(static_cast<Buffer*>(view->resource)->gpu,false,state)) return unsupported(__LINE__);

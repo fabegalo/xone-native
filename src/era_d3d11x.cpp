@@ -2171,7 +2171,8 @@ HRESULT create_buffer(Device* self, const LegacyBufferDesc* input, const D3D11_S
             if(buffer->esram_reservation)buffer->allocation_owner=std::shared_ptr<void>(std::exchange(buffer->esram_reservation,nullptr),release_esram_alias);
             if (FAILED(hr)) return hr;
         } else {
-            const auto allocate = reinterpret_cast<AllocateBufferMemory>(resolve_kernelx({"kernelx.dll", private_input ? "XMemAllocDefault":"XMemAlloc", 0}));
+            const auto allocate = private_input ? &allocate_title_gpu_input_storage :
+                reinterpret_cast<AllocateBufferMemory>(resolve_kernelx({"kernelx.dll", "XMemAlloc", 0}));
             if (!allocate) return E_NOINTERFACE;
             buffer->allocation_start = allocate(d.ByteWidth, buffer_graphics_attributes);
             if (!buffer->allocation_start) return E_OUTOFMEMORY;

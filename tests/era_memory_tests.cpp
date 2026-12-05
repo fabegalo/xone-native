@@ -407,6 +407,28 @@ int main(int argc, char** argv) {
     const UINT64 initial_used = status().used;
     const auto va = reinterpret_cast<decltype(&VirtualAlloc)>(resolve_kernelx({"kernelx.dll", "VirtualAlloc", 0}));
     const auto vf = reinterpret_cast<decltype(&VirtualFree)>(resolve_kernelx({"kernelx.dll", "VirtualFree", 0}));
+    {
+        constexpr UINT64 shadow_attributes=0x64804000ull; // Existing graphics-buffer storage attributes.
+        auto* shadow=allocate_title_gpu_input_storage(65536,shadow_attributes);
+        if(!shadow)return 1;
+        check(status().used==initial_used && va(shadow,65536,0x30001000,PAGE_READWRITE)==shadow && status().used==initial_used,
+            "adapter input storage and idempotent recommit leave the guest title quota unchanged");
+        check(!vf(shadow,65536,MEM_DECOMMIT) && GetLastError()==ERROR_BUSY && status().used==initial_used,
+            "private XMem input storage preserves the existing decommit refusal without changing guest accounting");
+        TitleGpuResource pinned;
+        if(acquire_title_gpu_buffer(shadow,65536,device.Get(),pinned,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+        release(shadow,shadow_attributes);
+        MEMORY_BASIC_INFORMATION retained{};VirtualQuery(shadow,&retained,sizeof retained);
+        check(retained.State==MEM_COMMIT && status().used==initial_used,
+            "a retained input pin defers host storage release while guest memory accounting stays unchanged");
+        ComPtr<ID3D12Fence> done;
+        if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&done))) || release_title_gpu_resource(pinned,done.Get(),0)!=S_OK)return 1;
+        VirtualQuery(shadow,&retained,sizeof retained);
+        const bool released=retained.State==MEM_FREE && status().used==initial_used;
+        check(released,
+            "the last private input pin frees real backing without subtracting any guest allocation");
+        if(!released)return 1; // Later budget tests require a valid accounting baseline.
+    }
     auto* cpu = static_cast<unsigned char*>(va(nullptr, 65536, MEM_RESERVE, PAGE_READWRITE));
     if (!cpu) return 1;
     check(status().used == initial_used, "virtual reservation costs no physical budget");

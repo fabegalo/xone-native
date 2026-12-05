@@ -342,6 +342,7 @@ struct TitleRegion : GpuBacking {
     SIZE_T physical_bytes = 0;
     bool graphics;
     bool xmem = false;
+    bool host_shadow = false; // Adapter storage: physical backing is real; console quota is unchanged.
     ULONGLONG attributes = 0;
     std::map<std::uintptr_t, GpuBacking> commits;
     TitleRegion(SIZE_T bytes, bool gpu) : GpuBacking{bytes}, graphics(gpu) {}
@@ -376,12 +377,12 @@ void forget_tracked_addresses(std::uintptr_t start,SIZE_T size);
 constexpr UINT64 title_budget = 0x140000000ull;
 UINT64 title_committed = 0; // Guarded by memory_mutex, including retiring allocations.
 
-bool memory_capacity(UINT64 extra, UINT64* total = nullptr, UINT64* available = nullptr) {
+bool memory_capacity(UINT64 extra, UINT64* total = nullptr, UINT64* available = nullptr,bool host_shadow=false) {
     MEMORYSTATUSEX host{};
     host.dwLength = sizeof host;
     if (!GlobalMemoryStatusEx(&host)) return false;
-    const auto limit = (std::min)(title_budget, host.ullTotalPhys);
-    const auto remaining = title_committed < limit ? limit - title_committed : 0;
+    const auto limit = host_shadow ? host.ullTotalPhys:(std::min)(title_budget, host.ullTotalPhys);
+    const auto remaining = host_shadow ? limit:title_committed < limit ? limit - title_committed : 0;
     const auto free = (std::min)(remaining, (std::min)(host.ullAvailPhys, host.ullAvailPageFile));
     if (total) *total = limit;
     if (available) *available = free;
@@ -472,17 +473,18 @@ bool destroy_region(std::map<std::uintptr_t, TitleRegion>::iterator region) {
     region->second.device.Reset();
     region->second.commits.clear();gpu_lookup_cache.clear();
     if (!VirtualFree(reinterpret_cast<void*>(region->first), 0, MEM_RELEASE)) return false;
-    title_committed -= region->second.physical_bytes;
+    if(!region->second.host_shadow)title_committed -= region->second.physical_bytes;
     title_regions.erase(region);
     return true;
 }
 
-void* WINAPI era_XMemAllocDefault(SIZE_T size, ULONGLONG attributes) {
+void* allocate_xmem_default(SIZE_T size, ULONGLONG attributes,bool host_shadow) {
     // XALLOC_ATTRIBUTES ABI: object:14, page:2, allocator:8, alignment:5, type:4.
     const auto page = (attributes >> 14) & 3;
     const auto alignment = (attributes >> 24) & 31;
     const auto type = (attributes >> 29) & 15;
     const bool audio = attributes == 0xec810000ull; // AcpHal 11295 XMem layout.
+    if(host_shadow && (!type || audio)){SetLastError(ERROR_INVALID_PARAMETER);return nullptr;}
     if (!size || (attributes >> 33) || page > 1 || (type > 6 && !audio)) {
         SetLastError(ERROR_NOT_SUPPORTED); return nullptr;
     }
@@ -509,7 +511,7 @@ void* WINAPI era_XMemAllocDefault(SIZE_T size, ULONGLONG attributes) {
     const auto allocate = reinterpret_cast<Allocate>(host ? GetProcAddress(host, "VirtualAlloc2") : nullptr);
     if (!allocate) { SetLastError(ERROR_NOT_SUPPORTED); return nullptr; }
     std::lock_guard lock(memory_mutex);
-    if (!memory_capacity(bytes)) return nullptr;
+    if (!memory_capacity(bytes,nullptr,nullptr,host_shadow)) return nullptr;
     // Reference 14009f370 -> 14009e4d0: graphics XMem shares the graphics/coherence registry.
     const bool graphics=type && !audio;
     void* result = allocate(GetCurrentProcess(), nullptr, bytes,
@@ -519,6 +521,7 @@ void* WINAPI era_XMemAllocDefault(SIZE_T size, ULONGLONG attributes) {
     TitleRegion region{bytes, type != 0 && !audio};
     region.physical_bytes = graphics ? 0 : bytes;
     region.xmem = true;
+    region.host_shadow = host_shadow;
     region.attributes = attributes;
     try {
         title_regions.emplace(reinterpret_cast<std::uintptr_t>(result), std::move(region));
@@ -533,6 +536,9 @@ void* WINAPI era_XMemAllocDefault(SIZE_T size, ULONGLONG attributes) {
         }
     } else title_committed += bytes;
     return result;
+}
+void* WINAPI era_XMemAllocDefault(SIZE_T size,ULONGLONG attributes) {
+    return allocate_xmem_default(size,attributes,false);
 }
 
 void WINAPI era_XMemFreeDefault(void* address, ULONGLONG attributes) {
@@ -673,7 +679,7 @@ LPVOID WINAPI era_VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD pr
                 (next != commits.begin() && std::prev(next)->second.size > at - std::prev(next)->first)) {
                 SetLastError(ERROR_INVALID_ADDRESS); return nullptr;
             }
-            if (!memory_capacity(size)) return nullptr;
+            if (!memory_capacity(size,nullptr,nullptr,region->second.host_shadow)) return nullptr;
             try {
                 auto [entry, inserted] = commits.emplace(at, GpuBacking{size});
                 if (!inserted) { SetLastError(ERROR_INVALID_ADDRESS); return nullptr; }
@@ -700,7 +706,7 @@ LPVOID WINAPI era_VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD pr
                                    MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
                 if (!result) return fail();
                 region->second.physical_bytes += size;
-                title_committed += size;
+                if(!region->second.host_shadow)title_committed += size;
                 ++region->second.residency_generation;
                 return result;
             } catch (const std::bad_alloc&) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
@@ -793,7 +799,7 @@ BOOL WINAPI era_VirtualFree(LPVOID address, SIZE_T size, DWORD type) {
             ++region->second.residency_generation;
             if (commit->second.esram_page == UINT_MAX) {
                 region->second.physical_bytes -= commit->second.size;
-                title_committed -= commit->second.size;
+                if(!region->second.host_shadow)title_committed -= commit->second.size;
             }
             commits.erase(commit);gpu_lookup_cache.clear();
             return TRUE;
@@ -806,7 +812,7 @@ BOOL WINAPI era_VirtualFree(LPVOID address, SIZE_T size, DWORD type) {
             ++region->second.residency_generation;
             if (commit->second.esram_page == UINT_MAX) {
                 region->second.physical_bytes -= commit->second.size;
-                title_committed -= commit->second.size;
+                if(!region->second.host_shadow)title_committed -= commit->second.size;
             }
             commits.erase(commit);gpu_lookup_cache.clear();
         }
@@ -822,7 +828,7 @@ BOOL WINAPI era_VirtualFree(LPVOID address, SIZE_T size, DWORD type) {
     }
     const BOOL ok = VirtualFree(address, size, type);
     if (ok) {
-        title_committed -= released;
+        if(!region->second.host_shadow)title_committed -= released;
         region->second.physical_bytes -= released;
         ++region->second.residency_generation;
     }
@@ -2434,6 +2440,9 @@ void supersede_older_esram_images(GpuWindow& window) {
 }
 }
 
+void* WINAPI allocate_title_gpu_input_storage(std::size_t bytes,UINT64 attributes) {
+    return allocate_xmem_default(bytes,attributes,true);
+}
 HRESULT reserve_title_gpu_access(std::span<const TitleGpuQueuedAccess> access,std::shared_ptr<void> owner,
                                 void(*notify)(void*),void* context,std::shared_ptr<void>& lease) {
     return reserve_title_gpu_access_impl(access,std::move(owner),notify,context,lease);

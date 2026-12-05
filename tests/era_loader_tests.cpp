@@ -2994,9 +2994,19 @@ int main(int argc, char** argv) {
                                             }
                                             reinterpret_cast<Execute>(vt(context)[58])(context,packets[0],FALSE);reinterpret_cast<Count>(vt(packets[0])[2])(packets[0]);
                                             const bool entered=WaitForSingleObject(retirement.entered,2000)==WAIT_OBJECT_0;
+                                            const auto memory_status=reinterpret_cast<BOOL(WINAPI*)(void*)>(resolve_kernelx({"kernelx.dll","TitleMemoryStatus",0}));
+                                            const auto title_used=[&] {
+                                                std::array<UINT64,8> status{64};
+                                                return memory_status && memory_status(status.data()) ? status[6]:UINT64_MAX; // Existing 64-byte ABI, used at +48.
+                                            };
+                                            const auto before_inputs=title_used();
                                             for(UINT packet=1;packet<packets.size();++packet) {
                                                 reinterpret_cast<Execute>(vt(context)[58])(context,packets[packet],FALSE);reinterpret_cast<Count>(vt(packets[packet])[2])(packets[packet]);
                                             }
+                                            const auto during_inputs=title_used();
+                                            check(before_inputs!=UINT64_MAX && during_inputs==before_inputs,
+                                                "private queued input copies leave the guest-visible title memory quota unchanged");
+                                            if(during_inputs!=before_inputs)std::fprintf(stderr,"private input quota before=%llu during=%llu\n",before_inputs,during_inputs);
                                             SetEvent(retirement.ready);
                                             const bool written=WaitForSingleObject(retirement.written,6000)==WAIT_OBJECT_0;
                                             std::memset(retirement.arena+1024,0,216);std::memset(retirement.arena+1536,0,216);

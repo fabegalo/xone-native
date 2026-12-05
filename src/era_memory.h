@@ -12,6 +12,8 @@ namespace xboxone::era {
 HRESULT prepare_title_cpu_access(const void* address,std::size_t bytes,bool write);
 // Fault-aware CPU copy; invalid addresses return E_INVALIDARG. The destination may be partial on failure.
 HRESULT copy_title_cpu_memory(void* destination,const void* source,std::size_t bytes);
+// Adapter-owned GPU input copies share registry ownership but do not consume the console title quota.
+void* WINAPI allocate_title_gpu_input_storage(std::size_t bytes,UINT64 attributes);
 // ACP heaps retain registered CPU backing until their session ends.
 HRESULT pin_title_audio_memory(void* address, std::size_t bytes);
 void unpin_title_audio_memory(void* address);

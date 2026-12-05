@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace xboxone::systemos {
@@ -29,7 +30,7 @@ struct Artifact {
 struct ImportBinding {
     std::string requester;
     std::string library;
-    // "host:kernel32", audited "host:system32", or "artifact:<exact manifest id>". Never auto-selected.
+    // "host:kernel32", "host:system32", "adapter:alpha-8422", or "artifact:<exact id>". Never auto-selected.
     std::string provider;
     std::string evidence; // Audited compatibility decision, not inferred from a DLL name.
 };
@@ -119,6 +120,9 @@ struct Report {
 // A versioned, bounded UTF-8 text manifest. See docs/M1-STATUS.md for grammar.
 bool read_profile(const std::filesystem::path& path, Profile& profile, std::string& error);
 const char* stage_name(Stage stage) noexcept;
+// Explicit, version-bound native ABI adapters. Lookup executes no original code;
+// the current Win32 process backend does not bind these function addresses.
+void* resolve_native_adapter(std::string_view version,std::string_view library,std::string_view symbol);
 
 class Session {
 public:

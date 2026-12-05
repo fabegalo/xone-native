@@ -6,6 +6,7 @@
 #include "file_path.h"
 
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -122,7 +123,28 @@ bool system32_symbol(const std::string& library, const std::string& symbol) {
 #endif
 }
 
+bool native_adapter_contract(std::string_view version,std::string_view library,std::string_view symbol) {
+    return version=="alpha-8422" && fold(std::string(library))=="ntdll.dll" &&
+        (symbol=="NtAlpcCreatePort" || symbol=="NtAlpcCreatePortSection" ||
+         symbol=="NtAlpcDeletePortSection" || symbol=="NtAlpcDisconnectPort");
+}
+
 #ifdef _WIN32
+LONG NTAPI alpha_alpc_create_port(void** port,void* object_attributes,const void* attributes) {
+    const auto error=GetLastError();
+    struct RestoreError {DWORD value;~RestoreError(){SetLastError(value);}} restore{error};
+    using CreatePort=LONG(NTAPI*)(void**,void*,const void*);
+    static const auto create=reinterpret_cast<CreatePort>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"NtAlpcCreatePort"));
+    if(!create)return static_cast<LONG>(0xc00000bbu); // STATUS_NOT_SUPPORTED.
+    if(!attributes)return create(port,object_attributes,nullptr);
+    // Alpha RPC 74e50 initializes 64 bytes. Native DupObjectTypes/Reserved stay zero.
+    std::array<UINT64,9> current{};SIZE_T copied=0;
+    if(!ReadProcessMemory(GetCurrentProcess(),attributes,current.data(),64,&copied) || copied!=64)
+        return static_cast<LONG>(EXCEPTION_ACCESS_VIOLATION);
+    if(UINT32(current[0]))return static_cast<LONG>(0xc00000bbu); // Only flags zero were observed in this caller.
+    return create(port,object_attributes,current.data());
+}
+
 struct Handle {
     HANDLE value = nullptr;
     ~Handle() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
@@ -137,6 +159,19 @@ std::string win_error(const char* api) {
 }
 #endif
 } // namespace
+
+void* resolve_native_adapter(std::string_view version,std::string_view library,std::string_view symbol) {
+    if(!native_adapter_contract(version,library,symbol) || !native_host())return nullptr;
+#ifdef _WIN32
+    const auto module=GetModuleHandleW(L"ntdll.dll");
+    if(!module)return nullptr;
+    if(symbol=="NtAlpcCreatePort")return GetProcAddress(module,"NtAlpcCreatePort") ? reinterpret_cast<void*>(&alpha_alpc_create_port):nullptr;
+    return reinterpret_cast<void*>(GetProcAddress(module,std::string(symbol).c_str()));
+#else
+    (void)symbol;
+#endif
+    return nullptr;
+}
 
 const char* stage_name(Stage stage) noexcept {
     switch (stage) {
@@ -427,6 +462,22 @@ bool Session::prepare(const Profile& profile) {
                     d.status = "host_symbol_missing";
                     block(report_, "host_symbol_missing", subject, "export unavailable in the System32 provider");
                 } else d.status = "host_exports_verified";
+            } else if (b.provider == "adapter:alpha-8422") {
+                if(by_ordinal || !native_adapter_contract(profile.version,key.second,symbol)) {
+                    d.status="native_adapter_unaudited";
+                    block(report_,d.status,subject,"native adapter requires exact revision and a named audited symbol");
+                } else if(!native_host()) {
+                    d.status="host_unavailable";
+                    block(report_,"native_backend_unavailable",subject,"requires native Windows AMD64");
+                } else if(!resolve_native_adapter(profile.version,key.second,symbol)) {
+                    d.status="native_adapter_unavailable";
+                    block(report_,d.status,subject,"native provider lacks the required export; no passthrough");
+                } else {
+                    d.status="native_adapter_available";
+                    if(profile.desktop_gui_audit.empty())
+                        block(report_,"native_adapter_activation_unsupported",subject,
+                              "the current Win32 OS loader cannot bind native adapter addresses; preparation only");
+                }
             } else if (b.provider.starts_with("artifact:")) {
                 const auto provider = b.provider.substr(9);
                 const auto target = artifacts.find(provider);

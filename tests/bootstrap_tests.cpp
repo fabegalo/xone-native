@@ -214,11 +214,19 @@ void structural() {
         using DeleteSection=LONG(NTAPI*)(HANDLE,ULONG,HANDLE);
         using Disconnect=LONG(NTAPI*)(HANDLE,ULONG);
         const auto create=reinterpret_cast<CreatePort>(GetProcAddress(nt,"NtAlpcCreatePort"));
+        const auto adapted=reinterpret_cast<CreatePort>(resolve_native_adapter("alpha-8422","ntdll.dll","NtAlpcCreatePort"));
         const auto section=reinterpret_cast<CreateSection>(GetProcAddress(nt,"NtAlpcCreatePortSection"));
         const auto remove=reinterpret_cast<DeleteSection>(GetProcAddress(nt,"NtAlpcDeletePortSection"));
         const auto disconnect=reinterpret_cast<Disconnect>(GetProcAddress(nt,"NtAlpcDisconnectPort"));
-        check(create && section && remove && disconnect,"host ALPC lifetime fixture exports available");
-        if(create && section && remove && disconnect) {
+        check(create && adapted && section && remove && disconnect,"host ALPC lifetime fixture and versioned adapter available");
+        check(!resolve_native_adapter("alpha-8421","ntdll.dll","NtAlpcCreatePort") &&
+              !resolve_native_adapter("alpha-8422","kernel32.dll","NtAlpcCreatePort") &&
+              !resolve_native_adapter("alpha-8422","ntdll.dll","NtClose") &&
+              !resolve_native_adapter("alpha-8422","ntdll.dll","#1"),"ALPC adapter lookup never expands revision, library, symbol or ordinal scope");
+        if(create && adapted && section && remove && disconnect) {
+            HANDLE defaults=nullptr;
+            check(adapted(&defaults,nullptr,nullptr)==0 && defaults,"optional null Alpha port attributes preserve native defaults");
+            if(defaults)check(CloseHandle(defaults)!=FALSE,"close owned default-attribute adapter port");
             HANDLE port=nullptr;
             // Alpha RPC 74e50 writes only the first 64 bytes. The current host probes 72.
             std::vector<unsigned char> attributes(72);
@@ -239,9 +247,23 @@ void structural() {
                     check(status==static_cast<LONG>(0xc0000005u) && !port,
                           "unadapted Alpha ALPC attributes fail instead of reading beyond their 64-byte extent");
                     if(port){CloseHandle(port);port=nullptr;}
+                    SetLastError(0x8422);
+                    check(adapted(&port,nullptr,legacy)==0 && port && GetLastError()==0x8422,
+                          "explicit Alpha adapter creates a real native port from 64 guarded bytes and preserves LastError");
+                    check(std::equal(attributes.begin(),attributes.begin()+64,legacy),"ALPC adaptation never modifies the original attribute bytes");
+                    HANDLE rejected=reinterpret_cast<HANDLE>(0x1234);
+                    check(adapted(&rejected,nullptr,reinterpret_cast<void*>(1))==static_cast<LONG>(0xc0000005u) &&
+                          rejected==reinterpret_cast<HANDLE>(0x1234) && GetLastError()==0x8422,
+                          "unreadable Alpha attributes preserve the native access-violation status and untouched output");
+                    attributes[0]=1;
+                    check(adapted(&rejected,nullptr,attributes.data())==static_cast<LONG>(0xc00000bbu) && rejected==reinterpret_cast<HANDLE>(0x1234),
+                          "unverified ALPC flags fail explicitly without allocating a port");
+                    attributes[0]=0;
                     auto* current=pages+info.dwPageSize-attributes.size();
                     std::copy(attributes.begin(),attributes.end(),current);
-                    check(create(&port,nullptr,current)==0 && port,"host ALPC accepts the extended 72-byte layout with the same scalar fields");
+                    HANDLE direct=nullptr;
+                    check(create(&direct,nullptr,current)==0 && direct,"host ALPC accepts the extended 72-byte layout with the same scalar fields");
+                    if(direct)check(CloseHandle(direct)!=FALSE,"close native control port");
                 }
                 check(VirtualFree(pages,0,MEM_RELEASE)!=FALSE,"release ALPC ABI guard fixture");
             }
@@ -257,6 +279,37 @@ void structural() {
             check(disconnect(nullptr,0)==static_cast<LONG>(0xc0000008u),"ALPC adapter preserves invalid-handle NTSTATUS");
         }
 #endif
+        write(path,bytes);
+    }
+    {
+        auto contract=bytes;std::fill(contract.begin()+0x280,contract.begin()+0x2e0,0);
+        const std::string library="ntdll.dll",symbol="NtAlpcCreatePort";
+        std::copy(library.begin(),library.end(),contract.begin()+0x280);
+        std::copy(symbol.begin(),symbol.end(),contract.begin()+0x2a2);write(path,contract);
+        auto audited=profile(path);audited.version=audited.artifacts[0].version="alpha-8422";
+        audited.desktop_gui_audit="Owned Alpha ABI adapter fixture; no original execution";
+        audited.imports[0]={"entry",library,"adapter:alpha-8422","explicit Alpha 64-byte to native 72-byte ALPC adapter"};
+        Session adapter;
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+        check(adapter.prepare(audited) && adapter.report().dependencies.size()==1 &&
+              adapter.report().dependencies[0].status=="native_adapter_available","explicit versioned ALPC adapter prepares without original execution");
+        check(!adapter.run() && has(adapter,"gui_execution_environment_required") && !adapter.report().process_id,
+              "an available ALPC adapter does not authorize GUI execution");
+        auto direct=audited;direct.desktop_gui_audit.clear();reject(direct,"native_adapter_activation_unsupported");
+        auto wrong=audited;wrong.version=wrong.artifacts[0].version="alpha-8421";reject(wrong,"native_adapter_unaudited");
+#else
+        check(!adapter.prepare(audited) && has(adapter,"native_backend_unavailable"),"native adapter requires Windows AMD64");
+#endif
+        audited.imports.clear();reject(audited,"missing_import");
+        audited.imports.push_back({"entry",library,"adapter:alpha-8422","no ordinal adapter"});
+        std::fill(contract.begin()+0x2a2,contract.begin()+0x2e0,0);
+        const std::string unknown="NtClose";
+        std::copy(unknown.begin(),unknown.end(),contract.begin()+0x2a2);write(path,contract);
+        audited.artifacts[0].sha256=audited.source_sha256=hash(path);
+        reject(audited,"native_adapter_unaudited");
+        put(contract,0x260,0x8000000000000001ULL,8);write(path,contract);
+        audited.artifacts[0].sha256=audited.source_sha256=hash(path);
+        reject(audited,"native_adapter_unaudited");
         write(path,bytes);
     }
     {

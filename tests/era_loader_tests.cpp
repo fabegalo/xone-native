@@ -2958,11 +2958,16 @@ int main(int argc, char** argv) {
                                             retirement.written=CreateEventW(nullptr,TRUE,FALSE,nullptr);
                                             if(!retirement.arena || !retirement.entered || !retirement.ready || !retirement.written)return 1;
                                             std::memset(retirement.arena,0x5a,65536);queued_retirement_fixture=&retirement;hooks(queued_arena_allocate,queued_arena_free);
-                                            const char* sampled_source="Buffer<uint> input:register(t0);float4 main():SV_Target{return (input.Load(1)*.75).xxxx;}";
+                                            const char* sampled_source="cbuffer Value:register(b0){float amount;}Buffer<uint> input:register(t0);float4 main():SV_Target{return (input.Load(1)*amount).xxxx;}";
                                             Microsoft::WRL::ComPtr<ID3DBlob> sampled_code;void* sampled_shader=nullptr;
                                             if(FAILED(compile(sampled_source,std::strlen(sampled_source),nullptr,nullptr,nullptr,"main","ps_5_0",0,0,&sampled_code,nullptr)) ||
                                                 reinterpret_cast<CreateShader>(vt(device)[15])(device,sampled_code->GetBufferPointer(),sampled_code->GetBufferSize(),nullptr,&sampled_shader)!=S_OK)return 1;
                                             const BatchBufferDesc input_desc{{216,D3D11_USAGE_DEFAULT,D3D11_BIND_VERTEX_BUFFER|D3D11_BIND_INDEX_BUFFER|D3D11_BIND_SHADER_RESOURCE,0,0,0},0};
+                                            const BatchBufferDesc constant_desc{{65536,D3D11_USAGE_DEFAULT,D3D11_BIND_CONSTANT_BUFFER,0,0,0},0};
+                                            std::array<FLOAT,16384> values{};values[0]=.75f;
+                                            const D3D11_SUBRESOURCE_DATA constant_data{values.data(),0,0};void* shared_constant=nullptr;
+                                            if(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[3])(
+                                                device,&constant_desc,&constant_data,&shared_constant)!=S_OK)return 1;
                                             const UINT16 indices[108]{0,1,2};const D3D11_SUBRESOURCE_DATA data{indices,0,0};
                                             std::array<void*,3> packets{};
                                             for(UINT packet=0;packet<packets.size();++packet) {
@@ -2979,9 +2984,12 @@ int main(int argc, char** argv) {
                                                     void* srv=nullptr;
                                                     if(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**)>(vt(device)[7])(device,input,&desc,&srv)!=S_OK)return 1;
                                                     reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(producer)[9])(producer,0,1,&srv);
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(producer)[17])(producer,0,1,&shared_constant);
                                                     std::memcpy(state+0x188,&sampled_shader,sizeof sampled_shader);
                                                     reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,void*,UINT)>(vt(producer)[20])(producer,0,input,0);
-                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT64,INT)>(vt(producer)[13])(producer,UINT64(3)<<32,0);
+                                                    // One 64-KiB constant image is shared by all 128 draw snapshots.
+                                                    for(UINT draw=0;draw<(packet==1 ? 128u:1u);++draw)
+                                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT64,INT)>(vt(producer)[13])(producer,UINT64(3)<<32,0);
                                                     reinterpret_cast<Count>(vt(srv)[2])(srv);
                                                 } else {
                                                     const UINT stride=4,offset=0;
@@ -3003,6 +3011,8 @@ int main(int argc, char** argv) {
                                             for(UINT packet=1;packet<packets.size();++packet) {
                                                 reinterpret_cast<Execute>(vt(context)[58])(context,packets[packet],FALSE);reinterpret_cast<Count>(vt(packets[packet])[2])(packets[packet]);
                                             }
+                                            check(WaitForSingleObject(retirement.written,0)==WAIT_TIMEOUT,
+                                                "a list sharing constant windows fits the packet budget and returns before the blocked worker retires");
                                             const auto during_inputs=title_used();
                                             check(before_inputs!=UINT64_MAX && during_inputs==before_inputs,
                                                 "private queued input copies leave the guest-visible title memory quota unchanged");
@@ -3018,6 +3028,7 @@ int main(int argc, char** argv) {
                                             hooks(nullptr,nullptr);queued_retirement_fixture=nullptr;
                                             CloseHandle(retirement.entered);CloseHandle(retirement.ready);CloseHandle(retirement.written);graphics_default_free(retirement.arena,arena_attributes);
                                             reinterpret_cast<Count>(vt(sampled_shader)[2])(sampled_shader);
+                                            reinterpret_cast<Count>(vt(shared_constant)[2])(shared_constant);
                                         }
                                         std::fill(linear.begin(),linear.end(),0);
                                         check(pixels.copy(pixels.context.get(),true,linear.data(),queued_base,0,32,512,nullptr)==S_OK,

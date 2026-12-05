@@ -5481,7 +5481,8 @@ UINT vertex_input_slots(const Context* state) {
     return slots;
 }
 HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buffer* indirect,std::vector<TitleGpuQueuedAccess>& access,
-                             std::vector<QueuedConstant>& constants,std::vector<Buffer*>& buffers,SIZE_T& bytes) {
+                             std::vector<QueuedConstant>& constants,std::vector<Buffer*>& buffers,SIZE_T& bytes,
+                             std::unordered_set<ConstantCacheKey,ConstantCacheKeyHash>& constant_images) {
     OperationTiming timing(frame_timing() ? &queued_prepare_ticks:nullptr);
     const auto synchronous=[](std::atomic<UINT64>& reason) {if(frame_timing())++reason;return S_FALSE;};
     if(bytes>queued_graphics_packet_bytes)return synchronous(queued_budget_sync);
@@ -5506,7 +5507,9 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
     for(UINT stage=0;stage<state->constants.size();++stage)for(UINT16 mask=constant_slots[stage];mask;mask&=mask-1)if(auto* buffer=state->constants[stage][std::countr_zero(mask)]) {
         const auto range=state->constant_ranges[stage][std::countr_zero(mask)];
         const UINT64 first=UINT64(range.first)*16,width=buffer->desc.standard.ByteWidth;
-        if(first<width)bytes+=((std::min)(width-first,range.count ? UINT64(range.count)*16:UINT64(65536))+255)&~SIZE_T(255);
+        const UINT64 window=first>=width ? 0:(std::min)(width-first,range.count ? UINT64(range.count)*16:UINT64(65536));
+        // Charge the same unique images that capture_queued_constants actually stores.
+        if(window && constant_images.insert({buffer,first,window}).second)bytes+=(window+255)&~SIZE_T(255);
         if(bytes>queued_graphics_packet_bytes)return synchronous(queued_budget_sync);
     }
     for(UINT stage=0;stage<state->constants.size();++stage)for(UINT slot=0;slot<state->constants[stage].size();++slot)if((constant_slots[stage]&(1u<<slot)) && state->constants[stage][slot])
@@ -5691,8 +5694,9 @@ template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run r
         if(!stream) {graphics_call(self->device,[] {});stream=self->device->published_call_stream.load(std::memory_order_acquire);}
         if(!stream || !self->device->legacy)return graphics_call(self->device,std::move(operation),preserve_batch);
         std::vector<TitleGpuQueuedAccess> access;std::vector<QueuedConstant> constants;std::vector<Buffer*> buffers;
+        std::unordered_set<ConstantCacheKey,ConstantCacheKeyHash> constant_images;
         SIZE_T bytes=sizeof(Context);
-        const auto prepared=prepare_queued_state(state.get(),preserve_batch,indexed,indirect,access,constants,buffers,bytes);
+        const auto prepared=prepare_queued_state(state.get(),preserve_batch,indexed,indirect,access,constants,buffers,bytes,constant_images);
         if(prepared==S_FALSE) {if(measure){++graphics_guarded_sync;++queued_prepare_sync;}return graphics_call(self->device,std::move(operation),preserve_batch);}
         if(FAILED(prepared))return prepared;
         const auto captured=capture_queued_constants(constants);if(FAILED(captured))return captured;
@@ -7418,6 +7422,7 @@ HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr
         auto prepared=std::make_shared<CommandList>();prepared->device=self->device;prepared->context_flags=list->context_flags;prepared->queued_snapshot=true;
         prepared->references.emplace_back(reinterpret_cast<IUnknown*>(list));
         std::vector<TitleGpuQueuedAccess> access;std::vector<QueuedConstant> constants;std::vector<Buffer*> buffers;
+        std::unordered_set<ConstantCacheKey,ConstantCacheKeyHash> constant_images;
         std::vector<QueuedBindings> bindings;SIZE_T bytes=0;
         const auto version=[&](Buffer*& slot) {
             const auto found=versions->find(slot);if(found==versions->end())return;
@@ -7441,7 +7446,7 @@ HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr
             if(draw && ((!indirect && (!command->count || !command->instances)) || !state->viewport_count)) {
                 prepared->commands.push_back(std::move(command));continue;
             }
-            const auto ready=prepare_queued_state(state,draw,command->kind==RecordedCommand::draw_indexed,indirect,access,constants,buffers,bytes);
+            const auto ready=prepare_queued_state(state,draw,command->kind==RecordedCommand::draw_indexed,indirect,access,constants,buffers,bytes,constant_images);
             if(ready!=S_OK){if(ready==S_FALSE && started)++queued_prepare_sync;return ready;}
             // WRL's overloaded operator& is an output operation that releases the current argument.
             bindings.push_back({state,std::addressof(command->indirect_buffer)});

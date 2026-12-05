@@ -2960,7 +2960,7 @@ int main(int argc, char** argv) {
                                             retirement.written=CreateEventW(nullptr,TRUE,FALSE,nullptr);
                                             if(!retirement.arena || !retirement.entered || !retirement.ready || !retirement.written)return 1;
                                             std::memset(retirement.arena,0x5a,65536);queued_retirement_fixture=&retirement;hooks(queued_arena_allocate,queued_arena_free);
-                                            const char* sampled_source="cbuffer Value:register(b0){float amount;}Buffer<uint> input:register(t0);float4 main():SV_Target{return (input.Load(1)*amount).xxxx;}";
+                                            const char* sampled_source="cbuffer Value:register(b0){float amount;}Buffer<uint> input:register(t0);float4 main():SV_Target{return (input.Load(107)*amount).xxxx;}";
                                             Microsoft::WRL::ComPtr<ID3DBlob> sampled_code;void* sampled_shader=nullptr;
                                             if(FAILED(compile(sampled_source,std::strlen(sampled_source),nullptr,nullptr,nullptr,"main","ps_5_0",0,0,&sampled_code,nullptr)) ||
                                                 reinterpret_cast<CreateShader>(vt(device)[15])(device,sampled_code->GetBufferPointer(),sampled_code->GetBufferSize(),nullptr,&sampled_shader)!=S_OK)return 1;
@@ -2970,7 +2970,7 @@ int main(int argc, char** argv) {
                                             const D3D11_SUBRESOURCE_DATA constant_data{values.data(),0,0};void* shared_constant=nullptr;
                                             if(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[3])(
                                                 device,&constant_desc,&constant_data,&shared_constant)!=S_OK)return 1;
-                                            const UINT16 indices[108]{0,1,2};const D3D11_SUBRESOURCE_DATA data{indices,0,0};
+                                            UINT16 indices[108]{0,1,2};indices[107]=1;const D3D11_SUBRESOURCE_DATA data{indices,0,0};
                                             std::array<void*,3> packets{};
                                             for(UINT packet=0;packet<packets.size();++packet) {
                                                 void* input=nullptr;void* producer=nullptr;
@@ -3011,7 +3011,15 @@ int main(int argc, char** argv) {
                                             };
                                             const auto before_inputs=title_used();
                                             for(UINT packet=1;packet<packets.size();++packet) {
-                                                reinterpret_cast<Execute>(vt(context)[58])(context,packets[packet],FALSE);reinterpret_cast<Count>(vt(packets[packet])[2])(packets[packet]);
+                                                reinterpret_cast<Execute>(vt(context)[58])(context,packets[packet],FALSE);
+                                                if(packet==2) {
+                                                    reinterpret_cast<Execute>(vt(context)[58])(context,packets[packet],FALSE);
+                                                    const UINT16 current=0;
+                                                    check(copy_title_cpu_memory(retirement.arena+1536+107*sizeof(UINT16),&current,sizeof current)==S_OK,
+                                                        "CPU writes invalidate an input version still retained by earlier queued packets");
+                                                    reinterpret_cast<Execute>(vt(context)[58])(context,packets[packet],FALSE);
+                                                }
+                                                reinterpret_cast<Count>(vt(packets[packet])[2])(packets[packet]);
                                             }
                                             check(WaitForSingleObject(retirement.written,0)==WAIT_TIMEOUT,
                                                 "a list sharing constant windows fits the packet budget and returns before the blocked worker retires");
@@ -3025,8 +3033,8 @@ int main(int argc, char** argv) {
                                             reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);
                                             const auto copied=pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr);
                                             check(entered && written && retirement.free_thread!=GetCurrentThreadId() && retirement.header_write==S_OK && retirement.frees==3 &&
-                                                retirement.arena[256]==0x79 && SUCCEEDED(copied) && std::all_of(linear.begin(),linear.end(),[](auto x){return x==191;}),
-                                                "worker allocation retirement cannot wait for later queued buffer readers; immutable indices and SRVs preserve pixels after producer overwrite and release");
+                                                retirement.arena[256]==0x79 && SUCCEEDED(copied) && std::all_of(linear.begin(),linear.end(),[](auto x){return x==0;}),
+                                                "live packets share immutable inputs while a later CPU write captures new pixels, preserving allocator retirement, indices and SRVs after producer overwrite and release");
                                             hooks(nullptr,nullptr);queued_retirement_fixture=nullptr;
                                             CloseHandle(retirement.entered);CloseHandle(retirement.ready);CloseHandle(retirement.written);graphics_default_free(retirement.arena,arena_attributes);
                                             reinterpret_cast<Count>(vt(sampled_shader)[2])(sampled_shader);

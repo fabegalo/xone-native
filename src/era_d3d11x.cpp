@@ -107,6 +107,10 @@ struct BlendState;
 struct RasterState;
 struct BufferView;
 struct Buffer;
+struct QueuedBufferInput {
+    Microsoft::WRL::ComPtr<IUnknown> version;
+    TitleGpuBufferToken proof;
+};
 struct Shader;
 struct InputLayout;
 struct DmaEngine {
@@ -446,6 +450,7 @@ struct alignas(64) Context : GraphicsObject {
     bool immediate_snapshot = false;
     struct CapturedConstant {D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};std::vector<ConstantWindow> windows;};
     std::map<std::pair<UINT,UINT>,CapturedConstant> captured_constants;
+    std::vector<std::shared_ptr<QueuedBufferInput>> captured_buffer_inputs;
     UINT64 captured_constant_copies=0,captured_recording_copies=0;
     struct DrawBatch {
         bool enabled=false,flushing=false;
@@ -651,6 +656,7 @@ struct alignas(16) Buffer : GraphicsObject {
     bool borrowed = false;
     std::shared_ptr<void> allocation_owner;
     std::vector<Microsoft::WRL::ComPtr<IUnknown>> constant_aliases;
+    std::atomic<std::weak_ptr<QueuedBufferInput>> queued_input;
     Context* renamed_by = nullptr; // Immediate context whose version table names this buffer (guarded by renamed_buffers).
     ~Buffer();
 };
@@ -1041,6 +1047,7 @@ std::atomic<UINT64> graphics_queued_calls{0},graphics_guarded_sync{0};
 std::atomic<UINT64> graphics_queued_lists{0},graphics_large_lists{0},graphics_complex_lists{0},graphics_large_commands{0};
 std::atomic<UINT64> queued_prepare_ticks{0},queued_constant_ticks{0},queued_buffer_ticks{0},queued_reserve_ticks{0};
 std::atomic<UINT64> queued_prepare_sync{0},queued_buffer_sync{0},queued_reserve_sync{0},queued_buffer_copies{0},queued_buffer_bytes{0};
+std::atomic<UINT64> queued_buffer_reuses{0};
 std::atomic<UINT64> queued_budget_sync{0},queued_layout_sync{0},queued_alias_sync{0},queued_busy_sync{0};
 template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_batch=false) -> std::invoke_result_t<F> {
     using Result=std::invoke_result_t<F>;
@@ -3897,10 +3904,10 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
                 graphics_large_lists.exchange(0),graphics_complex_lists.exchange(0),graphics_large_commands.exchange(0));
             std::fprintf(stderr,"xone-era: timing-fast-bind packets=%llu aggregate_ms=%.3f\n",fast_binding_calls.exchange(0),timing_ms(LONGLONG(fast_binding_ticks.exchange(0))));
             std::fprintf(stderr,"xone-era: timing-host snapshots=%llu capture=%.3f release=%.3f dma=%.3f ms context_bytes=%zu\n",snapshot_calls.exchange(0),timing_ms(LONGLONG(snapshot_ticks.exchange(0))),timing_ms(LONGLONG(state_release_ticks.exchange(0))),timing_ms(LONGLONG(dma_ticks.exchange(0))),sizeof(Context));
-            std::fprintf(stderr,"xone-era: timing-queued-input prepare=%.3f constants=%.3f buffers=%.3f reserve=%.3f ms (inclusive) copies=%llu bytes=%llu sync_prepare=%llu sync_buffers=%llu sync_reserve=%llu\n",
+            std::fprintf(stderr,"xone-era: timing-queued-input prepare=%.3f constants=%.3f buffers=%.3f reserve=%.3f ms (inclusive) copies=%llu bytes=%llu sync_prepare=%llu sync_buffers=%llu sync_reserve=%llu reused=%llu\n",
                 timing_ms(LONGLONG(queued_prepare_ticks.exchange(0))),timing_ms(LONGLONG(queued_constant_ticks.exchange(0))),
                 timing_ms(LONGLONG(queued_buffer_ticks.exchange(0))),timing_ms(LONGLONG(queued_reserve_ticks.exchange(0))),
-                queued_buffer_copies.exchange(0),queued_buffer_bytes.exchange(0),queued_prepare_sync.exchange(0),queued_buffer_sync.exchange(0),queued_reserve_sync.exchange(0));
+                queued_buffer_copies.exchange(0),queued_buffer_bytes.exchange(0),queued_prepare_sync.exchange(0),queued_buffer_sync.exchange(0),queued_reserve_sync.exchange(0),queued_buffer_reuses.exchange(0));
             std::fprintf(stderr,"xone-era: timing-queued-fallback budget=%llu layout=%llu buffer_alias=%llu buffer_busy=%llu\n",
                 queued_budget_sync.exchange(0),queued_layout_sync.exchange(0),queued_alias_sync.exchange(0),queued_busy_sync.exchange(0));
             std::fprintf(stderr,"xone-era: timing-dma ordered_ops=%llu cpu_drains=%llu\n",dma_ordered_ops.exchange(0),dma_cpu_drains.exchange(0));
@@ -5584,34 +5591,51 @@ HRESULT capture_queued_buffers(std::span<Buffer* const> buffers,std::span<const 
         bool shared=false;const auto hr=title_gpu_resources_overlap(buffer->gpu,*entry.resource,shared,true);
         if(FAILED(hr) || shared){if(measure)++(FAILED(hr) ? queued_layout_sync:queued_alias_sync);return S_FALSE;}
     }
-    std::unordered_map<Buffer*,Microsoft::WRL::ComPtr<IUnknown>> snapshots;
+    std::unordered_map<Buffer*,std::shared_ptr<QueuedBufferInput>> snapshots;
     std::unordered_map<BufferView*,Microsoft::WRL::ComPtr<IUnknown>> views;
     for(auto* source:buffers) {
+        if(auto cached=source->queued_input.load().lock();cached && cached->proof.unchanged()) {
+            // Page generations alone cannot rule out a queued writer that has not executed yet.
+            void* canonical=nullptr;const auto mapped=map_title_gpu_resource(source->gpu,&canonical,false,false);
+            if(mapped==E_PENDING || mapped==HRESULT_FROM_WIN32(ERROR_BUSY)){if(measure)++queued_busy_sync;return S_FALSE;}
+            if(FAILED(mapped))return mapped;
+            const bool current=cached->proof.unchanged();const auto unmapped=unmap_title_gpu_resource(source->gpu);
+            if(FAILED(unmapped))return unmapped;
+            if(current){snapshots.emplace(source,std::move(cached));if(measure)++queued_buffer_reuses;continue;}
+        }
         auto desc=source->desc;desc.standard.Usage=D3D11_USAGE_DEFAULT;desc.standard.CPUAccessFlags=0;
         desc.standard.MiscFlags&=~0x20000u;desc.extension=0;
         void* raw=nullptr;auto hr=create_buffer(source->device,&desc,nullptr,&raw,nullptr,true);if(FAILED(hr))return hr;
         Microsoft::WRL::ComPtr<IUnknown> owner;owner.Attach(reinterpret_cast<IUnknown*>(raw));
         auto* copy=static_cast<Buffer*>(raw);
-        void* canonical=nullptr;
-        hr=map_title_gpu_resource(source->gpu,&canonical,false,false);
-        if(hr==E_PENDING || hr==HRESULT_FROM_WIN32(ERROR_BUSY)){if(measure)++queued_busy_sync;return S_FALSE;}
-        if(FAILED(hr))return hr;
         void* destination=nullptr;
         hr=map_title_gpu_resource(copy->gpu,&destination,false,true);
-        if(FAILED(hr)){unmap_title_gpu_resource(source->gpu);return hr;}
+        if(FAILED(hr))return hr;
         // The private version is already registered: publish its CPU write through the same
         // map contract as renamed buffers, including recycled native-input invalidation.
-        const auto copied=copy_title_cpu_memory(destination,canonical,desc.standard.ByteWidth);
-        const auto written=unmap_title_gpu_resource(copy->gpu);hr=unmap_title_gpu_resource(source->gpu);
-        if(FAILED(copied))return copied;if(FAILED(written))return written;if(FAILED(hr))return hr;
+        TitleGpuBufferToken proof;
+        auto copied=copy_title_gpu_batch_input(source->gpu,0,desc.standard.ByteWidth,destination,&proof);
+        if(copied==S_FALSE) {
+            void* canonical=nullptr;copied=map_title_gpu_resource(source->gpu,&canonical,false,false);
+            if(SUCCEEDED(copied)) {
+                copied=copy_title_cpu_memory(destination,canonical,desc.standard.ByteWidth);
+                const auto unmapped=unmap_title_gpu_resource(source->gpu);if(SUCCEEDED(copied))copied=unmapped;
+            }
+        }
+        const auto written=unmap_title_gpu_resource(copy->gpu);
+        if(copied==E_PENDING || copied==HRESULT_FROM_WIN32(ERROR_BUSY)){if(measure)++queued_busy_sync;return S_FALSE;}
+        if(FAILED(copied))return copied;if(FAILED(written))return written;
         if(measure){++queued_buffer_copies;queued_buffer_bytes+=desc.standard.ByteWidth;}
-        snapshots.emplace(source,std::move(owner));
+        auto captured=std::make_shared<QueuedBufferInput>();captured->version=std::move(owner);captured->proof=std::move(proof);
+        source->queued_input.store(captured);snapshots.emplace(source,std::move(captured));
     }
+    // Only live packets own versions. The original buffer's weak entry cannot grow an idle cache.
+    if(!bindings.empty())for(const auto& [source,captured]:snapshots)bindings.front().context->captured_buffer_inputs.push_back(captured);
     // Immutable inputs have no guest CPU writer. Their retained private versions need no page guard.
     std::erase_if(access,[&](const auto& entry){return std::any_of(buffers.begin(),buffers.end(),[&](auto* b){return entry.resource==&b->gpu;});});
     const auto replace=[&](Buffer*& slot) {
         const auto found=snapshots.find(slot);if(found==snapshots.end())return;
-        auto* copy=reinterpret_cast<Buffer*>(found->second.Get());add_ref(copy);buffer_release(slot);slot=copy;
+        auto* copy=reinterpret_cast<Buffer*>(found->second->version.Get());add_ref(copy);buffer_release(slot);slot=copy;
     };
     for(const auto& binding:bindings) {
         auto* state=binding.context;
@@ -5620,13 +5644,13 @@ HRESULT capture_queued_buffers(std::span<Buffer* const> buffers,std::span<const 
             const auto copy=snapshots.find(static_cast<Buffer*>(view->resource));if(copy==snapshots.end())continue;
             auto found=views.find(view);
             if(found==views.end()) {
-                void* raw=nullptr;const auto hr=device_create_buffer_srv(state->device,reinterpret_cast<Buffer*>(copy->second.Get()),&view->srv_desc,&raw);
+                void* raw=nullptr;const auto hr=device_create_buffer_srv(state->device,reinterpret_cast<Buffer*>(copy->second->version.Get()),&view->srv_desc,&raw);
                 if(FAILED(hr))return hr;
                 Microsoft::WRL::ComPtr<IUnknown> owner;owner.Attach(reinterpret_cast<IUnknown*>(raw));found=views.emplace(view,std::move(owner)).first;
             }
             auto* copied=reinterpret_cast<BufferView*>(found->second.Get());view_add_ref(copied);view_release(view);view=copied;
         }
-        if(binding.indirect)if(const auto found=snapshots.find(reinterpret_cast<Buffer*>(binding.indirect->Get()));found!=snapshots.end())*binding.indirect=found->second;
+        if(binding.indirect)if(const auto found=snapshots.find(reinterpret_cast<Buffer*>(binding.indirect->Get()));found!=snapshots.end())*binding.indirect=found->second->version;
     }
     return S_OK;
 }

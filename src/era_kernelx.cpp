@@ -13,6 +13,7 @@
 #include <wrl/wrappers/corewrappers.h>
 
 #include <algorithm>
+#include <deque>
 #include <unordered_map>
 #include <list>
 #include <atomic>
@@ -347,7 +348,12 @@ struct TitleRegion : GpuBacking {
     std::map<std::uintptr_t, GpuBacking> commits;
     TitleRegion(SIZE_T bytes, bool gpu) : GpuBacking{bytes}, graphics(gpu) {}
 };
-std::map<std::uintptr_t, TitleRegion> title_regions;
+struct TitleRegions final : std::map<std::uintptr_t,TitleRegion> {
+    ~TitleRegions() {
+        // Original XG view destructors may free another region through XMemFreeDefault.
+        while(!empty()) {auto retired=extract(begin());}
+    }
+} title_regions;
 constexpr SIZE_T esram_page_bytes = 65536, esram_bytes = 32u << 20;
 struct PhysicalGate {
     TitleGpuResource* gpu = nullptr; TitleGpuResource* cpu = nullptr; DWORD gpu_thread = 0;
@@ -436,6 +442,12 @@ using XFree = void (WINAPI*)(void*, ULONGLONG);
 std::recursive_mutex allocation_hook_mutex;
 XAlloc allocation_hook = nullptr;
 XFree free_hook = nullptr;
+struct PendingGraphicsFree {XFree callback;void* address;ULONGLONG attributes;};
+std::deque<PendingGraphicsFree> pending_graphics_frees;
+SIZE_T queued_buffer_writers=0,active_graphics_frees=0;
+struct GraphicsFreeScope {
+    ~GraphicsFreeScope(){std::lock_guard lock(memory_mutex);--active_graphics_frees;}
+};
 
 void WINAPI era_XMemSetAllocationHooks(XAlloc allocate, XFree release) {
     std::lock_guard lock(allocation_hook_mutex);
@@ -453,10 +465,7 @@ void* WINAPI era_XMemAlloc(SIZE_T size, ULONGLONG attributes) {
 }
 
 void WINAPI era_XMemFree(void* address, ULONGLONG attributes) {
-    XFree callback=nullptr;
-    {std::lock_guard lock(allocation_hook_mutex);callback=free_hook;}
-    if (callback) { callback(address, attributes); return; }
-    era_XMemFreeDefault(address, attributes);
+    release_title_gpu_allocation(address,attributes,false);
 }
 
 LPVOID WINAPI era_VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD protection);
@@ -1167,6 +1176,31 @@ HMODULE WINAPI era_GetModuleHandleW(LPCWSTR name) {
 
 } // namespace
 UINT64 tmp_batch_request(UINT i){return i>=8 ? TMPING[i-8].exchange(0):TMPREQ[i].exchange(0);}
+void release_title_gpu_allocation(void* address,UINT64 attributes,bool worker) {
+    XFree callback=nullptr;
+    {std::lock_guard lock(allocation_hook_mutex);callback=free_hook;}
+    if(!callback){era_XMemFreeDefault(address,attributes);return;}
+    {
+        std::lock_guard lock(memory_mutex);
+        if(worker && queued_buffer_writers){pending_graphics_frees.push_back({callback,address,attributes});return;}
+        ++active_graphics_frees;
+    }
+    GraphicsFreeScope active;
+    if(worker)drain_current_gpu_batch();
+    callback(address,attributes);
+}
+void drain_title_gpu_allocation_callbacks() {
+    for(;;) {
+        PendingGraphicsFree pending{};
+        {
+            std::lock_guard lock(memory_mutex);
+            if(queued_buffer_writers || active_graphics_frees || pending_graphics_frees.empty())return;
+            pending=pending_graphics_frees.front();pending_graphics_frees.pop_front();++active_graphics_frees;
+        }
+        GraphicsFreeScope active;
+        drain_current_gpu_batch();pending.callback(pending.address,pending.attributes);
+    }
+}
 
 HRESULT prepare_title_cpu_access(const void* address,std::size_t bytes,bool write) {
     drain_current_gpu_batch();
@@ -2116,7 +2150,7 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
     static SIZE_T pending_pages=0; // Guard metadata is bounded independently of the command count.
     struct Reservation {
         std::shared_ptr<void> owner;
-        struct Entry {std::shared_ptr<GpuWindow> window;bool write=false,active=false;};
+        struct Entry {std::shared_ptr<GpuWindow> window;bool write=false,active=false,buffer_write=false;};
         std::vector<Entry> guards;
         SIZE_T pages=0;
         ~Reservation() {
@@ -2124,6 +2158,7 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
             for(auto& entry:guards)if(entry.active) {
                 auto& guard=*entry.window;
                 if(entry.write)--guard.queued_writers;else --guard.queued_readers;
+                if(entry.buffer_write)--queued_buffer_writers;
                 guard.queued=guard.queued_readers || guard.queued_writers;guard.read_only=!guard.queued_writers;
                 // Weaken guards lazily through the existing CPU fault/map path; repeated GPU
                 // reservations can retain their verified protection without rescanning every page.
@@ -2146,7 +2181,14 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
                     first<range.first+range.second && range.first<last;
                 if(overlap)return S_FALSE;
             }
-            if(source->texture.context ? !source->texture.demand_coherence : entry.write)return S_FALSE;
+            if(source->texture.context && !source->texture.demand_coherence)return S_FALSE;
+            if(!source->texture.context && entry.write && (active_graphics_frees || !pending_graphics_frees.empty()))return S_FALSE;
+            if(!source->texture.context && entry.write && !source->tracked) {
+                if(source->active || source->queued_fence)return S_FALSE;
+                const auto tracked=initialize_gpu_tracking(*entry.resource,*source,{},true);
+                if(tracked!=S_OK)return tracked==S_FALSE || tracked==E_PENDING ? S_FALSE:tracked;
+                source->staged_buffer=true;
+            }
             if(source->texture.streaming)return S_FALSE; // Resident-mip reservations need the view's verified byte ranges.
             const SIZE_T pages=(entry.resource->size+8190)/4096;
             if(pages>65536 || pending_pages>65536-pages)return S_FALSE;
@@ -2156,7 +2198,7 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
             if(!source->queued_guard)source->queued_guard=std::make_shared<GpuWindow>();
             auto guard=source->queued_guard;auto* window=guard.get();
             guard->texture=source->texture;guard->queued_notify=notify;guard->queued_context=context;
-            reservation->guards.push_back({std::move(guard),entry.write});
+            reservation->guards.push_back({std::move(guard),entry.write,false,!source->texture.context && entry.write});
             const auto hr=initialize_gpu_tracking(*entry.resource,*window,{},true);
             // The opaque reservation owner retains the actual handles. An idle cached registration
             // must not prolong an allocation callback after those handles have been released.
@@ -2178,6 +2220,7 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
         for(auto& entry:reservation->guards) {
             auto& guard=*entry.window;entry.active=true;
             if(entry.write)++guard.queued_writers;else ++guard.queued_readers;
+            if(entry.buffer_write)++queued_buffer_writers;
             guard.queued=true;guard.read_only=!guard.queued_writers;
             const auto hr=seal_tracked_window(guard);if(FAILED(hr))return hr;
         }
@@ -2579,12 +2622,12 @@ static HRESULT claim_gpu_window(TitleGpuResource& buffer, ID3D12GraphicsCommandL
     return S_OK;
 }
 
-void drain_title_gpu_batch() {drain_current_gpu_batch();}
+void drain_title_gpu_batch() {drain_current_gpu_batch();drain_title_gpu_allocation_callbacks();}
 HRESULT set_title_gpu_batch_request(TitleGpuResource& resource,std::atomic<bool>* request,void(*notify)(void*),void* context) {
     if(!request)return E_POINTER;
     std::lock_guard lock(memory_mutex);auto* window=gpu_window(resource,gpu_backing(resource));
     if(!window || window->active!=&resource)return E_INVALIDARG;
-    if(window->texture.context ? (!window->tracked && !window->read_only) : (!window->read_only || !window->upload_snapshot))return DXGI_ERROR_UNSUPPORTED;
+    if(window->texture.context ? (!window->tracked && !window->read_only) : (!window->tracked && (!window->read_only || !window->upload_snapshot)))return DXGI_ERROR_UNSUPPORTED;
     window->batch_request=request;window->batch_notify=notify;window->batch_notify_context=context;return S_OK;
 }
 static HRESULT map_title_gpu_resource_impl(TitleGpuResource& buffer,void** address,bool wait,bool write,bool drain_batch);
@@ -2999,6 +3042,24 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
     const HRESULT hr = claim_gpu_window(buffer, list, state, false, backing, window,ordered_queue);
     if(TMP1)TMPING[10]+=TMPNS()-TMP1;
     if (FAILED(hr)) return hr;
+    if(window->tracked) {
+        auto prepared=prepare_gpu_tracking(buffer,*window,{},false,{},ordered_queue,read_only);
+        if(prepared==S_OK && !window->reuse) {
+            try {
+                std::vector<BYTE> input(buffer.size);mirror_copy(*window,input.data(),false);
+                window->gpu_ddr_copy=false;
+                prepared=prepare_staged_buffer(*window,input.data(),buffer.size,read_only,false);
+            } catch(const std::bad_alloc&) {prepared=E_OUTOFMEMORY;}
+            if(SUCCEEDED(prepared)) {
+                gpu_transition(list,buffer.resource,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
+                list->CopyBufferRegion(buffer.resource,0,window->upload.Get(),0,buffer.size);
+                gpu_transition(list,buffer.resource,D3D12_RESOURCE_STATE_COPY_DEST,state);
+                if(uploaded_bytes)*uploaded_bytes=buffer.size;
+            }
+        } else if(prepared==S_OK)gpu_transition(list,buffer.resource,D3D12_RESOURCE_STATE_COMMON,state);
+        if(prepared!=S_OK){release_physical(*window,&buffer,false);window->active=nullptr;window->list.Reset();return prepared;}
+        window->read_only=read_only;return S_OK;
+    }
     const auto fill_token=[&] {
         if(!open_token || !read_only || !ordered_queue)return;
         if(window->dirty && window->dirty->armed) {
@@ -3440,6 +3501,19 @@ HRESULT flush_gpu_window(GpuWindow& window,const char* reason) {
     const auto retired=wait_gpu_window(window);if(FAILED(retired))return retired;
     if(!window.pending_cpu)return S_OK;
     if(window.completing)return E_PENDING;
+    if(!window.texture.context) {
+        if(!window.readback)return E_UNEXPECTED;
+        window.completing=true;
+        void* mapped=nullptr;const D3D12_RANGE read{0,window.tracked_resource.size};
+        auto hr=window.readback->Map(0,&read,&mapped);
+        if(SUCCEEDED(hr)) {
+            publish_mirror(window,mapped);
+            const D3D12_RANGE no_write{0,0};window.readback->Unmap(0,&no_write);
+            supersede_older_esram_images(window);window.pending_cpu=false;
+            hr=seal_tracked_window(window);
+        }
+        window.completing=false;memory_changed.notify_all();return hr;
+    }
     static const bool timing=[] {wchar_t value[2]{};return GetEnvironmentVariableW(L"XONE_ERA_TIMING",value,2)==1 && value[0]==L'1';}();
     static std::atomic<UINT> observations{0};
     const auto& observed=window.texture.resource_desc;
@@ -3896,7 +3970,7 @@ HRESULT prepare_title_gpu_submission(std::span<TitleGpuResource* const> resource
         if(!resource || std::find(resources.begin(),resources.begin()+i,resource)!=resources.begin()+i)return E_INVALIDARG;
         auto* window=gpu_window(*resource,gpu_backing(*resource));
         if(!window || window->active!=resource || !window->copied_back)return E_INVALIDARG;
-        if(window->texture.context ? (!window->tracked && !window->read_only) : (!window->read_only || !window->upload_snapshot))return S_FALSE;
+        if(window->texture.context ? (!window->tracked && !window->read_only) : (!window->tracked && (!window->read_only || !window->upload_snapshot)))return S_FALSE;
     }
     auto retained=std::make_shared<QueuedGpuResources>();
     retained->pins.reserve(resources.size());retained->uploads.reserve(resources.size());

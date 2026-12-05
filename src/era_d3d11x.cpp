@@ -1041,7 +1041,7 @@ std::atomic<UINT64> graphics_queued_calls{0},graphics_guarded_sync{0};
 std::atomic<UINT64> graphics_queued_lists{0},graphics_large_lists{0},graphics_complex_lists{0},graphics_large_commands{0};
 std::atomic<UINT64> queued_prepare_ticks{0},queued_constant_ticks{0},queued_buffer_ticks{0},queued_reserve_ticks{0};
 std::atomic<UINT64> queued_prepare_sync{0},queued_buffer_sync{0},queued_reserve_sync{0},queued_buffer_copies{0},queued_buffer_bytes{0};
-std::atomic<UINT64> queued_budget_sync{0},queued_writable_sync{0},queued_layout_sync{0},queued_alias_sync{0},queued_busy_sync{0};
+std::atomic<UINT64> queued_budget_sync{0},queued_layout_sync{0},queued_alias_sync{0},queued_busy_sync{0};
 template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_batch=false) -> std::invoke_result_t<F> {
     using Result=std::invoke_result_t<F>;
     HRESULT failure=E_OUTOFMEMORY;
@@ -2016,6 +2016,7 @@ using AllocateBufferMemory = void* (WINAPI*)(SIZE_T, UINT64);
 using FreeBufferMemory = void (WINAPI*)(void*, UINT64);
 std::shared_ptr<void> own_graphics_allocation(void* address,UINT64 attributes,bool private_input=false) {
     return std::shared_ptr<void>(address,[attributes,private_input](void* allocation) {
+        if(!private_input){release_title_gpu_allocation(allocation,attributes,GraphicsCallStream::on_any_worker());return;}
         const auto release=reinterpret_cast<FreeBufferMemory>(resolve_kernelx({"kernelx.dll",private_input ? "XMemFreeDefault":"XMemFree",0}));
         if(!release)default_trap("graphics memory service",2);
         release(allocation,attributes);
@@ -3900,8 +3901,8 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
                 timing_ms(LONGLONG(queued_prepare_ticks.exchange(0))),timing_ms(LONGLONG(queued_constant_ticks.exchange(0))),
                 timing_ms(LONGLONG(queued_buffer_ticks.exchange(0))),timing_ms(LONGLONG(queued_reserve_ticks.exchange(0))),
                 queued_buffer_copies.exchange(0),queued_buffer_bytes.exchange(0),queued_prepare_sync.exchange(0),queued_buffer_sync.exchange(0),queued_reserve_sync.exchange(0));
-            std::fprintf(stderr,"xone-era: timing-queued-fallback budget=%llu writable_buffer=%llu layout=%llu buffer_alias=%llu buffer_busy=%llu\n",
-                queued_budget_sync.exchange(0),queued_writable_sync.exchange(0),queued_layout_sync.exchange(0),queued_alias_sync.exchange(0),queued_busy_sync.exchange(0));
+            std::fprintf(stderr,"xone-era: timing-queued-fallback budget=%llu layout=%llu buffer_alias=%llu buffer_busy=%llu\n",
+                queued_budget_sync.exchange(0),queued_layout_sync.exchange(0),queued_alias_sync.exchange(0),queued_busy_sync.exchange(0));
             std::fprintf(stderr,"xone-era: timing-dma ordered_ops=%llu cpu_drains=%llu\n",dma_ordered_ops.exchange(0),dma_cpu_drains.exchange(0));
             std::fprintf(stderr,"xone-era: timing-release lists=%.3f buffers=%.3f cached_states=%.3f ms (inclusive)\n",timing_ms(LONGLONG(list_release_ticks.exchange(0))),timing_ms(LONGLONG(buffer_release_ticks.exchange(0))),timing_ms(LONGLONG(cached_release_ticks.exchange(0))));
             std::fprintf(stderr,"xone-era: timing-memory dirty_handler=%llu/%.3f gpu_handler=%llu/%.3f flush=%llu/%.3f cpu_access=%llu/%.3f calls/ms\n",tmp_batch_request(22),double(tmp_batch_request(23))/1e6,tmp_batch_request(24),double(tmp_batch_request(25))/1e6,tmp_batch_request(26),double(tmp_batch_request(27))/1e6,tmp_batch_request(28),double(tmp_batch_request(29))/1e6);
@@ -5519,16 +5520,16 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
         for(auto& entry:access)if(entry.resource==resource) {entry.write|=write;return;}
         access.push_back({resource,write});
     };
-    bool eligible=true,writable=false;
+    bool eligible=true;
     const auto buffer=[&](Buffer* source,bool write=false) {
         if(!source)return;
+        const bool written=write && std::any_of(access.begin(),access.end(),[&](const auto& entry){return entry.resource==&source->gpu && entry.write;});
         add(&source->gpu,write);
-        if(write){eligible=false;writable=true;return;}
-        if(std::find(buffers.begin(),buffers.end(),source)!=buffers.end())return;
+        if(written || (!write && std::find(buffers.begin(),buffers.end(),source)!=buffers.end()))return;
         // Private canonical storage uses the existing 64-KiB allocation granularity.
         const SIZE_T charge=(SIZE_T(source->desc.standard.ByteWidth)+65535)&~SIZE_T(65535);
         if(bytes>queued_graphics_packet_bytes || charge>queued_graphics_packet_bytes-bytes){eligible=false;return;}
-        bytes+=charge;buffers.push_back(source);
+        bytes+=charge;if(!write)buffers.push_back(source);
     };
     const auto view=[&](BufferView* binding,bool write) {
         if(!binding)return;
@@ -5567,7 +5568,7 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
         for(UINT i=0;i<srvs;++i)view(state->shader_resources[5][i],false);
         for(UINT i=0;i<uavs;++i)view(state->compute_uavs[i],true);
     }
-    return eligible ? S_OK:synchronous(writable ? queued_writable_sync:queued_budget_sync);
+    return eligible ? S_OK:synchronous(queued_budget_sync);
 }
 HRESULT capture_queued_buffers(std::span<Buffer* const> buffers,std::span<const QueuedBindings> bindings,std::vector<TitleGpuQueuedAccess>& access) {
     const bool measure=frame_timing();OperationTiming timing(measure ? &queued_buffer_ticks:nullptr);
@@ -5656,7 +5657,7 @@ template<class Run> void post_queued_graphics(GraphicsCallStream* stream,Run ope
         OperationTiming worker(measure ? &graphics_work_ticks:nullptr);
         try {
             if(!preserve_batch)drain_title_gpu_batch();
-            const auto hr=operation();reservation.reset();
+            const auto hr=operation();reservation.reset();drain_title_gpu_allocation_callbacks();
             if(SUCCEEDED(hr))return;
             std::fprintf(stderr,"xone-era: queued graphics operation failed 0x%08lX\n",hr);
         } catch(...) {std::fputs("xone-era: queued graphics operation raised an exception\n",stderr);}

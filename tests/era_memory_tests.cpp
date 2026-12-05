@@ -32,6 +32,11 @@ struct AllocationHookCycle {
     HRESULT copied=E_PENDING;
 };
 AllocationHookCycle* allocation_hook_cycle=nullptr;
+BYTE* queued_free_metadata=nullptr;
+UINT queued_free_calls=0;
+void WINAPI queued_metadata_free(void*,ULONGLONG) {
+    *queued_free_metadata=0x79;++queued_free_calls;
+}
 void* WINAPI cycle_allocate(SIZE_T,ULONGLONG) {
     auto& state=*allocation_hook_cycle;
     SetEvent(state.entered);
@@ -3533,6 +3538,75 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         if(release_title_gpu_resource(queued_image,fence.Get(),fence->GetCompletedValue())!=S_OK || !virtual_free(image_region,0,MEM_RELEASE))return 1;
     }
     if(!bgra_only) {
+        for(const bool physical : {false,true}) {
+            auto* canonical=static_cast<BYTE*>(virtual_allocate(nullptr,65536,0x30002000,PAGE_READWRITE));
+            auto* alias=physical ? static_cast<BYTE*>(virtual_allocate(nullptr,65536,0x30002000,PAGE_READWRITE)):canonical;
+            const UINT page=506;
+            if(!canonical || !alias || (physical ? map_title_esram(1,canonical,1,&page)!=S_OK || map_title_esram(1,alias,1,&page)!=S_OK :
+                virtual_allocate(canonical,65536,0x30001000,PAGE_READWRITE)!=canonical))return 1;
+            std::memset(canonical,0x42,256);
+            TitleGpuResource output;
+            if(acquire_title_gpu_buffer(canonical+128,64,device.Get(),output,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+            UINT frees=0;
+            output.allocation_owner=std::shared_ptr<void>(canonical,[&](void*){++frees;});
+            std::weak_ptr<void> lifetime=output.allocation_owner;
+            auto owner=std::make_shared<int>(1);std::shared_ptr<void> reservation,submission;
+            const TitleGpuQueuedAccess access[]{ {&output,true} };
+            check(reserve_title_gpu_access(access,owner,[](void*){},nullptr,reservation)==S_OK,
+                "writable buffers reserve physical pages and a private canonical mirror before enqueue");
+            if(!reservation)return 1;
+            const auto hooks=reinterpret_cast<void(WINAPI*)(void*,void*)>(resolve_kernelx({"kernelx.dll","XMemSetAllocationHooks",0}));
+            queued_free_metadata=canonical+16;queued_free_calls=0;
+            hooks(nullptr,reinterpret_cast<void*>(&queued_metadata_free));
+            release_title_gpu_allocation(canonical+512,attributes,true);
+            check(queued_free_calls==0,"worker allocation hooks defer metadata writes while later buffer writers protect the same page");
+            std::shared_ptr<void> refused_reservation;
+            check(reserve_title_gpu_access(access,owner,[](void*){},nullptr,refused_reservation)==S_FALSE && !refused_reservation,
+                "pending allocator callbacks stop new writable reservations while the admitted worker drains");
+            void* refused=nullptr;
+            check(map_title_gpu_resource(output,&refused,false,false)==E_PENDING && !refused,
+                "queued writable buffers refuse CPU reads before the worker publishes a fence");
+            ComPtr<ID3D12Resource> input;ComPtr<ID3D12Fence> gate,done;
+            D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_UPLOAD;
+            D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=256;
+            desc.Height=desc.DepthOrArraySize=desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            if(FAILED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&input))) ||
+                FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&gate))) ||
+                FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&done))))return 1;
+            void* bytes=nullptr;if(FAILED(input->Map(0,nullptr,&bytes)))return 1;
+            std::memset(bytes,0xa7,64);input->Unmap(0,nullptr);
+            if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
+                begin_title_gpu_buffer(output,list.Get(),D3D12_RESOURCE_STATE_COPY_DEST,false,queue.Get())!=S_OK)return 1;
+            list->CopyBufferRegion(output.resource,0,input.Get(),0,64);
+            if(end_title_gpu_buffer(output,list.Get())!=S_OK || FAILED(list->Close()))return 1;
+            TitleGpuResource* resources[]{&output};
+            check(prepare_title_gpu_submission(resources,submission)==S_OK && submission,
+                "mirrored writable buffers retain native ownership for asynchronous submission");
+            if(!submission || FAILED(queue->Wait(gate.Get(),1)))return 1;
+            queue->ExecuteCommandLists(1,lists);
+            if(FAILED(queue->Signal(done.Get(),1)) || publish_title_gpu_submission(submission,queue.Get(),done.Get(),1)!=S_OK) {
+                gate->Signal(1);return 1;
+            }
+            reservation.reset();
+            check(map_title_gpu_resource(output,&refused,false,false)==E_PENDING && !refused,
+                "CPU reads remain pending after queued ownership hands off to the actual GPU fence");
+            check(release_title_gpu_resource(output,done.Get(),1,true)==S_OK && !lifetime.expired() && frees==0,
+                "a writable submission retains the allocation callback after its original logical owner is released");
+            auto reader=std::async(std::launch::async,[&]{return *static_cast<volatile BYTE*>(alias+128);});
+            const bool blocked=reader.wait_for(std::chrono::milliseconds(20))==std::future_status::timeout;
+            gate->Signal(1);
+            const auto value=reader.get();
+            check(blocked && value==0xa7 && std::all_of(alias+128,alias+192,[](BYTE value){return value==0xa7;}) &&
+                alias[127]==0x42 && alias[192]==0x42,
+                "DDR and ESRAM CPU aliases wait for the GPU fence and receive exact writes without changing neighbors");
+            submission.reset();
+            check(lifetime.expired() && frees==1,"the writable allocation callback runs exactly once after final fence retirement");
+            drain_title_gpu_allocation_callbacks();
+            check(queued_free_calls==1 && canonical[16]==0x79,"retired writable guards release the original metadata callback exactly once");
+            hooks(nullptr,nullptr);queued_free_metadata=nullptr;
+            if(physical)virtual_free(alias,0,MEM_RELEASE);
+            virtual_free(canonical,0,MEM_RELEASE);
+        }
         // Open-buffer batch token: clean reads skip dirty scans and stay valid until CPU write or release_dirty_pages.
         constexpr SIZE_T bytes=16384;
         auto* region=static_cast<BYTE*>(virtual_allocate(nullptr,65536,0x30002000,PAGE_READWRITE));

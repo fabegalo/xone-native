@@ -317,6 +317,8 @@ int main(int argc, char** argv) {
         const auto producer=std::this_thread::get_id();
         {
             GraphicsCallStream stream;
+            check(!GraphicsCallStream::on_any_worker() && stream.invoke([]{return GraphicsCallStream::on_any_worker();}),
+                "allocation retirement identifies the existing graphics consumer without retaining a device pointer");
             std::promise<void> release;
             auto gate=release.get_future().share();
             auto lifetime=std::make_shared<int>(17);retained=lifetime;
@@ -5690,10 +5692,11 @@ int main(int argc, char** argv) {
                                 set_shader(context,shader);reinterpret_cast<Bind>(vt(context)[67])(context,0,1,&srv);reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(context)[68])(context,0,1,&uav,nullptr);
                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT)>(vt(context)[41])(context,1,1,1);
                                 void* result=nullptr;std::memcpy(&result,static_cast<BYTE*>(output)+48,sizeof result);
-                                UINT sampled=0;SIZE_T read=0;
-                                check(result && ReadProcessMemory(GetCurrentProcess(),result,&sampled,sizeof sampled,&read) && read==sizeof sampled && sampled==identity,
+                                UINT sampled=0;
+                                check(result && copy_title_cpu_memory(&sampled,result,sizeof sampled)==S_OK && sampled==identity,
                                       "native compute samples the FMASK view's actual GPU texture, not only its canonical CPU bytes");
                                 void* empty=nullptr;reinterpret_cast<Bind>(vt(context)[67])(context,0,1,&empty);reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(context)[68])(context,0,1,&empty,nullptr);set_shader(context,nullptr);
+                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[111])(context);
                             }
                             check(SUCCEEDED(sample_hr),"owned FMASK GPU sampling fixture creates real shader and UAV resources");
                             if(FAILED(sample_hr))std::cerr<<"FMASK fixture HRESULT 0x"<<std::hex<<sample_hr<<std::dec<<'\n';

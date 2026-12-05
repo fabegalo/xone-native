@@ -90,11 +90,15 @@ HRESULT title_gpu_resources_overlap(const TitleGpuResource& first,const TitleGpu
 // notify only wakes the consumer; it must not wait for GPU work or queue capacity.
 void set_title_gpu_batch_drain(void(*drain)(void*),void* context);
 void drain_title_gpu_batch();
+// Original allocation hooks may touch neighboring bytes on a protected page.
+// Worker frees wait until queued buffer writers have handed off their guards.
+void release_title_gpu_allocation(void* address,UINT64 attributes,bool worker);
+void drain_title_gpu_allocation_callbacks();
 HRESULT set_title_gpu_batch_request(TitleGpuResource& resource,std::atomic<bool>* request,void(*notify)(void*)=nullptr,void* context=nullptr);
 struct TitleGpuQueuedAccess {TitleGpuResource* resource=nullptr;bool write=false;};
 // Reserve canonical pages before enqueue. owner retains the actual resource handles; releasing
 // the lease hands CPU exclusion back to the existing active/fenced GPU intervals, without a gap.
-// S_FALSE requires synchronous execution; writable buffers are not eligible yet.
+// S_FALSE requires synchronous execution; writable buffers use guarded canonical mirrors.
 HRESULT reserve_title_gpu_access(std::span<const TitleGpuQueuedAccess> access,std::shared_ptr<void> owner,
                                 void(*notify)(void*),void* context,std::shared_ptr<void>& lease);
 // Recorder-only immutable copy, with existing CPU ownership when the source is idle,
@@ -138,7 +142,7 @@ HRESULT end_title_gpu_texture(TitleGpuResource& texture, ID3D12GraphicsCommandLi
 // Publish guest completion only after S_OK. For tracked mappings, protected CPU
 // reads/writes retire the canonical image before the faulting access resumes.
 // Prepare native retention before submission. S_FALSE preserves synchronous retirement
-// for untracked writable textures or writable buffers. Publish only after a real queue signal.
+// for untracked writable resources. Publish only after a real queue signal.
 HRESULT prepare_title_gpu_submission(std::span<TitleGpuResource* const> resources,std::shared_ptr<void>& lease);
 HRESULT publish_title_gpu_submission(const std::shared_ptr<void>& lease,ID3D12CommandQueue* queue,ID3D12Fence* fence,UINT64 value);
 HRESULT complete_title_gpu_resource(TitleGpuResource& buffer, ID3D12Fence* fence, UINT64 value);

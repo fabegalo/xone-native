@@ -29,6 +29,7 @@ public:
         worker_.join();
     }
     bool on_worker() const {return std::this_thread::get_id()==worker_.get_id();}
+    static bool on_any_worker() {return worker_thread_;}
     std::thread::native_handle_type native_handle() {return worker_.native_handle();}
     // CPU observers wake the existing consumer without waiting for queue space.
     void request_drain() {
@@ -59,6 +60,7 @@ public:
 private:
     struct Call {std::packaged_task<void()> operation;std::size_t bytes=0;};
     void run() {
+        worker_thread_=true;
         for(;;) {
             Call call;
             bool drain=false,done=false;
@@ -82,6 +84,7 @@ private:
         }
     }
     std::mutex mutex_;
+    inline static thread_local bool worker_thread_=false;
     std::condition_variable ready_,space_;
     std::deque<Call> calls_;
     std::size_t payload_bytes_=0;

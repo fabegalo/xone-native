@@ -6,6 +6,7 @@
 #include "era_winrt_classes.h"
 #include "xboxone_native/appmodel.h"
 #include "file_path.h"
+#include "sha256.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -1207,6 +1208,13 @@ void drain_title_gpu_allocation_callbacks() {
 HRESULT prepare_title_cpu_access(const void* address,std::size_t bytes,bool write) {
     drain_current_gpu_batch();
     return cpu_memory_access(address,bytes,write);
+}
+void* allocate_title_gpu_capture_region(const TitleGpuCaptureSpan& region) {
+    if(region.region<65536 || region.region%65536 || !region.region_bytes || region.region_bytes%65536 ||
+       region.region>=(UINT64{1}<<40) || region.region_bytes>(UINT64{1}<<40)-region.region)return nullptr;
+    if(region.xmem)return allocate_xmem_default(SIZE_T(region.region_bytes),region.attributes,region.host_shadow);
+    if(!region.graphics || region.host_shadow)return nullptr;
+    return era_VirtualAlloc(nullptr,SIZE_T(region.region_bytes),0x30002000,PAGE_READWRITE);
 }
 HRESULT copy_title_cpu_memory(void* destination,const void* source,std::size_t bytes) {
     if(!bytes)return S_OK;
@@ -3780,6 +3788,68 @@ static HRESULT prepare_texture_upload(GpuWindow& window, void* canonical,const T
 HRESULT title_gpu_texture_first_resident_mip(const TitleGpuResource& texture,UINT& first_mip) {
     return first_resident_mip(texture,first_mip);
 }
+HRESULT snapshot_title_gpu_capture(TitleGpuResource& resource,UINT first_mip,std::vector<TitleGpuCaptureSpan>& spans,SIZE_T byte_budget) try {
+    drain_current_gpu_batch();
+    std::lock_guard lock(memory_mutex);
+    auto* window=gpu_window(resource,gpu_backing(resource));if(!window)return E_INVALIDARG;
+    std::vector<TitleTextureRange> ranges;
+    const auto ranged=texture_mip_ranges(window->texture,resource.size,first_mip,ranges);if(FAILED(ranged))return ranged;
+    if(ranges.empty())ranges.push_back({0,resource.size});
+    const auto start=reinterpret_cast<std::uintptr_t>(resource.allocation)+resource.canonical_offset;
+    auto parent=title_regions.upper_bound(start);if(parent==title_regions.begin())return E_INVALIDARG;--parent;
+    if(start-parent->first>=parent->second.size)return E_INVALIDARG;
+    SIZE_T total=0;
+    for(const auto& range:ranges) {
+        if(range.size>byte_budget-total)return E_OUTOFMEMORY;total+=range.size;
+        const auto prepared=cpu_memory_access(reinterpret_cast<void*>(start+range.offset),range.size,false);if(FAILED(prepared))return prepared;
+        for(auto cursor=start+range.offset;cursor<start+range.offset+range.size;) {
+            auto& region=parent->second;GpuBacking* backing=&region;auto mapping=parent->first;
+            if(!region.commits.empty()) {
+                auto found=region.commits.upper_bound(cursor);if(found==region.commits.begin())return E_INVALIDARG;--found;
+                mapping=found->first;backing=&found->second;
+            }
+            if(cursor-mapping>=backing->size)return E_INVALIDARG;
+            const SIZE_T count=(std::min)(backing->size-SIZE_T(cursor-mapping),SIZE_T(start+range.offset+range.size-cursor));
+            TitleGpuCaptureSpan span;span.region=parent->first;span.region_bytes=region.size;span.attributes=region.attributes;
+            span.graphics=region.graphics;span.xmem=region.xmem;span.host_shadow=region.host_shadow;
+            span.offset=cursor-parent->first;span.mapping_offset=mapping-parent->first;span.mapping_bytes=backing->size;span.esram_page=backing->esram_page;
+            span.bytes.resize(count);const auto copied=copy_title_cpu_memory(span.bytes.data(),reinterpret_cast<void*>(cursor),count);if(FAILED(copied))return copied;
+            spans.push_back(std::move(span));cursor+=count;
+        }
+    }
+    return S_OK;
+} catch(const std::bad_alloc&){return E_OUTOFMEMORY;}
+HRESULT snapshot_title_gpu_capture_image(TitleGpuResource& resource,std::string& sha256,UINT64& bytes) try {
+    drain_current_gpu_batch();std::lock_guard lock(memory_mutex);
+    auto* window=gpu_window(resource,gpu_backing(resource));if(!window)return E_INVALIDARG;
+    if(!window->texture.context || !window->resident)return S_FALSE;
+    if(window->active || window->preparing || window->completing)return E_PENDING;
+    auto hr=wait_gpu_window(*window);if(FAILED(hr))return hr;
+    hr=capture_gpu_image(*window);if(FAILED(hr))return hr;
+    const bool tiled=window->gpu_layout_active || window->gpu_sample_layout_active;
+    auto* readback=window->gpu_layout_active ? window->layout_transfer->readback():
+        window->gpu_sample_layout_active ? window->sample_layout_transfer->readback():window->readback.Get();
+    if(!readback)return E_UNEXPECTED;
+    const D3D12_RANGE range{0,tiled ? resource.size:SIZE_T(window->staging_bytes)};
+    // Exclude D3D row padding; it is not initialized pixel data.
+    std::vector<UINT64> row_bytes;
+    if(!tiled) {
+        row_bytes.resize(window->footprints.size());auto* native=window->sample_array ? window->sample_array.Get():window->resource.Get();
+        const auto desc=native->GetDesc();Microsoft::WRL::ComPtr<ID3D12Device> device;
+        hr=native->GetDevice(IID_PPV_ARGS(&device));if(FAILED(hr))return hr;
+        device->GetCopyableFootprints(&desc,0,UINT(row_bytes.size()),0,nullptr,nullptr,row_bytes.data(),nullptr);
+    }
+    void* mapped=nullptr;hr=readback->Map(0,&range,&mapped);if(FAILED(hr))return hr;
+    detail::Sha256 hash;bytes=0;
+    if(tiled) {hash.update({static_cast<const std::uint8_t*>(mapped),resource.size});bytes=resource.size;}
+    else for(UINT i=0;i<window->footprints.size();++i) {
+        const auto& f=window->footprints[i];
+        for(UINT z=0;z<f.Footprint.Depth;++z)for(UINT y=0;y<window->rows[i];++y) {
+            hash.update({static_cast<const std::uint8_t*>(mapped)+f.Offset+(SIZE_T(z)*window->rows[i]+y)*f.Footprint.RowPitch,SIZE_T(row_bytes[i])});bytes+=row_bytes[i];
+        }
+    }
+    const D3D12_RANGE no_write{0,0};readback->Unmap(0,&no_write);sha256=hash.finish();return S_OK;
+} catch(const std::bad_alloc&){return E_OUTOFMEMORY;}
 HRESULT begin_title_gpu_texture(TitleGpuResource& texture, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state,bool discard_contents,
                                 const D3D12_SUBRESOURCE_DATA* input,bool read_only,ID3D12CommandQueue* ordered_queue,UINT first_mip) {
     if(discard_contents && input) return E_INVALIDARG;

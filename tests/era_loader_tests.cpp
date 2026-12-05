@@ -6,6 +6,8 @@
 #include "../src/era_memory.h"
 #include "../src/era_display.h"
 #include "../src/era_graphics_stream.h"
+#include "../src/era_graphics_capture.h"
+#include "../src/era_capture_file.h"
 #include "../src/era_shader_translation.h"
 #include "xboxone_native/appmodel.h"
 #include "xboxone_native/inventory.h"
@@ -225,6 +227,30 @@ std::vector<std::uint8_t> read(const char* path) {
 } // namespace
 
 int main(int argc, char** argv) {
+    const bool capture_fixture=argc>=4 && std::string(argv[argc-2])=="--capture";
+    if(capture_fixture) {
+        const auto path=std::filesystem::u8path(argv[argc-1]);
+        if(FAILED(xboxone::era::configure_graphics_capture(path.wstring(),0,1)))return 1;
+        argc-=2;
+    }
+    if(argc==3 && std::string(argv[1])=="--capture-file") {
+        using namespace xboxone::era::capture;
+        const auto path=std::filesystem::u8path(argv[2]);
+        Writer out;out.pod(UINT(17));out.string("fixture");const std::array<BYTE,3> payload{1,2,3};out.blob(payload);
+        save(path,out.bytes);auto bytes=load(path);Reader in{bytes};
+        const auto number=in.pod<UINT>();const auto label=in.string();const auto actual=in.blob();
+        check(number==17 && label=="fixture" && std::equal(actual.begin(),actual.end(),payload.begin(),payload.end()),"capture primitive roundtrip");
+        in.end();bool refused=false;try{save(path,out.bytes);}catch(const xboxone::era::capture::Error&){refused=true;}
+        check(refused && load(path)==bytes,"capture publication preserves an existing valid file");
+        refused=false;try{Reader short_input{std::span<const BYTE>(bytes).first(2)};(void)short_input.pod<UINT>();}catch(const xboxone::era::capture::Error&){refused=true;}
+        check(refused,"capture reader rejects truncated fields");
+        Writer oversized;oversized.pod(UINT64(byte_limit)+1);refused=false;try{Reader bad{oversized.bytes};(void)bad.blob();}catch(const xboxone::era::capture::Error&){refused=true;}
+        check(refused,"capture reader refuses unbounded allocations before reading payload");
+        auto damaged=read(argv[2]);damaged.back()^=1;{std::ofstream file(path,std::ios::binary|std::ios::trunc);file.write(reinterpret_cast<const char*>(damaged.data()),std::streamsize(damaged.size()));}
+        refused=false;try{(void)load(path);}catch(const xboxone::era::capture::Error&){refused=true;}
+        check(refused,"capture integrity detects changed memory bytes");std::filesystem::remove(path);
+        return failures ? 1:0;
+    }
     SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
     SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* exception)->LONG {
         const auto* record=exception->ExceptionRecord;
@@ -2888,6 +2914,23 @@ int main(int argc, char** argv) {
                                         std::memcpy(batch_data+0x170,&topology,sizeof topology);std::memcpy(batch_data+0x178,&empty_layout,sizeof empty_layout);
                                         std::memcpy(batch_data+0x180,&shaders[0],sizeof(void*));
                                         std::memcpy(batch_data+0x188,&batch_shader,sizeof batch_shader);
+                                        if(capture_fixture) {
+                                            // FH2 retains volume/1D bindings even when the selected shader does not read them.
+                                            struct VolumeDesc {D3D11_TEXTURE3D_DESC standard;std::array<UINT,2> extension;};
+                                            const VolumeDesc volume{{4,4,4,1,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE,0,0},{}};
+                                            const D3D11_TEXTURE1D_DESC line{8,2,1,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE,0,0};
+                                            void* resources[2]{};void* views[2]{};
+                                            const auto volume_hr=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const VolumeDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[6])(device,&volume,nullptr,&resources[0]);
+                                            const auto line_hr=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const D3D11_TEXTURE1D_DESC*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[4])(device,&line,nullptr,&resources[1]);
+                                            check(volume_hr==S_OK && line_hr==S_OK,"capture fixture creates shared volume and 1D resources");
+                                            if(FAILED(volume_hr) || FAILED(line_hr))return 1;
+                                            for(UINT i=0;i<2;++i) {
+                                                const auto hr=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**)>(vt(device)[7])(device,resources[i],nullptr,&views[i]);
+                                                check(hr==S_OK && views[i],"capture fixture creates dimension-specific SRVs");if(FAILED(hr) || !views[i])return 1;
+                                            }
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(batch_producer)[25])(batch_producer,100,2,views);
+                                            for(UINT i=0;i<2;++i){reinterpret_cast<Count>(vt(views[i])[2])(views[i]);reinterpret_cast<Count>(vt(resources[i])[2])(resources[i]);}
+                                        }
                                         for(UINT i=0;i<43;++i) {
                                             const D3D11_VIEWPORT stripe{FLOAT(i%32),0,1,16,0,1};
                                             reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(batch_producer)[44])(batch_producer,1,&stripe);

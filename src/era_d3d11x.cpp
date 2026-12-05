@@ -18,6 +18,8 @@
 #include "era_lz.h"
 #include "file_path.h"
 #include "sha256.h"
+#include "era_graphics_capture.h"
+#include "era_capture_file.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <bitset>
@@ -54,6 +56,7 @@
 #include <deque>
 #include <tuple>
 #include <cmath>
+#include <sstream>
 
 namespace xboxone::era {
 UINT64 tmp_batch_request(UINT);
@@ -96,6 +99,10 @@ struct GraphicsObject {
 static_assert(offsetof(GraphicsObject, flags) == 8 && offsetof(GraphicsObject, refcount) == 12);
 
 struct Context;
+std::atomic<bool> graphics_capture_requested{false};
+std::atomic<UINT64> graphics_capture_draws{0};
+std::atomic<SIZE_T> graphics_capture_layout_bytes{0};
+void capture_frame_marker(struct Device*,UINT64);
 struct RecordedCommand;
 struct DeferredBuffer {
     Microsoft::WRL::ComPtr<IUnknown> original,version;
@@ -579,6 +586,8 @@ struct InputLayout : GraphicsObject {
     std::vector<std::string> semantics;
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
     std::vector<std::uint8_t> signature;
+    std::vector<std::uint8_t> capture_creation_code; // Opt-in replay must recreate validation from the actual creation shader.
+    ~InputLayout(){if(!capture_creation_code.empty())graphics_capture_layout_bytes.fetch_sub(capture_creation_code.size(),std::memory_order_relaxed);}
     UINT64 identity = [] {static std::atomic<UINT64> next{0};return ++next;}();
 };
 struct DepthState : GraphicsObject {
@@ -1043,7 +1052,7 @@ HRESULT STDMETHODCALLTYPE device_query(Device* self, REFIID riid, void** out) {
     }
     return query(self, riid, out, {iid_unknown, iid_graphics_unknown, iid_device, iid_device_x});
 }
-std::atomic<UINT64> graphics_calls{0},graphics_call_ticks{0},graphics_work_ticks{0};
+std::atomic<UINT64> graphics_calls{0},graphics_call_ticks{0},graphics_work_ticks{0},graphics_wait_ticks{0};
 std::atomic<UINT64> graphics_queued_calls{0},graphics_guarded_sync{0};
 std::atomic<UINT64> graphics_queued_lists{0},graphics_large_lists{0},graphics_complex_lists{0},graphics_large_commands{0};
 std::atomic<UINT64> queued_prepare_ticks{0},queued_constant_ticks{0},queued_buffer_ticks{0},queued_reserve_ticks{0};
@@ -1069,10 +1078,12 @@ template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_
         const bool measure=frame_timing() && !stream->on_worker();
         if(measure)++graphics_calls;
         OperationTiming caller(measure ? &graphics_call_ticks:nullptr);
-        return stream->invoke([&]() -> Result {
+        auto call=[&]() -> Result {
             OperationTiming worker(measure ? &graphics_work_ticks:nullptr);
             if(!preserve_batch)drain_title_gpu_batch();return std::forward<F>(operation)();
-        });
+        };
+        if(!measure)return stream->invoke(call);
+        auto result=stream->submit(call);OperationTiming waiting(&graphics_wait_ticks);return result.get();
     } catch(const std::bad_alloc&) {
     } catch(const std::system_error& error) {
         std::fprintf(stderr,"xone-era: graphics worker failed: %s\n",error.what());failure=E_FAIL;
@@ -1550,6 +1561,11 @@ HRESULT STDMETHODCALLTYPE device_create_input_layout(Device* self, const D3D12_I
         if (FAILED(hr)) return hr;
         const auto* data = static_cast<const std::uint8_t*>(blob->GetBufferPointer());
         layout->signature.assign(data, data + blob->GetBufferSize());
+        if(graphics_capture_requested.load(std::memory_order_relaxed)) {
+            const auto prior=graphics_capture_layout_bytes.fetch_add(shader.code.size(),std::memory_order_relaxed);
+            if(prior>(32u<<20) || shader.code.size()>(32u<<20)-prior)graphics_capture_layout_bytes.fetch_sub(shader.code.size(),std::memory_order_relaxed);
+            else try {layout->capture_creation_code=shader.code;}catch(...){graphics_capture_layout_bytes.fetch_sub(shader.code.size(),std::memory_order_relaxed);throw;}
+        }
         if (!out) return S_FALSE;
         layout->vtable = input_layout_vtable().data();
         layout->flags = self->legacy ? 1 : 0; layout->refcount = self->legacy ? 0 : 1; layout->device = self;
@@ -2114,7 +2130,7 @@ const std::array<const void*, vtable_slots>& buffer_vtable() {
     }();
     return table;
 }
-HRESULT create_buffer(Device* self, const LegacyBufferDesc* input, const D3D11_SUBRESOURCE_DATA* initial, void** out, void* placement=nullptr,bool private_input=false) {
+HRESULT create_buffer(Device* self, const LegacyBufferDesc* input, const D3D11_SUBRESOURCE_DATA* initial, void** out, void* placement=nullptr,bool private_input=false,bool captured_placement=false) {
     if (out) *out = nullptr;
     if (!self->legacy && !modern_display_abi_bound) return DXGI_ERROR_UNSUPPORTED;
     LegacyBufferDesc desc{};
@@ -2145,7 +2161,7 @@ HRESULT create_buffer(Device* self, const LegacyBufferDesc* input, const D3D11_S
                        d.ByteWidth % d.StructureByteStride)) return E_INVALIDARG;
     constexpr UINT supported_misc = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED | D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS | D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
     if ((!esram && desc.extension) ||
-        (placement && (!self->legacy || d.Usage>D3D11_USAGE_IMMUTABLE || d.ByteWidth>0x4000000 ||
+        (placement && !captured_placement && (!self->legacy || d.Usage>D3D11_USAGE_IMMUTABLE || d.ByteWidth>0x4000000 ||
             (d.BindFlags!=D3D11_BIND_CONSTANT_BUFFER && d.BindFlags!=D3D11_BIND_SHADER_RESOURCE) || esram ||
             reinterpret_cast<std::uintptr_t>(placement)>0x10000000000ull-d.ByteWidth)) ||
         (esram && (initial || d.Usage!=D3D11_USAGE_DEFAULT ||
@@ -2366,7 +2382,7 @@ HRESULT copy_linear_1d(void* opaque,bool into_tiled,void* linear,void* tiled,UIN
     std::memcpy(into_tiled ? image : linear,into_tiled ? linear : image,bytes);
     return S_OK;
 }
-HRESULT STDMETHODCALLTYPE device_create_texture1d(Device* self,const D3D11_TEXTURE1D_DESC* input,const D3D11_SUBRESOURCE_DATA* initial,void** out) {
+HRESULT create_texture1d(Device* self,const D3D11_TEXTURE1D_DESC* input,const D3D11_SUBRESOURCE_DATA* initial,void** out,void* placement=nullptr) {
     if(out)*out=nullptr;
     D3D11_TEXTURE1D_DESC d{};SIZE_T read=0;
     if(!input || !ReadProcessMemory(GetCurrentProcess(),input,&d,sizeof d,&read) || read!=sizeof d || !d.Width || !d.ArraySize)return E_INVALIDARG;
@@ -2410,9 +2426,9 @@ HRESULT STDMETHODCALLTYPE device_create_texture1d(Device* self,const D3D11_TEXTU
         const auto allocate=reinterpret_cast<AllocateBufferMemory>(resolve_kernelx({"kernelx.dll","XMemAlloc",0}));
         if(!allocate)return E_NOINTERFACE;
         texture->allocation_attributes=(buffer_graphics_attributes&~(31ull<<24))|(UINT64(std::countr_zero(layout.alignment))<<24);
-        texture->canonical=allocate(layout.bytes,texture->allocation_attributes);
+        texture->canonical=placement ? placement:allocate(layout.bytes,texture->allocation_attributes);
         if(!texture->canonical)return E_OUTOFMEMORY;
-        texture->allocation_owner=own_graphics_allocation(texture->canonical,texture->allocation_attributes);
+        if(!placement)texture->allocation_owner=own_graphics_allocation(texture->canonical,texture->allocation_attributes);
         if(initial) {hr=initialize_texture(self,layout,initial,texture->canonical);if(FAILED(hr))return hr;}
         hr=acquire_title_gpu_texture(texture->canonical,layout,self->d3d12,texture->gpu);
         if(FAILED(hr))return hr;
@@ -2421,6 +2437,9 @@ HRESULT STDMETHODCALLTYPE device_create_texture1d(Device* self,const D3D11_TEXTU
         retain_device(self);*out=texture.release();
         return S_OK;
     } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
+}
+HRESULT STDMETHODCALLTYPE device_create_texture1d(Device* self,const D3D11_TEXTURE1D_DESC* input,const D3D11_SUBRESOURCE_DATA* initial,void** out) {
+    return create_texture1d(self,input,initial,out);
 }
 HRESULT create_texture2d(Device* self, const LegacyTexture2DDesc* input,
         const D3D11_SUBRESOURCE_DATA* initial, void** out) {
@@ -3890,6 +3909,7 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
     // a fence or pointer to dereference. Publish it only after real retirement.
     // DXGIXGetFrameStatistics remains unsupported rather than inventing timing.
     if(hr==S_OK) self->completed_present_cookie=cookie;
+    if(hr==S_OK && graphics_capture_requested.load(std::memory_order_relaxed))capture_frame_marker(self->device,graphics_capture_draws.exchange(0));
     if(present_started)self->device->timing.present+=timing_tick()-present_started;
     if(hr==S_OK && frame_timing_level() && self->timing_samples<512) {
         const auto now=timing_tick();
@@ -3900,8 +3920,9 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
             const auto& t=self->device->timing;
             log_memory_pressure(self->device);
             std::fprintf(stderr,"xone-era: timing-executor replay=%.3f batch=%.3f retirement=%.3f ms (inclusive)\n",timing_ms(t.replay),timing_ms(t.batch),timing_ms(t.retirement));
-            std::fprintf(stderr,"xone-era: timing-stream calls=%llu producer=%.3f worker=%.3f ms (inclusive) queued=%llu guarded_sync=%llu lists=%llu large=%llu complex=%llu large_commands=%llu\n",graphics_calls.exchange(0),
+            std::fprintf(stderr,"xone-era: timing-stream calls=%llu producer=%.3f worker=%.3f future_get=%.3f ms (inclusive) queued=%llu guarded_sync=%llu lists=%llu large=%llu complex=%llu large_commands=%llu\n",graphics_calls.exchange(0),
                 timing_ms(LONGLONG(graphics_call_ticks.exchange(0))),timing_ms(LONGLONG(graphics_work_ticks.exchange(0))),
+                timing_ms(LONGLONG(graphics_wait_ticks.exchange(0))),
                 graphics_queued_calls.exchange(0),graphics_guarded_sync.exchange(0),graphics_queued_lists.exchange(0),
                 graphics_large_lists.exchange(0),graphics_complex_lists.exchange(0),graphics_large_commands.exchange(0));
             std::fprintf(stderr,"xone-era: timing-fast-bind packets=%llu aggregate_ms=%.3f\n",fast_binding_calls.exchange(0),timing_ms(LONGLONG(fast_binding_ticks.exchange(0))));
@@ -5800,6 +5821,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         retire_graphics_submissions(self->device,self->device->submissions.size()>=64);
     if(!self->deferred)reuse_graphics_commands(self);
     const bool measure=frame_timing() && !self->deferred;
+    if(!self->deferred && graphics_capture_requested.load(std::memory_order_relaxed))++graphics_capture_draws;
 
     if(measure && self->replaying)++self->device->timing.replay_draws;
     DrawTiming timing{measure ? &self->device->timing:nullptr,measure ? timing_tick():0};
@@ -7467,6 +7489,7 @@ void resolve_command_bindings(Context& state,const Context& inherited) {
     }
 }
 using CurrentVersions=std::unordered_map<Buffer*,Microsoft::WRL::ComPtr<IUnknown>>;
+HRESULT capture_command_list(Context*,CommandList*,const std::shared_ptr<Context>&,const std::shared_ptr<CurrentVersions>&);
 HRESULT execute_command_list(Context* self,CommandList* list,const Context& inherited,const CurrentVersions& versions);
 HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr<Context>& inherited,const std::shared_ptr<CurrentVersions>& versions) {
     if(!self->device->legacy || self->device->suspended)return S_FALSE;
@@ -7565,7 +7588,8 @@ void STDMETHODCALLTYPE context_execute_list(Context* self,CommandList* list,BOOL
         } catch(const std::bad_alloc&) {default_trap("command list submission",58);return;}
         if(graphics_worker(self->device))execute_command_list(self,list,*inherited,*versions);
         else {
-            const auto queued=queue_command_list(self,list,inherited,versions);
+            const auto recorded=graphics_capture_requested.load(std::memory_order_relaxed) ? capture_command_list(self,list,inherited,versions):S_FALSE;
+            const auto queued=recorded==S_FALSE ? queue_command_list(self,list,inherited,versions):recorded;
             if(FAILED(queued)) {std::fprintf(stderr,"xone-era: command list queue failed 0x%08lX\n",queued);default_trap("command list submission",58);}
             if(queued==S_FALSE) {
                 if(frame_timing() && self->device->legacy)++graphics_guarded_sync;
@@ -9423,6 +9447,8 @@ HRESULT create_xg_texture3d_layout(UINT width, UINT height, UINT depth, UINT mip
     if (bind_flags & ~(D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS)) return DXGI_ERROR_UNSUPPORTED;
     return create_xg_texture_layout_impl(width, height, depth, mips, 1, format, tile_mode, bind_flags, 1, out);
 }
+
+#include "era_graphics_capture.inc"
 
 void* resolve_d3d11x(const ImportRequest& request) {
     if (!same_library(request.library, "d3d11_x.dll")) return nullptr;

@@ -6,6 +6,9 @@
 #include <array>
 #include <span>
 #include <atomic>
+#include <vector>
+#include <cstdint>
+#include <string>
 
 namespace xboxone::era {
 // Publish tracked GPU writes before host-side CPU I/O; preserve CPU/GPU exclusion.
@@ -96,6 +99,17 @@ void release_title_gpu_allocation(void* address,UINT64 attributes,bool worker);
 void drain_title_gpu_allocation_callbacks();
 HRESULT set_title_gpu_batch_request(TitleGpuResource& resource,std::atomic<bool>* request,void(*notify)(void*)=nullptr,void* context=nullptr);
 struct TitleGpuQueuedAccess {TitleGpuResource* resource=nullptr;bool write=false;UINT first_mip=0;};
+// Opt-in capture: current canonical bytes and the actual DDR/ESRAM mappings, after retirement.
+// Region is an opaque identity; replay allocates fresh addresses and retains shared physical aliases.
+struct TitleGpuCaptureSpan {
+    UINT64 region=0,region_bytes=0,attributes=0,offset=0,mapping_offset=0,mapping_bytes=0;
+    UINT esram_page=UINT_MAX;
+    bool graphics=false,xmem=false,host_shadow=false;
+    std::vector<std::uint8_t> bytes;
+};
+HRESULT snapshot_title_gpu_capture(TitleGpuResource& resource,UINT first_mip,std::vector<TitleGpuCaptureSpan>& spans,SIZE_T byte_budget);
+HRESULT snapshot_title_gpu_capture_image(TitleGpuResource& resource,std::string& sha256,UINT64& bytes);
+void* allocate_title_gpu_capture_region(const TitleGpuCaptureSpan& region);
 enum class TitleGpuQueuedFallback { none, source_unavailable, cpu_owner, texture_coherence, allocator_callback,
     active_buffer, streaming, page_budget, worker_mismatch, tracking_busy, mixed_alias, count };
 // Reserve canonical pages before enqueue. owner retains the actual resource handles; releasing

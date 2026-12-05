@@ -1,0 +1,196 @@
+"""Compare ERA builds on one immutable capture; reject non-equivalent or noisy evidence.
+
+Captures contain title data and stay local. Replay times describe the recorded
+graphics stream, not gameplay FPS. No title executable is started by this tool.
+"""
+import argparse
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import statistics
+import subprocess
+import sys
+import threading
+import time
+
+
+def identity(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def active_builds():
+    if os.name != 'nt':
+        return []
+    result = subprocess.run(['tasklist', '/fo', 'csv', '/nh'], capture_output=True,
+                            timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode or len(result.stdout) > 4 * 1024 * 1024:
+        raise RuntimeError('cannot verify the build-free measurement window')
+    names = {'cmake.exe', 'ninja.exe', 'cl.exe', 'clang-cl.exe', 'clang++.exe',
+             'link.exe', 'lld-link.exe', 'msbuild.exe', 'rustc.exe', 'cargo.exe',
+             'gcc.exe', 'g++.exe', 'cc1.exe', 'cc1plus.exe'}
+    rows = csv.reader(result.stdout.decode(errors='replace').splitlines())
+    return [(row[0], row[1]) for row in rows if len(row) > 1 and row[0].lower() in names]
+
+
+def ratio_interval(pairs):
+    ratios = [candidate / baseline for baseline, candidate in pairs]
+    if not ratios or any(value <= 0 for value in ratios):
+        raise ValueError('invalid timing pairs')
+    rng = random.Random(360)
+    samples = sorted(statistics.median(rng.choices(ratios, k=len(ratios))) for _ in range(4000))
+    return statistics.median(ratios), samples[100], samples[3899]
+
+
+def checked_mean(report):
+    if report.get('scope') != 'era_command_stream' or report.get('equivalent') is not True or report.get('repeatable') is not True:
+        raise ValueError('replay did not verify image/memory equivalence and repeatability')
+    rows = report.get('passes', [])
+    # The second pass may compile the first restore/upload path after validation readback.
+    warm = [row['wall_ms'] for row in rows if row.get('pass', 0) >= 2]
+    if not warm or any(not isinstance(value, (int, float)) or not 0 < value < 120000 for value in warm):
+        raise ValueError('invalid warm replay measurements')
+    return statistics.mean(warm)
+
+
+def execute(executable, capture, modules, report, log, passes, warp):
+    builds = active_builds()
+    if builds:
+        raise RuntimeError(f'external build detected; measurement not started: {builds}')
+    args = [str(executable), 'replay', str(capture), '--system-modules', str(modules),
+            '--report', str(report), '--passes', str(passes)] + (['--warp'] if warp else [])
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    limited = threading.Event()
+    with log.open('xb') as destination:
+        process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=flags)
+
+        def drain():
+            total = 0
+            while block := process.stdout.read(16384):
+                destination.write(block[:max(0, 2 * 1024 * 1024 - total)])
+                total += len(block)
+                if total > 2 * 1024 * 1024:
+                    limited.set()
+
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
+        started = time.monotonic()
+        try:
+            while process.poll() is None:
+                if limited.is_set() or time.monotonic() - started > 125:
+                    raise RuntimeError('owned replay exceeded its log/duration limit')
+                builds = active_builds()
+                if builds:
+                    raise RuntimeError(f'external build contaminated measurement: {builds}')
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+            reader.join(timeout=5)
+            if reader.is_alive() or limited.is_set() or process.returncode:
+                raise RuntimeError(f'replay failed (exit {process.returncode}); see {log}')
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            reader.join(timeout=5)
+    data = json.loads(report.read_text(encoding='utf-8'))
+    checked_mean(data)
+    return data
+
+
+def self_test():
+    assert ratio_interval([(10, 5)] * 5) == (0.5, 0.5, 0.5)
+    assert ratio_interval([(10, 10)] * 5) == (1, 1, 1)
+    assert ratio_interval([(10, 20)] * 5) == (2, 2, 2)
+    good = dict(scope='era_command_stream', equivalent=True, repeatable=True,
+                passes=[{'pass': 0, 'wall_ms': 500}, {'pass': 1, 'wall_ms': 300}, {'pass': 2, 'wall_ms': 10}])
+    assert checked_mean(good) == 10
+    try:
+        checked_mean({**good, 'equivalent': False})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('non-equivalent replay was accepted')
+    print('ERA replay statistics and equivalence gates passed')
+
+
+def main():
+    if sys.argv[1:] == ['--self-test']:
+        self_test()
+        return 0
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('baseline', 'candidate', 'capture', 'system-modules', 'output'):
+        parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--rounds', type=int, default=5)
+    parser.add_argument('--passes', type=int, default=6)
+    parser.add_argument('--warp', action='store_true')
+    args = parser.parse_args()
+    if not 1 <= args.rounds <= 20 or not 3 <= args.passes <= 128:
+        parser.error('rounds must be 1..20 and passes 3..128 (first two are warmup)')
+    baseline, candidate, capture, modules, output = (p.resolve() for p in
+        (args.baseline, args.candidate, args.capture, args.system_modules, args.output))
+    if output.exists() or not output.parent.is_dir():
+        parser.error('output must be new and its parent must already exist')
+    work = output.with_name(output.stem + '.work')
+    hashes = dict(capture=identity(capture), baseline=identity(baseline), candidate=identity(candidate),
+                  combase=identity(modules / 'combase.dll'), xg=identity(modules / 'xg_x.dll'))
+    builds = active_builds()
+    if builds:
+        raise RuntimeError(f'external build detected; comparison not started: {builds}')
+    work.mkdir()
+    records, pairs = [], []
+    contract = None
+    for round_index in range(args.rounds):
+        pair = {}
+        arms = [('baseline', baseline), ('candidate', candidate)]
+        if round_index & 1:
+            arms.reverse()
+        for name, executable in arms:
+            report = work / f'{round_index}-{name}.json'
+            log = work / f'{round_index}-{name}.log'
+            data = execute(executable, capture, modules, report, log, args.passes, args.warp)
+            current = tuple(data.get(key) for key in ('capture_sha256', 'output_sha256', 'adapter_luid', 'commands', 'memory_checks', 'image_checks'))
+            if any(value is None for value in current) or (contract is not None and contract != current):
+                raise RuntimeError('A/B arms did not replay the same input/output/hardware contract')
+            contract = current
+            pair[name] = checked_mean(data)
+            records.append(dict(round=round_index, arm=name, report=data))
+            report.unlink()
+            log.unlink()
+        pairs.append((pair['baseline'], pair['candidate']))
+        print(f'round {round_index + 1}: baseline={pairs[-1][0]:.3f} candidate={pairs[-1][1]:.3f} ms', flush=True)
+    if hashes != dict(capture=identity(capture), baseline=identity(baseline), candidate=identity(candidate),
+                      combase=identity(modules / 'combase.dll'), xg=identity(modules / 'xg_x.dll')):
+        raise RuntimeError('an immutable input/runtime changed during measurement')
+    ratio, low, high = ratio_interval(pairs)
+    verdict = 'inconclusive'
+    if args.rounds >= 5 and hashes['baseline'] != hashes['candidate']:
+        if high < 1:
+            verdict = 'faster'
+        elif low > 1:
+            verdict = 'slower'
+    result = dict(scope='era_command_stream', hashes=hashes, equivalent=True, repeatable=True,
+                  same_runtime_control=hashes['baseline'] == hashes['candidate'], warmup_passes=2,
+                  paired_wall_ratio=ratio, confidence_95=[low, high], verdict=verdict, runs=records,
+                  limitation='Restored graphics-stream timing including native uploads. GPU queue span includes producer idle; not GPU busy time, gameplay FPS, audio or simulation certification.')
+    pending = output.with_name(output.name + '.pending')
+    with pending.open('x', encoding='utf-8') as stream:
+        json.dump(result, stream, indent=2)
+        stream.flush()
+        os.fsync(stream.fileno())
+    pending.rename(output)
+    work.rmdir()
+    print(f'{verdict}: candidate/baseline={ratio:.4f}, 95% [{low:.4f}, {high:.4f}]')
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+        print(f'ERA replay comparison refused: {error}', file=sys.stderr)
+        raise SystemExit(3)

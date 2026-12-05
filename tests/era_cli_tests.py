@@ -12,6 +12,17 @@ assert result.returncode == 0 and "title entry returned" in result.stderr, resul
 data = fixture.read_bytes()
 assert data.count(b"kernelx.dll\0") == 1
 with tempfile.TemporaryDirectory(prefix="xone-era-cli-") as scratch:
+    recording = pathlib.Path(scratch) / "invalid.capture"
+    report = pathlib.Path(scratch) / "replay.json"
+    recording.write_bytes(b"invalid capture")
+    for passes, code in (("0", 2), ("1", 2), ("129", 2), ("invalid", 2), ("2", 1)):
+        result = subprocess.run([launcher, "replay", recording, "--system-modules", scratch,
+                                 "--report", report, "--passes", passes], capture_output=True, text=True, timeout=5)
+        assert result.returncode == code and not report.exists(), result
+    result = subprocess.run([launcher, "run", fixture, "--capture-graphics", recording,
+                             "--timeout-ms", "2000"], capture_output=True, text=True, timeout=5)
+    assert result.returncode == 2 and recording.read_bytes() == b"invalid capture", result
+    assert "cannot configure graphics capture" in result.stderr and "title entry returned" not in result.stderr, result
     title = pathlib.Path(scratch) / "missing.exe"
     title.write_bytes(data.replace(b"kernelx.dll\0", b"missing.dll\0"))
     for command in ("check", "run"):

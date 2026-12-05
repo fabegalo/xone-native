@@ -10,6 +10,7 @@
 #include "era_audio.h"
 #include "era_session.h"
 #include "sha256.h"
+#include "era_graphics_capture.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -217,6 +218,7 @@ void on_exit() { (void)xboxone::era::close_connected_storage();report("xone-era:
 int usage() {
     std::cerr << "Usage: xone-era check <title.exe>\n"
                  "       xone-era run <title.exe> [--timeout-ms N | --no-deadline] [--storage DIR] [--warp] [--stop-on-missing | --stop-on-missing-imports] [--trace-graphics]\n"
+                 "       xone-era replay <capture> --system-modules DIR --report FILE [--passes 2..128] [--warp]\n"
                  "check maps the image and binds imports without calling the entry point.\n"
                  "run also executes the title natively in this process (default deadline 15000 ms).\n"
                  "--no-deadline: the supervising session owner (dashboard) ends the process instead.\n"
@@ -224,6 +226,9 @@ int usage() {
                  "--stop-on-missing-imports traps missing imports but returns real activation failures to the title.\n";
     std::cerr << "--warp selects the software GPU explicitly.\n"
                  "--trace-graphics enables bounded pixel hashing and graphics diagnostics (slower).\n";
+    std::cerr << "--capture-graphics FILE records one self-contained ERA command-stream segment (1 GiB maximum).\n"
+                 "--capture-after-draws N arms capture after a frame with at least N draws (default 4000).\n"
+                 "--capture-min-commands N selects the minimum command-list length (default 16).\n";
     return 2;
 }
 
@@ -233,10 +238,26 @@ int wmain(int argc, wchar_t** argv) {
     std::setvbuf(stdout,nullptr,_IONBF,0); // The supervisor's live console must see output before process exit.
     if (argc < 3) return usage();
     const std::wstring command = argv[1];
+    if(command==L"replay") {
+        std::wstring modules,report;UINT passes=6;bool warp=false;
+        for(int i=3;i<argc;++i) {
+            const std::wstring option=argv[i];
+            if(option==L"--system-modules" && i+1<argc)modules=argv[++i];
+            else if(option==L"--report" && i+1<argc)report=argv[++i];
+            else if(option==L"--passes" && i+1<argc) {wchar_t* end=nullptr;const auto value=std::wcstoul(argv[++i],&end,10);if(!end || *end || value<2 || value>128)return usage();passes=UINT(value);}
+            else if(option==L"--warp")warp=true;else return usage();
+        }
+        if(modules.empty() || report.empty())return usage();
+        HANDLE dog=CreateThread(nullptr,0,watchdog,reinterpret_cast<void*>(std::uintptr_t(120000)),0,nullptr);
+        if(!dog){std::cerr<<"cannot start replay watchdog\n";return 1;}CloseHandle(dog);
+        const auto result=xboxone::era::replay_graphics_capture(argv[2],modules,passes,warp,report);
+        return SUCCEEDED(result) ? 0:1;
+    }
     const bool run = command == L"run";
     if (!run && (command != L"check" || argc != 3)) return usage();
     DWORD timeout = 15000;
     std::wstring storage;
+    std::wstring graphics_capture;UINT capture_draws=4000,capture_commands=16;
     bool stop_on_missing = false;
     bool stop_on_activation = false;
     bool warp = false;
@@ -252,6 +273,11 @@ int wmain(int argc, wchar_t** argv) {
         else if (option == L"--warp") warp = true;
         else if (option == L"--trace-graphics") trace_graphics = true;
         else if (option == L"--no-deadline") deadline = false;
+        else if (option == L"--capture-graphics" && i+1<argc)graphics_capture=std::filesystem::absolute(argv[++i]).wstring();
+        else if ((option == L"--capture-after-draws" || option == L"--capture-min-commands") && i+1<argc) {
+            wchar_t* end=nullptr;const auto value=std::wcstoul(argv[++i],&end,10);if(!end || *end || value>65536)return usage();
+            if(option==L"--capture-after-draws")capture_draws=UINT(value);else {if(!value)return usage();capture_commands=UINT(value);}
+        }
         else if (option == L"--session-window" && i + 1 < argc) {
             wchar_t* end = nullptr;
             const auto value = std::wcstoull(argv[++i], &end, 10);
@@ -317,7 +343,13 @@ int wmain(int argc, wchar_t** argv) {
     if(FAILED(storage_status)){std::cerr<<"cannot initialize title storage: HRESULT 0x"<<std::hex<<static_cast<UINT>(storage_status)<<'\n';return 1;}
     xboxone::detail::Sha256 title_hash;title_hash.update(file);
     const auto selected=title.filename().u8string();
-    xboxone::era::set_title_package_root(title.parent_path().wstring(),std::string(selected.begin(),selected.end()),title_hash.finish());
+    const auto title_identity=title_hash.finish();
+    xboxone::era::set_title_package_root(title.parent_path().wstring(),std::string(selected.begin(),selected.end()),title_identity);
+    if(!graphics_capture.empty()) {
+        const auto configured=xboxone::era::configure_graphics_capture(graphics_capture,capture_draws,capture_commands,title_identity,
+            (title.parent_path().parent_path()/L"EmbeddedXvd/Windows/System32/combase.dll").wstring());
+        if(FAILED(configured)){std::cerr<<"cannot configure graphics capture: HRESULT 0x"<<std::hex<<UINT(configured)<<'\n';return 2;}
+    }
     xboxone::era::set_stop_on_missing_activation(stop_on_activation);
     xboxone::era::set_graphics_diagnostics(trace_graphics, warp);
     xboxone::era::set_audio_diagnostics(stop_on_missing || warp);

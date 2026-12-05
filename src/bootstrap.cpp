@@ -126,7 +126,8 @@ bool system32_symbol(const std::string& library, const std::string& symbol) {
 bool native_adapter_contract(std::string_view version,std::string_view library,std::string_view symbol) {
     return version=="alpha-8422" && fold(std::string(library))=="ntdll.dll" &&
         (symbol=="NtAlpcCreatePort" || symbol=="NtAlpcCreatePortSection" ||
-         symbol=="NtAlpcDeletePortSection" || symbol=="NtAlpcDisconnectPort");
+         symbol=="NtAlpcDeletePortSection" || symbol=="NtAlpcDisconnectPort" ||
+         symbol=="NtAlpcCreateSectionView" || symbol=="NtAlpcDeleteSectionView");
 }
 
 #ifdef _WIN32

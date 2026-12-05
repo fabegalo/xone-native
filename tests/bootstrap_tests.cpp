@@ -3,6 +3,7 @@
 #include "xboxone_native/inventory.h"
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -212,12 +213,16 @@ void structural() {
         using CreatePort=LONG(NTAPI*)(HANDLE*,void*,void*);
         using CreateSection=LONG(NTAPI*)(HANDLE,ULONG,HANDLE,SIZE_T,HANDLE*,SIZE_T*);
         using DeleteSection=LONG(NTAPI*)(HANDLE,ULONG,HANDLE);
+        using CreateView=LONG(NTAPI*)(HANDLE,ULONG,void*);
+        using DeleteView=LONG(NTAPI*)(HANDLE,ULONG,void*);
         using Disconnect=LONG(NTAPI*)(HANDLE,ULONG);
         const auto create=reinterpret_cast<CreatePort>(GetProcAddress(nt,"NtAlpcCreatePort"));
         const auto adapted=reinterpret_cast<CreatePort>(resolve_native_adapter("alpha-8422","ntdll.dll","NtAlpcCreatePort"));
         const auto section=reinterpret_cast<CreateSection>(GetProcAddress(nt,"NtAlpcCreatePortSection"));
         const auto remove=reinterpret_cast<DeleteSection>(GetProcAddress(nt,"NtAlpcDeletePortSection"));
         const auto disconnect=reinterpret_cast<Disconnect>(GetProcAddress(nt,"NtAlpcDisconnectPort"));
+        const auto create_view=reinterpret_cast<CreateView>(resolve_native_adapter("alpha-8422","ntdll.dll","NtAlpcCreateSectionView"));
+        const auto delete_view=reinterpret_cast<DeleteView>(resolve_native_adapter("alpha-8422","ntdll.dll","NtAlpcDeleteSectionView"));
         check(create && adapted && section && remove && disconnect,"host ALPC lifetime fixture and versioned adapter available");
         check(!resolve_native_adapter("alpha-8421","ntdll.dll","NtAlpcCreatePort") &&
               !resolve_native_adapter("alpha-8422","kernel32.dll","NtAlpcCreatePort") &&
@@ -265,30 +270,64 @@ void structural() {
                     check(create(&direct,nullptr,current)==0 && direct,"host ALPC accepts the extended 72-byte layout with the same scalar fields");
                     if(direct)check(CloseHandle(direct)!=FALSE,"close native control port");
                 }
-                check(VirtualFree(pages,0,MEM_RELEASE)!=FALSE,"release ALPC ABI guard fixture");
             }
             if(port) {
                 struct Outputs { SIZE_T before=0x11223344; HANDLE section=nullptr; SIZE_T bytes=0,after=0x55667788; } out;
                 const LONG status=section(port,0x40000,nullptr,4096,&out.section,&out.bytes);
                 check(status==0 && out.section && out.bytes>=4096,"native ALPC section returns handle and SIZE_T capacity");
                 check(out.before==0x11223344 && out.after==0x55667788,"ALPC native output widths preserve guards");
-                if(status==0)check(remove(port,0,out.section)==0,"delete owned ALPC section through native ABI");
+                if(status==0) {
+                    check(create_view && delete_view,"native ALPC section view contracts available");
+                    if(pages && create_view && delete_view) {
+                        // Alpha RPC 1a210 uses Flags +0, Section +8, Base +16 and SIZE_T +24.
+                        std::vector<unsigned char> view(32);
+                        put(view,8,reinterpret_cast<UINT_PTR>(out.section),8);put(view,24,4096,8);
+                        auto* guarded=pages+info.dwPageSize-view.size();
+                        std::fill_n(guarded-16,16,0x84);std::copy(view.begin(),view.end(),guarded);
+                        const auto mapped=create_view(port,0,guarded);
+                        check(mapped==0,"ALPC creates a real view from the exact guarded 32-byte Alpha layout");
+                        check(std::all_of(guarded-16,guarded,[](unsigned char b){return b==0x84;}),"ALPC view output preserves its lower guard");
+                        if(mapped==0) {
+                            void* base=nullptr;SIZE_T bytes=0;
+                            std::memcpy(&base,guarded+16,sizeof(base));std::memcpy(&bytes,guarded+24,sizeof(bytes));
+                            check(base && bytes>=4096,"ALPC returns pointer and SIZE_T view outputs at Alpha offsets");
+                            if(base && bytes>=4096) {
+                                auto* data=static_cast<unsigned char*>(base);
+                                for(SIZE_T i=0;i<4096;++i)data[i]=static_cast<unsigned char>(i*37);
+                                bool matches=true;
+                                for(SIZE_T i=0;i<4096;++i)matches&=data[i]==static_cast<unsigned char>(i*37);
+                                check(matches,"ALPC view stores real shared section bytes");
+                            }
+                            check(delete_view(port,0,base)==0,"delete owned ALPC view through native ABI");
+                            MEMORY_BASIC_INFORMATION memory{};
+                            check(VirtualQuery(base,&memory,sizeof(memory))==sizeof(memory) && memory.State!=MEM_COMMIT,
+                                  "ALPC deletion releases the native mapping");
+                            check(delete_view(port,0,base)<0,"ALPC repeated view deletion preserves native failure");
+                        }
+                        std::copy(view.begin(),view.end(),guarded);
+                        check(create_view(nullptr,0,guarded)==static_cast<LONG>(0xc0000008u) && std::equal(view.begin(),view.end(),guarded),
+                              "ALPC view creation preserves invalid-handle status and untouched outputs");
+                    }
+                    check(remove(port,0,out.section)==0,"delete owned ALPC section through native ABI");
+                }
                 check(disconnect(port,0)==0,"disconnect owned ALPC port through native ABI");
                 check(CloseHandle(port)!=FALSE,"close owned ALPC port");
             }
+            if(pages)check(VirtualFree(pages,0,MEM_RELEASE)!=FALSE,"release ALPC ABI guard fixture");
             check(disconnect(nullptr,0)==static_cast<LONG>(0xc0000008u),"ALPC adapter preserves invalid-handle NTSTATUS");
         }
 #endif
         write(path,bytes);
     }
-    {
+    for(const std::string symbol:{"NtAlpcCreatePort","NtAlpcCreateSectionView","NtAlpcDeleteSectionView"}) {
         auto contract=bytes;std::fill(contract.begin()+0x280,contract.begin()+0x2e0,0);
-        const std::string library="ntdll.dll",symbol="NtAlpcCreatePort";
+        const std::string library="ntdll.dll";
         std::copy(library.begin(),library.end(),contract.begin()+0x280);
         std::copy(symbol.begin(),symbol.end(),contract.begin()+0x2a2);write(path,contract);
         auto audited=profile(path);audited.version=audited.artifacts[0].version="alpha-8422";
         audited.desktop_gui_audit="Owned Alpha ABI adapter fixture; no original execution";
-        audited.imports[0]={"entry",library,"adapter:alpha-8422","explicit Alpha 64-byte to native 72-byte ALPC adapter"};
+        audited.imports[0]={"entry",library,"adapter:alpha-8422","explicit version-verified Alpha ALPC adapter"};
+        auto host=audited;host.imports[0].provider="host:system32";reject(host,"host_contract_unaudited");
         Session adapter;
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
         check(adapter.prepare(audited) && adapter.report().dependencies.size()==1 &&

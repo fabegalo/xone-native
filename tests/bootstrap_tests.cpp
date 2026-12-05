@@ -259,6 +259,55 @@ void structural() {
 #endif
         write(path,bytes);
     }
+    {
+        const std::pair<const char*,const char*> imports[]{
+            {"api-ms-win-core-errorhandling-l1-1-1.dll","GetLastError"},
+            {"api-ms-win-core-handle-l1-1-0.dll","CloseHandle"},
+            {"api-ms-win-core-processthreads-l1-1-1.dll","CreateThread"},
+            {"api-ms-win-core-synch-l1-2-0.dll","CreateEventW"},
+            {"api-ms-win-core-synch-l1-2-0.dll","SetEvent"},
+            {"api-ms-win-core-synch-l1-2-0.dll","WaitForSingleObject"}};
+        for(const auto& [library,symbol]:imports) {
+            auto contract=bytes;std::fill(contract.begin()+0x280,contract.begin()+0x330,0);
+            put(contract,0x260,0x20d0,8);
+            std::copy_n(library,std::char_traits<char>::length(library),contract.begin()+0x280);
+            std::copy_n(symbol,std::char_traits<char>::length(symbol),contract.begin()+0x2d2);write(path,contract);
+            auto audited=profile(path);audited.desktop_gui_audit="Alpha native Win32 startup ABI; preparation only";
+            audited.imports[0]={"entry",library,"host:system32","documented AMD64 Win32 thread/event/handle contract"};
+            Session startup;
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+            check(startup.prepare(audited),std::string("explicit Win32 startup import prepares: ")+symbol);
+            check(!startup.run() && has(startup,"gui_execution_environment_required") && !startup.report().process_id,
+                  "startup API preparation preserves the original GUI execution gate");
+#else
+            check(!startup.prepare(audited) && has(startup,"native_backend_unavailable"),"startup provider requires native Windows AMD64");
+#endif
+            audited.imports.clear();reject(audited,"api_set_mapping_missing");
+            audited.imports.push_back({"entry",library,"host:system32","ordinal is not audited"});
+            put(contract,0x260,0x8000000000000001ULL,8);write(path,contract);
+            audited.artifacts[0].sha256=audited.source_sha256=hash(path);reject(audited,"host_contract_unaudited");
+        }
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+        SetLastError(0x8422);check(GetLastError()==0x8422,"Win32 startup error value is preserved");
+        HANDLE ready=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        check(ready && WaitForSingleObject(ready,0)==WAIT_TIMEOUT,"owned manual-reset event starts unsignaled");
+        if(ready) {
+            DWORD id=0;
+            HANDLE thread=CreateThread(nullptr,0,[](void* event)->DWORD {return SetEvent(event) ? 0x8422:GetLastError();},ready,0,&id);
+            check(thread && id,"documented thread ABI accepts the owned callback and event handle");
+            if(thread) {
+                check(WaitForSingleObject(ready,5000)==WAIT_OBJECT_0,"owned startup thread signals its event");
+                const auto waited=WaitForSingleObject(thread,5000);
+                check(waited==WAIT_OBJECT_0,"owned startup thread retires before handle release");
+                if(waited!=WAIT_OBJECT_0)RaiseFailFastException(nullptr,nullptr,0);
+                DWORD code=0;check(GetExitCodeThread(thread,&code) && code==0x8422,"thread return DWORD survives the native ABI");
+                check(CloseHandle(thread)!=FALSE,"owned thread handle closes");
+            }
+            check(CloseHandle(ready)!=FALSE,"owned event handle closes");
+        }
+#endif
+        write(path,bytes);
+    }
     p.artifacts[0].version = "other-version"; reject(p, "version_mismatch");
     p = base; p.artifacts[0].sha256 = std::string(64, '0'); reject(p, "hash_mismatch");
     p = base; p.artifacts[0].provenance.clear(); reject(p, "missing_provenance");

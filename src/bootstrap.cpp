@@ -87,12 +87,13 @@ bool system32_contract(const std::string& library, const std::string& symbol) {
     static const std::map<std::string, std::set<std::string>> contracts{
         // Alpha RPC 1a1b5/c9826/57075: scalar AMD64 ALPC section/lifetime ABI, not guest syscall IDs.
         {"ntdll.dll", {"NtAlpcCreatePortSection", "NtAlpcDeletePortSection", "NtAlpcDisconnectPort"}},
-        {"api-ms-win-core-errorhandling-l1-1-1.dll", {"RaiseException", "SetUnhandledExceptionFilter", "UnhandledExceptionFilter"}},
+        {"api-ms-win-core-errorhandling-l1-1-1.dll", {"GetLastError", "RaiseException", "SetUnhandledExceptionFilter", "UnhandledExceptionFilter"}},
+        {"api-ms-win-core-handle-l1-1-0.dll", {"CloseHandle"}},
         {"api-ms-win-core-libraryloader-l1-1-1.dll", {"GetModuleHandleW"}},
-        {"api-ms-win-core-processthreads-l1-1-1.dll", {"GetCurrentProcess", "GetCurrentProcessId", "GetCurrentThreadId", "TerminateProcess"}},
+        {"api-ms-win-core-processthreads-l1-1-1.dll", {"CreateThread", "GetCurrentProcess", "GetCurrentProcessId", "GetCurrentThreadId", "TerminateProcess"}},
         {"api-ms-win-core-profile-l1-1-0.dll", {"QueryPerformanceCounter"}},
         {"api-ms-win-core-rtlsupport-l1-2-0.dll", {"RtlCaptureContext", "RtlLookupFunctionEntry", "RtlVirtualUnwind"}},
-        {"api-ms-win-core-synch-l1-2-0.dll", {"Sleep"}},
+        {"api-ms-win-core-synch-l1-2-0.dll", {"CreateEventW", "SetEvent", "Sleep", "WaitForSingleObject"}},
         {"api-ms-win-core-sysinfo-l1-2-0.dll", {"GetSystemTimeAsFileTime", "GetTickCount"}},
         {"api-ms-win-core-winrt-l1-1-0.dll", {"RoActivateInstance", "RoInitialize", "RoUninitialize"}},
         {"api-ms-win-core-winrt-string-l1-1-0.dll", {"WindowsCreateStringReference", "WindowsCreateString", "WindowsDeleteString",

@@ -8203,6 +8203,10 @@ int main(int argc, char** argv) {
                 "Gamepad statics use the same host-backed controller registry");
             if (pads) pads->Release();
             stop_title_input();
+            for(UINT cycle=0;cycle<4;++cycle) {
+                check(start_title_input()==S_OK,"input callback registration restarts after complete session teardown");
+                stop_title_input();
+            }
             set_title_storage_root(previous_input_root);
             std::filesystem::remove_all(input_root);
         }

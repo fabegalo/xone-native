@@ -110,7 +110,7 @@ struct GameInputHost {
     }
     void stop_callbacks() {
         if(api && callback) {
-            api->StopCallback(callback);
+            // Unregister also stops dispatch; the legacy runtime can fail retirement after StopCallback.
             if(!api->UnregisterCallback(callback,5000000)) {
                 std::fputs("xone-era: GameInput callback did not retire before teardown\n",stderr);
                 RaiseFailFastException(nullptr,nullptr,0);

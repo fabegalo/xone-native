@@ -3890,7 +3890,7 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
     // DXGIXGetFrameStatistics remains unsupported rather than inventing timing.
     if(hr==S_OK) self->completed_present_cookie=cookie;
     if(present_started)self->device->timing.present+=timing_tick()-present_started;
-    if(hr==S_OK && frame_timing_level() && self->timing_samples<128) {
+    if(hr==S_OK && frame_timing_level() && self->timing_samples<512) {
         const auto now=timing_tick();
         if(self->timing_tick && (value%(value<=1800 ? 30 : 300)==0 || timing_ms(now-self->timing_tick)>=5000)) {
             std::fprintf(stderr,"xone-era: timing frame=%llu fps=%.2f interval=%u\n",value,
@@ -5534,7 +5534,7 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
         for(auto& entry:access)if(entry.resource==resource) {entry.write|=write;return;}
         access.push_back({resource,write});
     };
-    bool eligible=true;
+    bool eligible=true,streaming=false;
     const auto buffer=[&](Buffer* source,bool write=false) {
         if(!source)return;
         add(&source->gpu,write);
@@ -5548,7 +5548,10 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
     const auto view=[&](BufferView* binding,bool write) {
         if(!binding)return;
         if(binding->resource->vtable==buffer_vtable().data())buffer(static_cast<Buffer*>(binding->resource),write);
-        else if(binding->resource->vtable==texture_vtable().data())add(&static_cast<Texture*>(binding->resource)->gpu,write);
+        else if(binding->resource->vtable==texture_vtable().data()) {
+            auto* texture=static_cast<Texture*>(binding->resource);
+            streaming|=texture->layout.streaming;add(&texture->gpu,write);
+        }
         if(binding->metadata_texture)add(&binding->metadata_texture->gpu,false);
         if(binding->counter_buffer)buffer(binding->counter_buffer,write);
     };
@@ -5581,6 +5584,11 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
         if(srvs>state->shader_resources[5].size() || uavs>state->compute_uavs.size())return synchronous(queued_layout_sync);
         for(UINT i=0;i<srvs;++i)view(state->shader_resources[5][i],false);
         for(UINT i=0;i<uavs;++i)view(state->compute_uavs[i],true);
+    }
+    // The registry always refuses streaming reservations; avoid snapshots that would be discarded.
+    if(streaming) {
+        if(frame_timing())++queued_reserve_fallbacks[SIZE_T(TitleGpuQueuedFallback::streaming)];
+        return S_FALSE;
     }
     return eligible ? S_OK:synchronous(queued_budget_sync);
 }

@@ -3231,6 +3231,19 @@ int main(int argc, char** argv) {
                                         using ArraySrv=HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**);
                                         void* texture=nullptr;void* selected=nullptr;void* writer=nullptr;
                                         if(reinterpret_cast<ArrayCreate>(vt(device)[5])(device,&desc,initial.data(),&texture)!=S_OK || !texture)return 1;
+                                        void* streamed_base=nullptr;
+                                        if(faces==1) {
+                                            TitleTextureLayout streamed;
+                                            if(create_xg_texture_layout(8,8,2,1,desc.standard.Format,1,streamed,D3D11_BIND_SHADER_RESOURCE)!=S_OK)return 1;
+                                            streamed_base=allocate(streamed.bytes,attributes);if(!streamed_base)return 1;
+                                            for(UINT mip=0;mip<2;++mip)if(streamed.copy(streamed.context.get(),true,source[mip].data(),streamed_base,mip,
+                                                initial[mip].SysMemPitch,initial[mip].SysMemSlicePitch,nullptr)!=S_OK)return 1;
+                                            reinterpret_cast<Count>(vt(texture)[2])(texture);texture=nullptr;
+                                            using Place=HRESULT(STDMETHODCALLTYPE*)(void*,const ArrayDesc*,UINT,UINT,void*,void**);
+                                            check(reinterpret_cast<Place>(vt(device)[64])(device,&desc,1,0,streamed_base,&texture)==S_OK && texture,
+                                                "streaming draw fixture uses a placed two-mip SRV with the synchronous reservation fallback");
+                                            if(!texture)return 1;
+                                        }
                                         D3D11_SHADER_RESOURCE_VIEW_DESC range{};range.Format=desc.standard.Format;range.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
                                         const UINT first_face=faces==1 ? 0:1,selected_faces=faces==1 ? 1:2;
                                         range.Texture2DArray={1,1,first_face,selected_faces};
@@ -3264,6 +3277,7 @@ int main(int argc, char** argv) {
                                         resources(context,0,1,&none);
                                         std::memcpy(static_cast<char*>(context)+0x188,&shaders[2],sizeof(void*));draw(context,3,0);
                                         for(auto* object:{writer,selected,texture})reinterpret_cast<Count>(vt(object)[2])(object);
+                                        if(streamed_base)free_memory(streamed_base,attributes);
                                     }
                                     for(const UINT samples:{2u,4u,8u}) {
                                         // Rasterize, then resolve/read with original XG: clears alone cannot catch a PSO sample-pattern mismatch.

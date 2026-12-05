@@ -1105,12 +1105,17 @@ int main(int argc, char** argv) {
             original[i]=resources[i].resource;
         }
         for(auto& resource:resources)if(release_title_gpu_resource(resource,fence.Get(),fence->GetCompletedValue())!=S_OK)return 1;
-        SIZE_T reused=0;
+        SIZE_T reused=0;bool newest_first=true;
+        const auto reuse_started=std::chrono::steady_clock::now();
         for(SIZE_T i=0;i<count;++i) {
             if(acquire_title_gpu_buffer(canonical+i*128,128,device.Get(),resources[i],D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+            if(i<capacity)newest_first&=resources[i].resource==original[i ? capacity-1-i : count-1].Get();
             reused+=std::any_of(original.begin(),original.end(),[&](const auto& previous){return previous.Get()==resources[i].resource;});
         }
+        std::cerr << "native buffer pool: " << count << " acquisitions, "
+                  << std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-reuse_started).count() << " ms\n";
         check(reused==capacity,"the 64-MiB native buffer cache charges committed allocation bytes instead of tiny logical widths");
+        check(newest_first,"equal-size native buffers are reused in most-recently-retired order");
         for(auto& resource:resources)if(release_title_gpu_resource(resource,fence.Get(),fence->GetCompletedValue())!=S_OK)return 1;
         original.clear();forget_title_gpu_pools(device.Get());release(canonical,attributes);
     }

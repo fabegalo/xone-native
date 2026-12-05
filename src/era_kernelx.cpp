@@ -1427,16 +1427,24 @@ void forget_title_gpu_pools(ID3D12Device* device) {
 }
 // Returns a retired buffer whose last queued use has completed on this device, or null.
 Microsoft::WRL::ComPtr<ID3D12Resource> take_pooled(auto& pool,UINT64& pool_bytes,const auto& key,ID3D12Device* device) {
-    auto ready=pool.end(); // Most recently retired wins: equal keys keep insertion order.
-    for(auto [at,end]=pool.equal_range(key);at!=end;) {
+    // Equal keys retain insertion order; stop at the newest completed candidate.
+    auto [first,end]=pool.equal_range(key);
+    while(first!=end) {
+        const auto at=std::prev(end);
         Microsoft::WRL::ComPtr<ID3D12Device> owner;at->second.resource->GetDevice(IID_PPV_ARGS(&owner));
         const auto done=owner.Get()!=device ? UINT64_MAX : at->second.fence ? at->second.fence->GetCompletedValue() : UINT64(0);
-        if(done==UINT64_MAX){pool_bytes-=pooled_buffer_bytes(at->second.resource.Get());at=pool.erase(at);continue;} // Removed or foreign device.
-        if(!at->second.fence || done>=at->second.value)ready=at;
-        ++at;
+        if(done==UINT64_MAX) { // Removed or foreign device.
+            pool_bytes-=pooled_buffer_bytes(at->second.resource.Get());
+            if(at==first){pool.erase(at);break;}
+            end=pool.erase(at);continue;
+        }
+        if(!at->second.fence || done>=at->second.value) {
+            pool_bytes-=pooled_buffer_bytes(at->second.resource.Get());
+            auto resource=std::move(at->second.resource);pool.erase(at);return resource;
+        }
+        end=at;
     }
-    if(ready==pool.end())return nullptr;
-    pool_bytes-=pooled_buffer_bytes(ready->second.resource.Get());auto resource=std::move(ready->second.resource);pool.erase(ready);return resource;
+    return nullptr;
 }
 static HRESULT ensure_native_buffer(GpuWindow& window,ID3D12Device* device,SIZE_T size) {
     if(window.resource)return S_OK;

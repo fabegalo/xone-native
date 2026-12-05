@@ -1041,6 +1041,7 @@ std::atomic<UINT64> graphics_queued_calls{0},graphics_guarded_sync{0};
 std::atomic<UINT64> graphics_queued_lists{0},graphics_large_lists{0},graphics_complex_lists{0},graphics_large_commands{0};
 std::atomic<UINT64> queued_prepare_ticks{0},queued_constant_ticks{0},queued_buffer_ticks{0},queued_reserve_ticks{0};
 std::atomic<UINT64> queued_prepare_sync{0},queued_buffer_sync{0},queued_reserve_sync{0},queued_buffer_copies{0},queued_buffer_bytes{0};
+std::atomic<UINT64> queued_budget_sync{0},queued_writable_sync{0},queued_layout_sync{0},queued_alias_sync{0},queued_busy_sync{0};
 template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_batch=false) -> std::invoke_result_t<F> {
     using Result=std::invoke_result_t<F>;
     HRESULT failure=E_OUTOFMEMORY;
@@ -3899,6 +3900,8 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
                 timing_ms(LONGLONG(queued_prepare_ticks.exchange(0))),timing_ms(LONGLONG(queued_constant_ticks.exchange(0))),
                 timing_ms(LONGLONG(queued_buffer_ticks.exchange(0))),timing_ms(LONGLONG(queued_reserve_ticks.exchange(0))),
                 queued_buffer_copies.exchange(0),queued_buffer_bytes.exchange(0),queued_prepare_sync.exchange(0),queued_buffer_sync.exchange(0),queued_reserve_sync.exchange(0));
+            std::fprintf(stderr,"xone-era: timing-queued-fallback budget=%llu writable_buffer=%llu layout=%llu buffer_alias=%llu buffer_busy=%llu\n",
+                queued_budget_sync.exchange(0),queued_writable_sync.exchange(0),queued_layout_sync.exchange(0),queued_alias_sync.exchange(0),queued_busy_sync.exchange(0));
             std::fprintf(stderr,"xone-era: timing-dma ordered_ops=%llu cpu_drains=%llu\n",dma_ordered_ops.exchange(0),dma_cpu_drains.exchange(0));
             std::fprintf(stderr,"xone-era: timing-release lists=%.3f buffers=%.3f cached_states=%.3f ms (inclusive)\n",timing_ms(LONGLONG(list_release_ticks.exchange(0))),timing_ms(LONGLONG(buffer_release_ticks.exchange(0))),timing_ms(LONGLONG(cached_release_ticks.exchange(0))));
             std::fprintf(stderr,"xone-era: timing-memory dirty_handler=%llu/%.3f gpu_handler=%llu/%.3f flush=%llu/%.3f cpu_access=%llu/%.3f calls/ms\n",tmp_batch_request(22),double(tmp_batch_request(23))/1e6,tmp_batch_request(24),double(tmp_batch_request(25))/1e6,tmp_batch_request(26),double(tmp_batch_request(27))/1e6,tmp_batch_request(28),double(tmp_batch_request(29))/1e6);
@@ -5480,30 +5483,31 @@ UINT vertex_input_slots(const Context* state) {
 HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buffer* indirect,std::vector<TitleGpuQueuedAccess>& access,
                              std::vector<QueuedConstant>& constants,std::vector<Buffer*>& buffers,SIZE_T& bytes) {
     OperationTiming timing(frame_timing() ? &queued_prepare_ticks:nullptr);
-    if(bytes>queued_graphics_packet_bytes)return S_FALSE;
+    const auto synchronous=[](std::atomic<UINT64>& reason) {if(frame_timing())++reason;return S_FALSE;};
+    if(bytes>queued_graphics_packet_bytes)return synchronous(queued_budget_sync);
     state->immediate_snapshot=true;
     const UINT vertex_slots=preserve_batch ? vertex_input_slots(state):0;
     for(UINT32 slots=vertex_slots&state->vb_bound_mask;slots;slots&=slots-1) {
-        const auto i=std::countr_zero(slots);if(state->vertex_offsets[i]>state->vertex_buffers[i]->desc.standard.ByteWidth)return S_FALSE;
+        const auto i=std::countr_zero(slots);if(state->vertex_offsets[i]>state->vertex_buffers[i]->desc.standard.ByteWidth)return synchronous(queued_layout_sync);
     }
     std::array<UINT16,6> constant_slots{};
     if(preserve_batch) {
         for(UINT stage=0;stage<3;++stage)if(auto* shader=state->shaders[stage])for(UINT slot:shader->precomputed_tables[0].slots) {
-            if(slot>=state->constants[stage].size())return S_FALSE;
+            if(slot>=state->constants[stage].size())return synchronous(queued_layout_sync);
             constant_slots[stage]|=UINT16(1u<<slot);
         }
     } else if(state->compute_shader) {
         UINT count=0;
         for(const auto& binding:state->compute_shader->bindings)if(binding.Type==D3D_SIT_CBUFFER)
             count=(std::max)(count,binding.BindPoint+binding.BindCount);
-        if(count>state->constants[3].size())return S_FALSE;
+        if(count>state->constants[3].size())return synchronous(queued_layout_sync);
         constant_slots[3]=UINT16((1u<<count)-1);
     }
     for(UINT stage=0;stage<state->constants.size();++stage)for(UINT16 mask=constant_slots[stage];mask;mask&=mask-1)if(auto* buffer=state->constants[stage][std::countr_zero(mask)]) {
         const auto range=state->constant_ranges[stage][std::countr_zero(mask)];
         const UINT64 first=UINT64(range.first)*16,width=buffer->desc.standard.ByteWidth;
         if(first<width)bytes+=((std::min)(width-first,range.count ? UINT64(range.count)*16:UINT64(65536))+255)&~SIZE_T(255);
-        if(bytes>queued_graphics_packet_bytes)return S_FALSE;
+        if(bytes>queued_graphics_packet_bytes)return synchronous(queued_budget_sync);
     }
     for(UINT stage=0;stage<state->constants.size();++stage)for(UINT slot=0;slot<state->constants[stage].size();++slot)if((constant_slots[stage]&(1u<<slot)) && state->constants[stage][slot])
         constants.push_back({state,state->constants[stage][slot],stage,slot});
@@ -5512,11 +5516,11 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
         for(auto& entry:access)if(entry.resource==resource) {entry.write|=write;return;}
         access.push_back({resource,write});
     };
-    bool eligible=true;
+    bool eligible=true,writable=false;
     const auto buffer=[&](Buffer* source,bool write=false) {
         if(!source)return;
         add(&source->gpu,write);
-        if(write){eligible=false;return;}
+        if(write){eligible=false;writable=true;return;}
         if(std::find(buffers.begin(),buffers.end(),source)!=buffers.end())return;
         // Private canonical storage uses the existing 64-KiB allocation granularity.
         const SIZE_T charge=(SIZE_T(source->desc.standard.ByteWidth)+65535)&~SIZE_T(65535);
@@ -5539,11 +5543,11 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
         for(UINT stage=0;stage<3;++stage)if(auto* shader=state->shaders[stage]) {
             const UINT resource_stage=stage==2 ? 3:stage==1 ? 0:4;
             for(UINT slot:shader->precomputed_tables[1].slots) {
-                if(slot>=state->shader_resources[resource_stage].size())return S_FALSE;
+                if(slot>=state->shader_resources[resource_stage].size())return synchronous(queued_layout_sync);
                 view(state->shader_resources[resource_stage][slot],false);
             }
             for(UINT slot:shader->precomputed_tables[3].slots) {
-                if(slot>=state->pixel_uavs.size())return S_FALSE;
+                if(slot>=state->pixel_uavs.size())return synchronous(queued_layout_sync);
                 view(state->pixel_uavs[slot],true);
             }
         }
@@ -5556,25 +5560,25 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
             const bool read=binding.Type==D3D_SIT_TBUFFER || binding.Type==D3D_SIT_TEXTURE || binding.Type==D3D_SIT_STRUCTURED || binding.Type==D3D_SIT_BYTEADDRESS;
             auto& count=read ? srvs:uavs;count=(std::max)(count,binding.BindPoint+binding.BindCount);
         }
-        if(srvs>state->shader_resources[5].size() || uavs>state->compute_uavs.size())return S_FALSE;
+        if(srvs>state->shader_resources[5].size() || uavs>state->compute_uavs.size())return synchronous(queued_layout_sync);
         for(UINT i=0;i<srvs;++i)view(state->shader_resources[5][i],false);
         for(UINT i=0;i<uavs;++i)view(state->compute_uavs[i],true);
     }
-    return eligible ? S_OK:S_FALSE;
+    return eligible ? S_OK:synchronous(writable ? queued_writable_sync:queued_budget_sync);
 }
 HRESULT capture_queued_buffers(std::span<Buffer* const> buffers,std::span<const QueuedBindings> bindings,std::vector<TitleGpuQueuedAccess>& access) {
     const bool measure=frame_timing();OperationTiming timing(measure ? &queued_buffer_ticks:nullptr);
     // A previous write in this packet must retain execution-time ingestion, including physical aliases.
     for(auto* buffer:buffers)for(const auto& entry:access)if(entry.write) {
         bool overlap=false;const auto hr=title_gpu_resources_overlap(buffer->gpu,*entry.resource,overlap);
-        if(FAILED(hr) || overlap)return S_FALSE;
+        if(FAILED(hr) || overlap){if(measure)++(FAILED(hr) ? queued_layout_sync:queued_alias_sync);return S_FALSE;}
     }
     // Preserve the registry's mixed buffer/texture page fallback: freeing an original
     // buffer can also touch its allocator metadata outside the copied byte range.
     for(auto* buffer:buffers)for(const auto& entry:access) {
         if(std::any_of(buffers.begin(),buffers.end(),[&](auto* b){return entry.resource==&b->gpu;}))continue;
         bool shared=false;const auto hr=title_gpu_resources_overlap(buffer->gpu,*entry.resource,shared,true);
-        if(FAILED(hr) || shared)return S_FALSE;
+        if(FAILED(hr) || shared){if(measure)++(FAILED(hr) ? queued_layout_sync:queued_alias_sync);return S_FALSE;}
     }
     std::unordered_map<Buffer*,Microsoft::WRL::ComPtr<IUnknown>> snapshots;
     std::unordered_map<BufferView*,Microsoft::WRL::ComPtr<IUnknown>> views;
@@ -5586,7 +5590,7 @@ HRESULT capture_queued_buffers(std::span<Buffer* const> buffers,std::span<const 
         auto* copy=static_cast<Buffer*>(raw);
         void* canonical=nullptr;
         hr=map_title_gpu_resource(source->gpu,&canonical,false,false);
-        if(hr==E_PENDING || hr==HRESULT_FROM_WIN32(ERROR_BUSY))return S_FALSE;
+        if(hr==E_PENDING || hr==HRESULT_FROM_WIN32(ERROR_BUSY)){if(measure)++queued_busy_sync;return S_FALSE;}
         if(FAILED(hr))return hr;
         void* destination=nullptr;
         hr=map_title_gpu_resource(copy->gpu,&destination,false,true);

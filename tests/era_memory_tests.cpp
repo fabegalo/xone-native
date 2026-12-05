@@ -3539,11 +3539,12 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
     }
     if(!bgra_only) {
         for(const bool physical : {false,true}) {
-            auto* canonical=static_cast<BYTE*>(virtual_allocate(nullptr,65536,0x30002000,PAGE_READWRITE));
+            auto* canonical=static_cast<BYTE*>(virtual_allocate(nullptr,physical ? 131072:65536,0x30002000,PAGE_READWRITE));
             auto* alias=physical ? static_cast<BYTE*>(virtual_allocate(nullptr,65536,0x30002000,PAGE_READWRITE)):canonical;
             const UINT page=506;
             if(!canonical || !alias || (physical ? map_title_esram(1,canonical,1,&page)!=S_OK || map_title_esram(1,alias,1,&page)!=S_OK :
                 virtual_allocate(canonical,65536,0x30001000,PAGE_READWRITE)!=canonical))return 1;
+            if(physical && virtual_allocate(canonical+65536,65536,0x30001000,PAGE_READWRITE)!=canonical+65536)return 1;
             std::memset(canonical,0x42,256);
             TitleGpuResource output;
             if(acquire_title_gpu_buffer(canonical+128,64,device.Get(),output,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
@@ -3555,6 +3556,39 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             if(!physical)check(copy_title_gpu_batch_input(output,0,input_snapshot.size(),input_snapshot.data(),&input_proof)==S_OK &&
                 input_proof.unchanged() && std::all_of(input_snapshot.begin(),input_snapshot.end(),[](BYTE value){return value==0x42;}),
                 "a DDR input snapshot has a current page-generation proof before writer admission");
+            else {
+                check(copy_title_gpu_batch_input(output,0,input_snapshot.size(),input_snapshot.data(),&input_proof)==S_OK &&
+                    !input_proof.unchanged() && input_snapshot[0]==0x42,
+                    "an ESRAM input copy never grants a DDR-only virtual page proof");
+                alias[128]=0x63;
+                check(!input_proof.unchanged() && canonical[128]==0x63,
+                    "a write through a distinct physical alias cannot leave a reusable input proof");
+                check(copy_title_gpu_batch_input(output,0,input_snapshot.size(),input_snapshot.data(),&input_proof)==S_OK &&
+                    !input_proof.unchanged() && input_snapshot[0]==0x63,
+                    "a later ESRAM input capture reads current physical alias bytes");
+                alias[128]=0x42;
+                TitleGpuResource alias_input;
+                if(acquire_title_gpu_buffer(alias+128,64,device.Get(),alias_input,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+                void* cpu=nullptr;
+                if(map_title_gpu_resource(alias_input,&cpu,false,true)!=S_OK)return 1;
+                input_snapshot.fill(0xa5);
+                check(copy_title_gpu_batch_input(output,0,input_snapshot.size(),input_snapshot.data(),&input_proof)==HRESULT_FROM_WIN32(ERROR_BUSY) &&
+                    !input_proof.unchanged() && std::all_of(input_snapshot.begin(),input_snapshot.end(),[](BYTE value){return value==0xa5;}),
+                    "ESRAM capture refuses a CPU owner at another virtual address before copying any bytes");
+                if(unmap_title_gpu_resource(alias_input)!=S_OK ||
+                    release_title_gpu_resource(alias_input,fence.Get(),fence->GetCompletedValue())!=S_OK)return 1;
+                std::memset(canonical+65504,0x73,64);
+                TitleGpuResource mixed_input;
+                if(acquire_title_gpu_buffer(canonical+65504,64,device.Get(),mixed_input,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+                check(copy_title_gpu_batch_input(mixed_input,0,input_snapshot.size(),input_snapshot.data(),&input_proof)==S_OK &&
+                    !input_proof.unchanged() && std::all_of(input_snapshot.begin(),input_snapshot.end(),[](BYTE value){return value==0x73;}),
+                    "mixed DDR and ESRAM snapshots retain physical ownership and never grant a DDR-only proof");
+                alias[65535]=0x74;
+                check(copy_title_gpu_batch_input(mixed_input,0,input_snapshot.size(),input_snapshot.data(),&input_proof)==S_OK &&
+                    !input_proof.unchanged() && input_snapshot[31]==0x74 && input_snapshot[32]==0x73,
+                    "mixed snapshots observe a physical alias edit without altering the DDR tail");
+                if(release_title_gpu_resource(mixed_input,fence.Get(),fence->GetCompletedValue())!=S_OK)return 1;
+            }
             auto owner=std::make_shared<int>(1);std::shared_ptr<void> reservation,submission;
             const TitleGpuQueuedAccess access[]{ {&output,true} };
             check(reserve_title_gpu_access(access,owner,[](void*){},nullptr,reservation)==S_OK,

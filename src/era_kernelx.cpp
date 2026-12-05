@@ -2642,9 +2642,12 @@ HRESULT copy_title_gpu_batch_input(TitleGpuResource& resource,std::size_t offset
         std::lock_guard lock(memory_mutex);auto* backing=gpu_backing(resource);auto* window=gpu_window(resource,backing);
         if(!window)return E_INVALIDARG;
         if(window->texture.context || window->cpu)return S_FALSE;
+        std::array<bool,512> pages;
+        const auto located=physical_pages(resource,pages,false);if(FAILED(located))return located;
+        const bool physical_alias=std::any_of(pages.begin(),pages.end(),[](bool present){return present;});
         const auto copy=[&] {
             // A separate tracker preserves any dirty native-upload pages while rearming the snapshot.
-            if(snapshot && backing->esram_page==UINT_MAX && resource.composite) {
+            if(snapshot && !physical_alias && resource.composite) {
                 const bool armed=arm_dirty_pages(window->snapshot_dirty,reinterpret_cast<std::uintptr_t>(resource.allocation)+resource.canonical_offset,resource.size);
                 if(window->snapshot_dirty)window->snapshot_dirty->snapshot_only=true;
                 if(armed) {
@@ -2663,7 +2666,8 @@ HRESULT copy_title_gpu_batch_input(TitleGpuResource& resource,std::size_t offset
         }
         // Constant windows are small slices of large ring buffers: synchronize only the copied range
         // (the map path below covers the whole buffer). ESRAM aliases keep the full ownership path.
-        if(backing->esram_page==UINT_MAX) {
+        // A composite parent has the DDR sentinel even when some commitments alias ESRAM.
+        if(!physical_alias) {
             if(!window->read_only || !window->upload_snapshot) {
                 const auto retired=wait_gpu_window(*window,false);
                 if(retired==E_PENDING)return S_FALSE;

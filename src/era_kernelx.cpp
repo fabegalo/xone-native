@@ -443,14 +443,18 @@ void WINAPI era_XMemSetAllocationHooks(XAlloc allocate, XFree release) {
 }
 
 void* WINAPI era_XMemAlloc(SIZE_T size, ULONGLONG attributes) {
-    std::lock_guard lock(allocation_hook_mutex);
-    if (allocation_hook) return allocation_hook(size, attributes);
+    XAlloc callback=nullptr;
+    {std::lock_guard lock(allocation_hook_mutex);callback=allocation_hook;}
+    // A callback can fault on a queued resource while the recorder calls the paired hook.
+    // The registry lock protects publication, never execution of title callbacks.
+    if (callback) return callback(size, attributes);
     return era_XMemAllocDefault(size, attributes);
 }
 
 void WINAPI era_XMemFree(void* address, ULONGLONG attributes) {
-    std::lock_guard lock(allocation_hook_mutex);
-    if (free_hook) { free_hook(address, attributes); return; }
+    XFree callback=nullptr;
+    {std::lock_guard lock(allocation_hook_mutex);callback=free_hook;}
+    if (callback) { callback(address, attributes); return; }
     era_XMemFreeDefault(address, attributes);
 }
 
@@ -1910,10 +1914,15 @@ HRESULT access_watched(WatchedPage& page,bool write,bool wait=true) {
 LONG CALLBACK gpu_memory_fault(EXCEPTION_POINTERS* exception) {
     struct LastError {DWORD value=GetLastError();~LastError(){SetLastError(value);}} last_error;
     static thread_local bool handling=false;
-    if(handling)return EXCEPTION_CONTINUE_SEARCH;
     const auto* record=exception->ExceptionRecord;
     if(record->ExceptionCode!=EXCEPTION_ACCESS_VIOLATION || record->NumberParameters<2 || record->ExceptionInformation[0]>1)
         return EXCEPTION_CONTINUE_SEARCH;
+    if(handling) {
+        static std::atomic<UINT> reports{0};if(reports.fetch_add(1)<8)
+            std::fprintf(stderr,"xone-era: tracked CPU fault blocked reason=reentrant-handler at=%p write=%u thread=%lu\n",
+                reinterpret_cast<void*>(record->ExceptionInformation[1]),UINT(record->ExceptionInformation[0]==1),GetCurrentThreadId());
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     MemoryTiming timing(16);
     const auto address=std::uintptr_t(record->ExceptionInformation[1])&~std::uintptr_t(4095);
     try {
@@ -1927,7 +1936,28 @@ LONG CALLBACK gpu_memory_fault(EXCEPTION_POINTERS* exception) {
                 EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
         };
         // A second fault may already be queued when another thread retires the watch.
-        if(!entry->second.first)return retired_fault();
+        if(!entry->second.first) {
+            const auto result=retired_fault();
+            static std::atomic<UINT> reports{0};if(result==EXCEPTION_CONTINUE_SEARCH && reports.fetch_add(1)<8)
+                std::fprintf(stderr,"xone-era: tracked CPU fault blocked reason=retired-protection at=%p write=%u thread=%lu\n",
+                    reinterpret_cast<void*>(address),UINT(record->ExceptionInformation[0]==1),GetCurrentThreadId());
+            return result;
+        }
+        const auto blocked=[&](const char* reason) {
+            static std::atomic<UINT> reports{0};if(reports.fetch_add(1)>=8)return;
+            std::fprintf(stderr,"xone-era: tracked CPU fault blocked reason=%s at=%p write=%u thread=%lu\n",reason,
+                reinterpret_cast<void*>(address),UINT(record->ExceptionInformation[0]==1),GetCurrentThreadId());
+            const auto current=watched_virtual.find(address);if(current==watched_virtual.end() || !current->second.first)return;
+            UINT n=0;for(const auto* window:watched_physical.at(current->second).windows) {
+                if(n++==16)break;
+                const auto* source=window->active ? window->active:window->cpu ? window->cpu:&window->tracked_resource;
+                std::fprintf(stderr,"xone-era:   watch queued=%u readers=%zu writers=%zu active=%u owner_thread=%lu cpu=%u texture=%u resident=%u pending_cpu=%u preparing=%u completing=%u batch=%u at=%p bytes=%zu\n",
+                    UINT(window->queued),window->queued_readers,window->queued_writers,UINT(window->active!=nullptr),window->active_thread,
+                    UINT(window->cpu!=nullptr),UINT(window->texture.context!=nullptr),UINT(window->resident),UINT(window->pending_cpu),
+                    UINT(window->preparing),UINT(window->completing),UINT(window->batch_request!=nullptr),
+                    reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(source->allocation)+source->canonical_offset),source->size);
+            }
+        };
         const auto ready=[&] {
             const auto current=watched_virtual.find(address);if(current==watched_virtual.end() || !current->second.first)return true;
             for(auto* window:watched_physical.at(current->second).windows)
@@ -1940,8 +1970,8 @@ LONG CALLBACK gpu_memory_fault(EXCEPTION_POINTERS* exception) {
         };
         if(!ready()) {
             for(auto* window:watched_physical.at(entry->second).windows)
-                if(window->active_thread==GetCurrentThreadId())return EXCEPTION_CONTINUE_SEARCH;
-            if(!memory_changed.wait_for(lock,std::chrono::seconds(5),ready))return EXCEPTION_CONTINUE_SEARCH;
+                if(window->active_thread==GetCurrentThreadId()) {blocked("same-thread-owner");return EXCEPTION_CONTINUE_SEARCH;}
+            if(!memory_changed.wait_for(lock,std::chrono::seconds(5),ready)) {blocked("wait-timeout");return EXCEPTION_CONTINUE_SEARCH;}
             entry=watched_virtual.find(address);if(entry==watched_virtual.end())return EXCEPTION_CONTINUE_SEARCH;
             if(!entry->second.first)return retired_fault();
         }

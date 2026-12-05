@@ -161,6 +161,12 @@ LONG CALLBACK on_exception(EXCEPTION_POINTERS* info) {
                       info->ExceptionRecord->ExceptionInformation[0] ? "write to" : "read from",
                       static_cast<unsigned long long>(info->ExceptionRecord->ExceptionInformation[1]));
         report(line);
+        MEMORY_BASIC_INFORMATION memory{};
+        if(VirtualQuery(reinterpret_cast<const void*>(info->ExceptionRecord->ExceptionInformation[1]),&memory,sizeof memory)) {
+            std::snprintf(line,sizeof line,"xone-era:   memory state=0x%lX protect=0x%lX type=0x%lX allocation=%p region=%p bytes=%zu\n",
+                memory.State,memory.Protect,memory.Type,memory.AllocationBase,memory.BaseAddress,SIZE_T(memory.RegionSize));
+            report(line);
+        }
         const auto& c = *info->ContextRecord;
         std::snprintf(line, sizeof line, "xone-era:   rax=%llX rbx=%llX rcx=%llX rdx=%llX rsi=%llX rdi=%llX r8=%llX r9=%llX\n",
                       c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.R8, c.R9);

@@ -26,6 +26,20 @@ int failures = 0;
 void check(bool ok, const char* text) {
     if (!ok) { ++failures; std::cerr << "FAIL: " << text << '\n'; }
 }
+struct AllocationHookCycle {
+    BYTE* address=nullptr;
+    HANDLE entered=nullptr,retired=nullptr;
+    HRESULT copied=E_PENDING;
+};
+AllocationHookCycle* allocation_hook_cycle=nullptr;
+void* WINAPI cycle_allocate(SIZE_T,ULONGLONG) {
+    auto& state=*allocation_hook_cycle;
+    SetEvent(state.entered);
+    const BYTE value=0x79;
+    state.copied=copy_title_cpu_memory(state.address,&value,1);
+    return state.copied==S_OK ? state.address:nullptr;
+}
+void WINAPI cycle_release(void*,ULONGLONG) {SetEvent(allocation_hook_cycle->retired);}
 void barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* resource,
              D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
     D3D12_RESOURCE_BARRIER b{};
@@ -3538,6 +3552,38 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             "queued buffer readers block CPU writes and request the existing worker without waiting for queue capacity");
         queued_lease.reset();queued_writer.get();CloseHandle(queued_wakeup);
         check(*region==0x43,"cancelling an unstarted read reservation restores CPU writes");
+        if(!original_xg) {
+            // An allocator header can share a protected page with an unrelated small buffer.
+            // Its callback waits for the recorder, which must be able to enter XMemFree meanwhile.
+            using SetHooks=void (WINAPI*)(void* (WINAPI*)(SIZE_T,ULONGLONG),void (WINAPI*)(void*,ULONGLONG));
+            const auto set_hooks=reinterpret_cast<SetHooks>(resolve_kernelx({"kernelx.dll","XMemSetAllocationHooks",0}));
+            const auto hooked_allocate=reinterpret_cast<Allocate>(resolve_kernelx({"kernelx.dll","XMemAlloc",0}));
+            const auto hooked_release=reinterpret_cast<Release>(resolve_kernelx({"kernelx.dll","XMemFree",0}));
+            if(!set_hooks || !hooked_allocate || !hooked_release)return 1;
+            TitleGpuResource small_buffer;
+            if(acquire_title_gpu_buffer(region+512,216,device.Get(),small_buffer,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+            const TitleGpuQueuedAccess small_access[]{ {&small_buffer,false} };
+            HANDLE wakeup=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+            AllocationHookCycle cycle{region+256,CreateEventW(nullptr,TRUE,FALSE,nullptr),CreateEventW(nullptr,TRUE,FALSE,nullptr)};
+            if(!wakeup || !cycle.entered || !cycle.retired)return 1;
+            std::shared_ptr<void> first_reader,second_reader;
+            if(reserve_title_gpu_access(small_access,queued_owner,notify,wakeup,first_reader)!=S_OK ||
+               reserve_title_gpu_access(small_access,queued_owner,notify,wakeup,second_reader)!=S_OK)return 1;
+            allocation_hook_cycle=&cycle;set_hooks(cycle_allocate,cycle_release);
+            auto recorder=std::async(std::launch::async,[&] {
+                const auto entered=WaitForSingleObject(wakeup,2000); // The CPU fault has requested this recorder.
+                if(entered==WAIT_OBJECT_0)hooked_release(nullptr,0);
+                first_reader.reset();second_reader.reset();return entered;
+            });
+            const auto result=hooked_allocate(1,0);
+            const auto entered=recorder.get();
+            set_hooks(nullptr,nullptr);allocation_hook_cycle=nullptr;
+            check(entered==WAIT_OBJECT_0 && WaitForSingleObject(cycle.entered,0)==WAIT_OBJECT_0 && WaitForSingleObject(cycle.retired,0)==WAIT_OBJECT_0 &&
+                cycle.copied==S_OK && result==cycle.address && *cycle.address==0x79,
+                "allocation hooks release their registry lock before a CPU page fault waits for a recorder calling the paired free hook");
+            CloseHandle(wakeup);CloseHandle(cycle.entered);CloseHandle(cycle.retired);
+            if(release_title_gpu_resource(small_buffer,fence.Get(),fence->GetCompletedValue())!=S_OK)return 1;
+        }
         *region=0x42;
         UINT64 uploaded=0;TitleGpuBufferToken token;
         if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)))return 1;

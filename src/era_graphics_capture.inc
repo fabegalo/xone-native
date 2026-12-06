@@ -219,6 +219,7 @@ struct CaptureFrame {
     CaptureFrameInfo info;
     Microsoft::WRL::ComPtr<IUnknown> chain;
     std::vector<CaptureBytes> packets;
+    std::vector<TitleGpuCaptureWatch> rearm;
     std::map<UINT64,std::vector<std::pair<UINT64,UINT64>>> covered;
     UINT commands=0;
     bool presented=false;
@@ -263,7 +264,13 @@ struct CaptureFrame {
             if(initial) {
                 if(gpu.clear.bypass_htile)throw capture::Error("frame input uses unrepresented HTILE bypass state");
                 auto owner=std::make_shared<Microsoft::WRL::ComPtr<IUnknown>>(reinterpret_cast<IUnknown*>(entry.object));
-                if(observe_title_gpu_capture(gpu,entry.first,std::move(owner),entry.watch)!=S_OK)throw capture::Error("frame input observation unavailable");
+                const auto observed=observe_title_gpu_capture(gpu,entry.first,std::move(owner),entry.watch);
+                if(observed!=S_OK) {
+                    const bool texture=entry.object->vtable==texture_vtable().data();const auto desc=texture ? static_cast<Texture*>(entry.object)->layout.resource_desc:D3D12_RESOURCE_DESC{};
+                    std::fprintf(stderr,"xone-era: frame input observation object=%u texture=%u width=%llu height=%u mips=%u format=%u streaming=%u write=%u\n",
+                        builder.ids.at(entry.object),UINT(texture),desc.Width,desc.Height,UINT(desc.MipLevels),UINT(desc.Format),UINT(texture && static_cast<Texture*>(entry.object)->layout.streaming),UINT(entry.write));
+                    throw capture::Error("frame input observation unavailable");
+                }
                 entry.clear=gpu.clear;
             } else if(gpu.clear.depth!=entry.clear.depth || gpu.clear.stencil!=entry.clear.stencil || gpu.clear.known!=entry.clear.known || gpu.clear.bypass_htile!=entry.clear.bypass_htile)
                 throw capture::Error("frame clear registers changed without a recorded operation");
@@ -310,6 +317,10 @@ struct CaptureFrame {
         out.pod(UINT(operations.size()));for(const auto& operation:operations)out.blob(operation);
         builder.account(32+reads.size()*sizeof(CaptureRead)+patches.size()*24);packets.push_back(std::move(out.bytes));
     }
+    HRESULT rearm_cpu_writers() {
+        for(const auto& watch:rearm){const auto hr=rearm_title_gpu_capture(watch);if(hr!=S_OK)return FAILED(hr) ? hr:DXGI_ERROR_UNSUPPORTED;}
+        rearm.clear();return S_OK;
+    }
     void completed() {
         for(auto& entry:builder.used) {
             UINT64 writes=0,reads=0;capture_require(title_gpu_capture_cpu_epochs(entry.watch,writes,reads),"frame operation invalidated observation");
@@ -324,39 +335,56 @@ struct CaptureFrame {
             UINT64 writes=0,reads=0;capture_require(title_gpu_capture_cpu_epochs(label.watch,writes,reads),"label observation invalidated");
             if(writes!=label.writes)throw capture::Error("concurrent CPU writes inside a recorded label operation");
         }
+        capture_require(rearm_cpu_writers(),"known CPU writer could not rearm capture observation");
     }
 };
 std::unique_ptr<CaptureFrame> capture_frame;
+HRESULT capture_frame_cpu_write(const TitleGpuCaptureWatch& source) {
+    if(!source.state)return S_OK; // CPU-only XMem has no pages in the graphics watch registry.
+    const auto admit=[&](const TitleGpuCaptureWatch& watch,UINT64& writes,UINT64& reads) {
+        if(!watch.state)return S_OK;bool shared=false;auto hr=title_gpu_capture_shared_pages(source,watch,shared);
+        if(SUCCEEDED(hr) && shared)hr=title_gpu_capture_cpu_epochs(watch,writes,reads);return hr;
+    };
+    for(auto& entry:capture_frame->builder.used){const auto hr=admit(entry.watch,entry.writes,entry.reads);if(FAILED(hr))return hr;}
+    for(auto& [address,label]:capture_frame->builder.labels){const auto hr=admit(label.watch,label.writes,label.reads);if(FAILED(hr))return hr;}
+    if(std::none_of(capture_frame->rearm.begin(),capture_frame->rearm.end(),[&](const auto& watch){return watch.state==source.state;}))capture_frame->rearm.push_back(source);
+    return S_OK;
+}
 HRESULT capture_frame_publish_label(void* destination,UINT value) {
     if(!inside_graphics_capture || !capture_frame)return E_UNEXPECTED;
     auto found=capture_frame->builder.labels.find(UINT64(reinterpret_cast<std::uintptr_t>(destination)));
     if(found==capture_frame->builder.labels.end())return E_INVALIDARG;
     auto& label=found->second;
     auto hr=prepare_title_cpu_access(destination,sizeof(UINT),true);if(FAILED(hr))return hr;
-    // Admit this known CPU publication before the store, as for UpdateSubresource. Never hide later writes.
-    for(auto& entry:capture_frame->builder.used) {
-        bool overlap=false;hr=title_gpu_resources_overlap(capture_frame->builder.gpu(entry.object),label.memory->gpu,overlap,true);
-        if(FAILED(hr))return hr;if(overlap){hr=title_gpu_capture_cpu_epochs(entry.watch,entry.writes,entry.reads);if(FAILED(hr))return hr;}
-    }
-    for(auto& [address,other]:capture_frame->builder.labels) {
-        if(!other.watch.state)continue;
-        bool overlap=false;hr=title_gpu_resources_overlap(other.memory->gpu,label.memory->gpu,overlap,true);
-        if(FAILED(hr))return hr;if(overlap){hr=title_gpu_capture_cpu_epochs(other.watch,other.writes,other.reads);if(FAILED(hr))return hr;}
-    }
-    InterlockedExchange(static_cast<volatile LONG*>(destination),LONG(value));label.value=value;return S_OK;
+    // Admit only the pages of this known CPU publication, before its store. Later writes remain observable.
+    hr=capture_frame_cpu_write(label.watch);if(FAILED(hr))return hr;
+    InterlockedExchange(static_cast<volatile LONG*>(destination),LONG(value));label.value=value;
+    return capture_frame->rearm_cpu_writers();
 }
 void stop_frame_capture(const char* reason) {
     std::fprintf(stderr,"xone-era: whole-frame capture refused: %s\n",reason);
     capture_frame.reset();capture_configuration.reset();graphics_capture_requested=false;graphics_frame_capture_requested=false;
 }
-void capture_frame_cpu_update(GraphicsObject* resource) {
-    // The enclosing capture operation owns the configuration lock. Map just admitted this known CPU writer;
-    // later, unrelated writes still fail completed(), including writes through another observed alias.
+void capture_frame_cpu_update(GraphicsObject* resource,const RecordedCommand& command) {
+    // Map admitted this known writer. Every observed alias of that physical page sees the same epoch.
     if(!inside_graphics_capture || !capture_frame)return;
     for(auto& entry:capture_frame->builder.used)if(entry.object==resource) {
-        const auto hr=title_gpu_capture_cpu_epochs(entry.watch,entry.writes,entry.reads);
-        if(FAILED(hr))stop_frame_capture("UpdateSubresource invalidated observation");return;
+        const auto hr=capture_frame_cpu_write(entry.watch);
+        if(FAILED(hr)){stop_frame_capture("UpdateSubresource invalidated observation");return;}
+        if(resource->vtable==buffer_vtable().data()) {
+            const auto& gpu=capture_frame->builder.gpu(resource);
+            const auto start=UINT64(reinterpret_cast<std::uintptr_t>(gpu.allocation))+gpu.canonical_offset+command.update_offset;
+            for(auto& [address,label]:capture_frame->builder.labels)if(!label.watch.state) {
+                // CPU-only labels cannot have ESRAM aliases. Update only the bytes this payload actually writes.
+                for(UINT i=0;i<4;++i)if(address+i>=start && address+i-start<command.update_bytes.size())
+                    reinterpret_cast<BYTE*>(&label.value)[i]=command.update_bytes[SIZE_T(address+i-start)];
+            }
+        }
+        return;
     }
+}
+void capture_frame_cpu_update_end() {
+    if(inside_graphics_capture && capture_frame && FAILED(capture_frame->rearm_cpu_writers()))stop_frame_capture("UpdateSubresource could not rearm capture observation");
 }
 void capture_frame_unrepresented(Device* device,const char* operation) {
     if(inside_graphics_capture)return;CaptureScope inside;std::lock_guard lock(capture_configuration_mutex);

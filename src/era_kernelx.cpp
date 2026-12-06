@@ -2601,7 +2601,13 @@ HRESULT observe_title_gpu_capture(TitleGpuResource& resource,UINT first_mip,std:
     std::shared_ptr<void> lease;
     std::lock_guard lock(memory_mutex);
     const TitleGpuQueuedAccess access[]{ {&resource,false,first_mip} };
-    const auto ready=reserve_title_gpu_access(access,owner,[](void*){},nullptr,lease);if(ready!=S_OK)return ready;
+    TitleGpuQueuedFallback fallback{};
+    const auto ready=reserve_title_gpu_access(access,owner,[](void*){},nullptr,lease,&fallback);
+    if(ready!=S_OK) {
+        std::fprintf(stderr,"xone-era: capture observation refused address=%p offset=%zu bytes=%zu first_mip=%u reason=%u hr=0x%08lX\n",
+            resource.allocation,resource.canonical_offset,resource.size,first_mip,UINT(fallback),ready);
+        return ready;
+    }
     auto* source=gpu_window(resource,gpu_backing(resource));
     if(!source || !source->queued_guard || !source->queued_guard->tracked)return E_UNEXPECTED;
     auto guard=source->queued_guard;const auto pages=guard->watch_pages.size();
@@ -2622,6 +2628,22 @@ HRESULT title_gpu_capture_cpu_epochs(const TitleGpuCaptureWatch& watch,UINT64& g
     std::lock_guard lock(memory_mutex);
     if(!observation->valid())return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
     generation=observation->guard->capture_cpu_generation;publications=observation->guard->capture_cpu_publications;return S_OK;
+}
+HRESULT title_gpu_capture_shared_pages(const TitleGpuCaptureWatch& first,const TitleGpuCaptureWatch& second,bool& shared) try {
+    shared=false;if(!first.state || !second.state)return E_INVALIDARG;
+    const auto a=std::static_pointer_cast<CaptureObservation>(first.state),b=std::static_pointer_cast<CaptureObservation>(second.state);
+    std::lock_guard lock(memory_mutex);if(!a->valid() || !b->valid())return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
+    if(a->guard==b->guard){shared=true;return S_OK;}
+    coherent_aliases(*a->guard);const auto& aliases=a->guard->page_alias_cache;
+    shared=std::find(aliases.begin(),aliases.end(),b->guard.get())!=aliases.end();return S_OK;
+} catch(const std::bad_alloc&){return E_OUTOFMEMORY;}
+HRESULT rearm_title_gpu_capture(const TitleGpuCaptureWatch& watch) {
+    if(!watch.state)return E_INVALIDARG;
+    const auto observation=std::static_pointer_cast<CaptureObservation>(watch.state);
+    drain_current_gpu_batch();std::shared_ptr<void> lease;
+    std::lock_guard lock(memory_mutex);if(!observation->valid())return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
+    const TitleGpuQueuedAccess access[]{ {observation->resource,false,observation->first_mip} };
+    return reserve_title_gpu_access(access,observation->owner,[](void*){},nullptr,lease);
 }
 HRESULT snapshot_title_gpu_capture_observed(const TitleGpuCaptureWatch& watch,std::vector<TitleGpuCaptureSpan>& spans,SIZE_T byte_budget,UINT64& generation,UINT64* publications) {
     if(!watch.state)return E_INVALIDARG;

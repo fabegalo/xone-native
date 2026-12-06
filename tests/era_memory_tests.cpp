@@ -1321,6 +1321,10 @@ int main(int argc, char** argv) {
             observe_title_gpu_capture(input,0,std::make_shared<int>(1),observation)!=S_OK)return 1;
         UINT64 before=0,after=0;std::array<BYTE,64> copied{};TitleGpuBufferToken proof;
         if(title_gpu_capture_cpu_generation(observation,before)!=S_OK)return 1;
+        bool shared=false;TitleGpuCaptureWatch missing_watch;
+        check(title_gpu_capture_shared_pages(observation,observation,shared)==S_OK && shared &&
+            title_gpu_capture_shared_pages(observation,missing_watch,shared)==E_INVALIDARG && !shared,
+            "capture page sharing requires live observations, including the same canonical view");
         check(title_graphics_cpu_writable(canonical+17,4) && !title_graphics_cpu_writable(canonical+65534,4) && !title_graphics_cpu_writable(nullptr,4),
             "canonical graphics writability survives capture protection without granting access outside the allocation");
         check(copy_title_gpu_batch_input(input,0,copied.size(),copied.data(),&proof)==S_OK &&
@@ -1330,6 +1334,11 @@ int main(int argc, char** argv) {
         canonical[17]=0x7a;
         check(title_gpu_capture_cpu_generation(observation,after)==S_OK && after>before,
             "the preserved capture guard still observes an actual subsequent CPU write");
+        before=after;
+        if(rearm_title_gpu_capture(observation)!=S_OK)return 1;
+        canonical[18]=0x7b;
+        check(title_gpu_capture_cpu_generation(observation,after)==S_OK && after>before,
+            "rearming after a represented writer detects a later CPU write on the same page");
         observation.state.reset();ComPtr<ID3D12Fence> retired;
         if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&retired))) ||
             release_title_gpu_resource(input,retired.Get(),0)!=S_OK)return 1;
@@ -1447,6 +1456,10 @@ int main(int argc, char** argv) {
             check(virtual_free(remapped,65536,MEM_DECOMMIT)!=FALSE,"an idle cached buffer permits decommitting its graphics span");
             check(!title_graphics_cpu_writable(remapped+13,4),"decommitted labels never inherit the reservation's former writable protection");
             UINT64 remapped_generation=UINT64_MAX;std::vector<TitleGpuCaptureSpan> remapped_snapshot;
+            bool shared_remap=true;
+            check(title_gpu_capture_shared_pages(remapped_watch,remapped_watch,shared_remap)==HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) && !shared_remap,
+                "page sharing never revives an observation invalidated by decommit");
+            check(rearm_title_gpu_capture(remapped_watch)==HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH),"rearm rejects a decommitted capture observation");
             check(title_gpu_capture_cpu_generation(remapped_watch,remapped_generation)==HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) &&
                 snapshot_title_gpu_capture_observed(remapped_watch,remapped_snapshot,65536,remapped_generation)==HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) &&
                 remapped_generation==UINT64_MAX && remapped_snapshot.empty(),

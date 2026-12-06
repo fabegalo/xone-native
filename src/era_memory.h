@@ -116,6 +116,10 @@ struct TitleGpuCaptureWatch {std::shared_ptr<void> state;};
 HRESULT observe_title_gpu_capture(TitleGpuResource& resource,UINT first_mip,std::shared_ptr<void> owner,TitleGpuCaptureWatch& watch);
 HRESULT title_gpu_capture_cpu_generation(const TitleGpuCaptureWatch& watch,UINT64& generation);
 HRESULT title_gpu_capture_cpu_epochs(const TitleGpuCaptureWatch& watch,UINT64& writes,UINT64& publications);
+// Compare the observed committed pages, including resident mip tails and distinct ESRAM virtual aliases.
+HRESULT title_gpu_capture_shared_pages(const TitleGpuCaptureWatch& first,const TitleGpuCaptureWatch& second,bool& shared);
+// A represented CPU writer temporarily unprotects its pages; rearm after its ownership interval ends.
+HRESULT rearm_title_gpu_capture(const TitleGpuCaptureWatch& watch);
 // Snapshot under the existing queued read lease, so the returned generation and bytes agree.
 HRESULT snapshot_title_gpu_capture_observed(const TitleGpuCaptureWatch& watch,std::vector<TitleGpuCaptureSpan>& spans,SIZE_T byte_budget,UINT64& generation,UINT64* publications=nullptr);
 // Linear native rows exclude XG tiling and D3D row padding; false retains legacy capture hashes.

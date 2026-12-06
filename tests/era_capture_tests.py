@@ -149,7 +149,7 @@ def changed_frame_reference(source, mode):
     lod_operations = [at for at in operations if struct.unpack_from('<I', data, at)[0] == 14]
     assert len(lod_operations) == 2, 'frame must retain immediate and deferred LOD changes'
     updates = [at for at in operations if struct.unpack_from('<I', data, at)[0] == 7]
-    assert len(updates) == 2, 'frame must retain immediate and deferred subresource updates'
+    assert len(updates) == 3, 'frame must retain texture updates and a buffer update sharing an observed page/label'
     labels = [at for at in operations if struct.unpack_from('<I', data, at)[0] == 15]
     assert len(labels) == 4, 'frame must retain CPU and resource-alias labels, immediate and deferred'
     if mode == 'label_schema':

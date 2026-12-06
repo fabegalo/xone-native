@@ -109,7 +109,8 @@ struct RecordedCommand;
 HRESULT capture_frame_immediate(Context*,std::shared_ptr<RecordedCommand>,std::function<HRESULT()>,bool);
 void capture_frame_boundary(struct Device*);
 void capture_frame_unrepresented(struct Device*,const char*);
-void capture_frame_cpu_update(struct GraphicsObject*);
+void capture_frame_cpu_update(struct GraphicsObject*,const RecordedCommand&);
+void capture_frame_cpu_update_end();
 HRESULT capture_frame_publish_label(void*,UINT);
 void capture_frame_present_input(struct DxgiObject*,struct Texture*);
 void capture_frame_present_output(struct DxgiObject*,ID3D12Resource*);
@@ -7104,7 +7105,7 @@ HRESULT execute_update(const RecordedCommand& command) {
     void* canonical=nullptr;
     HRESULT hr=map_title_gpu_resource(gpu,&canonical,true);
     if(FAILED(hr)) return hr;
-    if(graphics_frame_capture_requested.load(std::memory_order_relaxed))capture_frame_cpu_update(resource);
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed))capture_frame_cpu_update(resource,command);
     if(buffer) std::memcpy(static_cast<std::uint8_t*>(canonical)+command.update_offset,command.update_bytes.data(),command.update_bytes.size());
     else {
         auto* texture=static_cast<Texture*>(resource);
@@ -7112,6 +7113,7 @@ HRESULT execute_update(const RecordedCommand& command) {
             command.update_subresource,command.update_row_pitch,command.update_slice_pitch,nullptr);
     }
     const HRESULT closed=unmap_title_gpu_resource(gpu);
+    if(SUCCEEDED(closed) && graphics_frame_capture_requested.load(std::memory_order_relaxed))capture_frame_cpu_update_end();
     return FAILED(hr) ? hr : closed;
 }
 void STDMETHODCALLTYPE context_update(Context* self,GraphicsObject* resource,UINT subresource,const D3D11_BOX* input,

@@ -1320,6 +1320,20 @@ int main(int argc, char** argv) {
                         check(layout.copy(layout.context.get(),false,actual.data(),physical.data(),0,pitch,image,&clear)==DXGI_ERROR_UNSUPPORTED && actual==before,
                             "other compressed HTILE states remain refused");
                     }
+                    if (element==4) {
+                        // FH2 shadow clears: DMA fills HTILE with 0xffffffff (ZMask 15, expanded) and the plane with 1.0.
+                        const UINT32 all=0xffffffffu,one=0x3f800000u;
+                        hr=layout.copy(layout.context.get(),true,base.data(),physical.data(),0,pitch,image,nullptr);
+                        for (SIZE_T at=0;at<metadata_bytes;at+=4) std::memcpy(metadata+at,&all,4);
+                        std::fill(actual.begin(),actual.end(),0xcc);
+                        check(SUCCEEDED(hr) && layout.copy(layout.context.get(),false,actual.data(),physical.data(),0,pitch,image,nullptr)==S_OK && actual==base,
+                            "all-expanded 0xffffffff HTILE returns the exact non-uniform base plane");
+                        for (SIZE_T at=0;at<physical.size();at+=4) if (at<metadata_offset || at>=metadata_offset+metadata_bytes) std::memcpy(physical.data()+at,&one,4);
+                        std::fill(actual.begin(),actual.end(),0xcc);
+                        bool ones=layout.copy(layout.context.get(),false,actual.data(),physical.data(),0,pitch,image,nullptr)==S_OK;
+                        for (SIZE_T at=0;ones && at<actual.size();at+=4) ones=std::memcmp(actual.data()+at,&one,4)==0;
+                        check(ones,"a uniform DMA-filled plane under expanded HTILE decodes to that value at every texel");
+                    }
                 }
                 if (SUCCEEDED(hr) && dimensions[0]==32) {
                     std::vector<unsigned char> expected(slice),actual(expected.size());

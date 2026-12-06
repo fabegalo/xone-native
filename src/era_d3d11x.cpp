@@ -8892,7 +8892,7 @@ void remember_xg_offsets(const XgTextureContext& context,UINT subresource) try {
     std::lock_guard lock(xg_offsets_cache_mutex);
     if(xg_offsets_cache.contains(key))return;
     XgOffsetsEntry entry{values,++xg_offsets_cache_clock};
-    while(!xg_offsets_cache.empty() && (xg_offsets_cache_bytes+bytes>budget || xg_offsets_cache.size()>=128)) {
+    while(!xg_offsets_cache.empty() && (xg_offsets_cache_bytes+bytes>budget || xg_offsets_cache.size()>=4096)) {
         auto oldest=std::min_element(xg_offsets_cache.begin(),xg_offsets_cache.end(),
             [](const auto& a,const auto& b){return a.second.used<b.second.used;});
         xg_offsets_cache_bytes-=oldest->second.values.size()*sizeof(UINT32);
@@ -9010,6 +9010,30 @@ HRESULT copy_xg_texture(void* opaque, bool into_tiled, void* linear, void* tiled
                     for(UINT y=0;y<height;++y) for(UINT x=0;x<width*context->samples;++x)
                         std::memcpy(static_cast<unsigned char*>(linear)+SIZE_T(y)*row_pitch+SIZE_T(x)*context->bytes_per_block,&element,context->bytes_per_block);
                     return S_OK; // The compressed clear is authoritative; base-plane bytes may be stale.
+                }
+            }
+            // Every depth-only tile expanded (ZMask 15) reads the raw plane; a uniform plane (e.g. a DMA fill to 1.0)
+            // therefore decodes to that value at every texel without per-texel address lookups.
+            if(!context->stencil.bytes && context->bytes_per_block==4 && context->samples==1 && context->mips==1 && context->arrays==1 &&
+                !context->volume && context->htile.offset+context->htile.bytes<=context->bytes && !(context->bytes&3) && !(context->htile.offset&3)) {
+                bool expanded_tiles=true;
+                for(SIZE_T at=0;expanded_tiles && at<context->htile.bytes;at+=4) {
+                    UINT32 word;std::memcpy(&word,metadata+at,4);expanded_tiles=(word&15u)==15u;
+                }
+                const auto* base=static_cast<const unsigned char*>(tiled);
+                UINT32 value=0;const SIZE_T first_plane=context->htile.offset ? 0:SIZE_T(context->htile.bytes);
+                bool uniform=expanded_tiles && first_plane<context->bytes;
+                if(uniform)std::memcpy(&value,base+first_plane,4);
+                for(SIZE_T at=0;uniform && at<context->bytes;at+=4) {
+                    if(at>=context->htile.offset && at<context->htile.offset+context->htile.bytes) {at=SIZE_T(context->htile.offset+context->htile.bytes)-4;continue;}
+                    UINT32 word;std::memcpy(&word,base+at,4);uniform=word==value;
+                }
+                if(uniform) {
+                    for(UINT y=0;y<height;++y) {
+                        auto* row=static_cast<unsigned char*>(linear)+SIZE_T(y)*row_pitch;
+                        for(UINT x=0;x<width;++x)std::memcpy(row+SIZE_T(x)*4,&value,4);
+                    }
+                    return S_OK;
                 }
             }
         }

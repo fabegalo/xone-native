@@ -13,6 +13,8 @@
 namespace xboxone::era {
 // Publish tracked GPU writes before host-side CPU I/O; preserve CPU/GPU exclusion.
 HRESULT prepare_title_cpu_access(const void* address,std::size_t bytes,bool write);
+// Graphics page watches may hide the guest's writable protection from VirtualQuery.
+bool title_graphics_cpu_writable(const void* address,std::size_t bytes);
 // Fault-aware CPU copy; invalid addresses return E_INVALIDARG. The destination may be partial on failure.
 HRESULT copy_title_cpu_memory(void* destination,const void* source,std::size_t bytes);
 // Adapter-owned GPU input copies share registry ownership but do not consume the console title quota.

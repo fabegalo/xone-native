@@ -1211,9 +1211,22 @@ HRESULT prepare_title_cpu_access(const void* address,std::size_t bytes,bool writ
     drain_current_gpu_batch();
     return cpu_memory_access(address,bytes,write);
 }
+bool title_graphics_cpu_writable(const void* address,std::size_t bytes) {
+    const auto start=reinterpret_cast<std::uintptr_t>(address);if(!bytes || bytes>UINTPTR_MAX-start)return false;
+    std::lock_guard lock(memory_mutex);auto found=title_regions.upper_bound(start);if(found==title_regions.begin())return false;--found;
+    const auto& region=found->second;if(!region.graphics || region.retiring || start-found->first>=region.size || bytes>region.size-(start-found->first))return false;
+    for(auto cursor=start;cursor<start+bytes;) {
+        auto commit=region.commits.upper_bound(cursor);if(commit==region.commits.begin())return false;--commit;
+        const auto& backing=commit->second;
+        if(cursor-commit->first>=backing.size || (backing.guest_protection&0xff)!=PAGE_READWRITE)return false;
+        cursor+=(std::min)(SIZE_T(start+bytes-cursor),backing.size-SIZE_T(cursor-commit->first));
+    }
+    return true;
+}
 void* allocate_title_gpu_capture_region(const TitleGpuCaptureSpan& region) {
+    const UINT64 limit=region.graphics ? UINT64{1}<<40:UINT64_MAX;
     if(region.region<65536 || region.region%65536 || !region.region_bytes || region.region_bytes%65536 ||
-       region.region>=(UINT64{1}<<40) || region.region_bytes>(UINT64{1}<<40)-region.region)return nullptr;
+       region.region>=limit || region.region_bytes>limit-region.region)return nullptr;
     if(region.xmem)return allocate_xmem_default(SIZE_T(region.region_bytes),region.attributes,region.host_shadow);
     if(!region.graphics || region.host_shadow)return nullptr;
     return era_VirtualAlloc(nullptr,SIZE_T(region.region_bytes),0x30002000,PAGE_READWRITE);

@@ -3025,6 +3025,11 @@ int main(int argc, char** argv) {
                                                 SetWindowTextW(core_window_hwnd(window),L"ERA synthetic replay frame");
                                                 const GUID device_iid=__uuidof(IDXGIDevice1),factory2_iid=__uuidof(IDXGIFactory2);
                                                 void* handles[13]{};
+                                                auto* cpu_label=static_cast<UINT*>(allocate(65536,0x04034000));if(!cpu_label)return E_OUTOFMEMORY;
+                                                struct FreeLabel {void* pointer;Free release;~FreeLabel(){release(pointer,0x04034000);}} free_label{cpu_label,free_memory};
+                                                *cpu_label=0xabcdef01;
+                                                auto* alias_label=reinterpret_cast<UINT*>(batch_canonical+64);*alias_label=0x10203040;
+                                                using WriteLabel=void(STDMETHODCALLTYPE*)(void*,void*,UINT);
                                                 struct Retire {void** handles;~Retire(){for(UINT i=13;i--;)if(handles[i])reinterpret_cast<IUnknown*>(handles[i])->Release();}} retire{handles};
                                                 auto result=reinterpret_cast<Query>(vt(device)[0])(device,device_iid,&handles[0]);if(FAILED(result))return result;
                                                 result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void**)>(vt(handles[0])[8])(handles[0],&handles[1]);if(FAILED(result))return result;
@@ -3053,6 +3058,8 @@ int main(int argc, char** argv) {
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,FLOAT)>(vt(handles[11])[223])(handles[11],handles[9],2.0f);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(handles[11])[54])(handles[11],handles[9]);
                                                 const UINT32 mip_white=0xffffffff;
+                                                reinterpret_cast<WriteLabel>(vt(handles[11])[214])(handles[11],cpu_label,0x12345678);
+                                                reinterpret_cast<WriteLabel>(vt(handles[11])[214])(handles[11],alias_label,0x87654321);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT,const D3D11_BOX*,const void*,UINT,UINT)>(vt(handles[11])[48])(handles[11],handles[8],2,nullptr,&mip_white,4,4);
                                                 result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**)>(vt(handles[11])[114])(handles[11],FALSE,&handles[12]);if(FAILED(result))return result;
                                                 const FLOAT mip_green[]{0,1,0,1},mip_blue[]{0,0,1,1};
@@ -3080,6 +3087,11 @@ int main(int argc, char** argv) {
                                                 check(SUCCEEDED(copied) && std::all_of(linear.begin(),linear.end(),[](BYTE value){return value==64;}),
                                                     "captured frame CPU read retires an immediate draw through the actual resource fence");
                                                 // Keep the cross-adapter reference away from the UNORM half-integer rounding boundary.
+                                                reinterpret_cast<WriteLabel>(vt(context)[214])(context,cpu_label,0x2468ace0);
+                                                reinterpret_cast<WriteLabel>(vt(context)[214])(context,alias_label,0x13579bdf);
+                                                const auto label_deadline=GetTickCount64()+5000;
+                                                while((*static_cast<volatile UINT*>(cpu_label)!=0x2468ace0 || *static_cast<volatile UINT*>(alias_label)!=0x13579bdf) && GetTickCount64()<label_deadline)Sleep(1);
+                                                check(*cpu_label==0x2468ace0 && *alias_label==0x13579bdf,"captured immediate/deferred CPU labels publish real fence values and preserve resource aliases");
                                                 const FLOAT final_color[]{.25f,128.f/255.f,.75f,1};
                                                 clear_depth(context,handles[7],D3D11_CLEAR_DEPTH,.75f,0);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,handles[5],final_color);

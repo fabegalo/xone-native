@@ -1321,6 +1321,8 @@ int main(int argc, char** argv) {
             observe_title_gpu_capture(input,0,std::make_shared<int>(1),observation)!=S_OK)return 1;
         UINT64 before=0,after=0;std::array<BYTE,64> copied{};TitleGpuBufferToken proof;
         if(title_gpu_capture_cpu_generation(observation,before)!=S_OK)return 1;
+        check(title_graphics_cpu_writable(canonical+17,4) && !title_graphics_cpu_writable(canonical+65534,4) && !title_graphics_cpu_writable(nullptr,4),
+            "canonical graphics writability survives capture protection without granting access outside the allocation");
         check(copy_title_gpu_batch_input(input,0,copied.size(),copied.data(),&proof)==S_OK &&
             std::all_of(copied.begin(),copied.end(),[](BYTE b){return b==0x37;}),"a recorder can snapshot bytes while capture owns their page observation");
         check(title_gpu_capture_cpu_generation(observation,after)==S_OK && before==after && !proof.unchanged(),
@@ -1443,6 +1445,7 @@ int main(int argc, char** argv) {
             TitleGpuCaptureWatch remapped_watch;auto remapped_owner=std::make_shared<int>(1);
             if(observe_title_gpu_capture(span,0,remapped_owner,remapped_watch)!=S_OK)return 1;
             check(virtual_free(remapped,65536,MEM_DECOMMIT)!=FALSE,"an idle cached buffer permits decommitting its graphics span");
+            check(!title_graphics_cpu_writable(remapped+13,4),"decommitted labels never inherit the reservation's former writable protection");
             UINT64 remapped_generation=UINT64_MAX;std::vector<TitleGpuCaptureSpan> remapped_snapshot;
             check(title_gpu_capture_cpu_generation(remapped_watch,remapped_generation)==HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) &&
                 snapshot_title_gpu_capture_observed(remapped_watch,remapped_snapshot,65536,remapped_generation)==HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) &&

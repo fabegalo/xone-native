@@ -22,8 +22,22 @@ bool capture_draw_operation(UINT kind) {return kind==RecordedCommand::draw || ki
 bool capture_supported_operation(UINT kind) {
     return capture_draw_operation(kind) || kind==RecordedCommand::clear_color || kind==RecordedCommand::clear_depth ||
         kind==RecordedCommand::clear_uav || kind==RecordedCommand::generate_mips || kind==RecordedCommand::min_lod ||
-        kind==RecordedCommand::update || kind==RecordedCommand::copy_resource || kind==RecordedCommand::resolve;
+        kind==RecordedCommand::update || kind==RecordedCommand::copy_resource || kind==RecordedCommand::resolve || kind==RecordedCommand::write_value;
 }
+
+struct CaptureLabelMemory {
+    TitleGpuResource gpu;
+    Microsoft::WRL::ComPtr<ID3D12Fence> lifetime_fence;
+    ~CaptureLabelMemory(){if(gpu.representation && FAILED(release_title_gpu_resource(gpu,lifetime_fence.Get(),0,true)))__fastfail(FAST_FAIL_FATAL_APP_EXIT);}
+    static std::shared_ptr<CaptureLabelMemory> retain(Device* device,void* address) {
+        auto owner=std::make_shared<CaptureLabelMemory>();
+        capture_require(device->d3d12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&owner->lifetime_fence)),"label ownership fence");
+        const auto hr=acquire_title_gpu_buffer(address,sizeof(UINT),device->d3d12,owner->gpu,D3D12_RESOURCE_FLAG_NONE,true,true);
+        if(FAILED(hr))std::fprintf(stderr,"xone-era: capture label ownership refused address=%p hr=0x%08lX\n",address,hr);
+        capture_require(hr,"label requires registered canonical ownership");
+        return owner;
+    }
+};
 
 struct CaptureBuilder {
     Device* device;
@@ -34,6 +48,8 @@ struct CaptureBuilder {
     std::map<std::pair<UINT64,UINT64>,CaptureMapping> mappings;
     struct Used {GraphicsObject* object;bool write;UINT first;TitleGpuCaptureWatch watch;UINT64 writes=0,reads=0;std::vector<CaptureRead> ranges;TitleGpuClearState clear;};
     std::vector<Used> used;
+    struct Label {std::shared_ptr<CaptureLabelMemory> memory;TitleGpuCaptureWatch watch;UINT64 writes=0,reads=0;UINT value=0;bool initial=true;};
+    std::map<UINT64,Label> labels;
     std::vector<CapturePatch> initial,expected;
     std::vector<CaptureImage> images;
     SIZE_T captured_bytes=0,metadata_bytes=0;
@@ -138,7 +154,24 @@ struct CaptureBuilder {
             if(!capture_supported_operation(original->kind))throw capture::Error("unrepresented command-list operation");
             capture::Writer command;command.pod(UINT(original->kind));
             if(!capture_draw_operation(original->kind)) {
-                if(original->kind==RecordedCommand::update) {
+                if(original->kind==RecordedCommand::write_value) {
+                    if(!graphics_frame_capture_requested.load())throw capture::Error("labels require whole-frame capture");
+                    const auto address=UINT64(reinterpret_cast<std::uintptr_t>(original->destination));
+                    auto found=labels.find(address);
+                    if(found==labels.end()) {
+                        Label label;label.memory=CaptureLabelMemory::retain(device,original->destination);
+                        const auto observed=observe_title_gpu_capture(label.memory->gpu,0,label.memory,label.watch);
+                        if(observed!=S_OK) {
+                            // CPU-only XMem backing has no remappable commits. Its canonical lifetime pin is sufficient;
+                            // snapshot its exact four bytes at each packet rather than invent a graphics page watch.
+                            std::vector<TitleGpuCaptureSpan> spans;capture_require(snapshot_title_gpu_capture(label.memory->gpu,0,spans,4),"CPU label ownership");
+                            if(observed!=S_FALSE || spans.size()!=1 || !spans[0].xmem || spans[0].graphics || spans[0].esram_page!=UINT_MAX)
+                                throw capture::Error("label observation unavailable");
+                        }
+                        found=labels.emplace(address,std::move(label)).first;
+                    }
+                    original->destination_owner=found->second.memory;command.pod(address);command.pod(original->count);
+                } else if(original->kind==RecordedCommand::update) {
                     auto* target=reinterpret_cast<GraphicsObject*>(original->update_resource.Get());
                     command.pod(this->object(target));command.pod(original->update_subresource);command.pod(original->update_offset);
                     command.pod(original->update_row_pitch);command.pod(original->update_slice_pitch);command.blob(original->update_bytes);this->use(target,true);
@@ -169,7 +202,7 @@ struct CaptureBuilder {
         return commands;
     }
     CaptureBytes file(UINT flags,const std::vector<CaptureBytes>& commands,const CaptureConfig& provenance,const CaptureFrameInfo* frame=nullptr,const std::string& output_hash={}) {
-        capture::Writer out;out.string(frame ? "era_frame_stream":"era_command_stream");out.pod(UINT(frame ? 6:5));out.pod(flags);
+        capture::Writer out;out.string(frame ? "era_frame_stream":"era_command_stream");out.pod(UINT(frame ? 7:5));out.pod(flags);
         out.string(provenance.title_hash);out.string(provenance.abi_hash);out.string(xg_identity);out.string(provenance.runtime_hash);
         if(frame){out.pod(*frame);out.string(output_hash);}
         out.pod(UINT(regions.size()));for(const auto& [key,region]:regions)out.pod(region);
@@ -248,6 +281,25 @@ struct CaptureFrame {
             }
             entry.writes=writes;entry.reads=publications;
         }
+        for(auto& [address,label]:builder.labels) {
+            if(!label.watch.state) {
+                std::vector<TitleGpuCaptureSpan> spans;capture_require(snapshot_title_gpu_capture(label.memory->gpu,0,spans,4),"CPU label snapshot");
+                if(spans.size()!=1 || spans[0].bytes.size()!=4)throw capture::Error("CPU label range changed");
+                UINT value=0;std::memcpy(&value,spans[0].bytes.data(),4);
+                if(label.initial || value!=label.value)span(spans[0],label.initial ? builder.initial:patches,label.initial);
+                label.initial=false;label.value=value;continue;
+            }
+            UINT64 writes=0,publications=0;capture_require(title_gpu_capture_cpu_epochs(label.watch,writes,publications),"label mapping invalidated");
+            std::vector<TitleGpuCaptureSpan> spans;
+            if(label.initial || writes!=label.writes || publications!=label.reads) {
+                if(snapshot_title_gpu_capture_observed(label.watch,spans,4,writes,&publications)!=S_OK)throw capture::Error("label snapshot unavailable");
+                for(auto& source:spans) {
+                    if(!label.initial && publications!=label.reads)reads.push_back({source.region,source.offset,UINT64(source.bytes.size())});
+                    if(label.initial || writes!=label.writes)span(source,label.initial ? builder.initial:patches,label.initial);
+                }
+            }
+            label.initial=false;label.writes=writes;label.reads=publications;
+        }
     }
     void packet(UINT kind,UINT flags,std::vector<CaptureBytes> operations) {
         limit();if(operations.size()>capture::record_limit-commands)throw capture::Error("frame operation limit");
@@ -264,9 +316,35 @@ struct CaptureFrame {
             if(writes!=entry.writes)throw capture::Error("concurrent CPU writes inside a recorded operation");
             entry.clear=builder.gpu(entry.object).clear;
         }
+        for(auto& [address,label]:builder.labels) {
+            if(!label.watch.state) {
+                UINT value=0;capture_require(copy_title_cpu_memory(&value,reinterpret_cast<void*>(std::uintptr_t(address)),4),"CPU label completion");
+                if(value!=label.value)throw capture::Error("concurrent CPU label write inside a recorded operation");continue;
+            }
+            UINT64 writes=0,reads=0;capture_require(title_gpu_capture_cpu_epochs(label.watch,writes,reads),"label observation invalidated");
+            if(writes!=label.writes)throw capture::Error("concurrent CPU writes inside a recorded label operation");
+        }
     }
 };
 std::unique_ptr<CaptureFrame> capture_frame;
+HRESULT capture_frame_publish_label(void* destination,UINT value) {
+    if(!inside_graphics_capture || !capture_frame)return E_UNEXPECTED;
+    auto found=capture_frame->builder.labels.find(UINT64(reinterpret_cast<std::uintptr_t>(destination)));
+    if(found==capture_frame->builder.labels.end())return E_INVALIDARG;
+    auto& label=found->second;
+    auto hr=prepare_title_cpu_access(destination,sizeof(UINT),true);if(FAILED(hr))return hr;
+    // Admit this known CPU publication before the store, as for UpdateSubresource. Never hide later writes.
+    for(auto& entry:capture_frame->builder.used) {
+        bool overlap=false;hr=title_gpu_resources_overlap(capture_frame->builder.gpu(entry.object),label.memory->gpu,overlap,true);
+        if(FAILED(hr))return hr;if(overlap){hr=title_gpu_capture_cpu_epochs(entry.watch,entry.writes,entry.reads);if(FAILED(hr))return hr;}
+    }
+    for(auto& [address,other]:capture_frame->builder.labels) {
+        if(!other.watch.state)continue;
+        bool overlap=false;hr=title_gpu_resources_overlap(other.memory->gpu,label.memory->gpu,overlap,true);
+        if(FAILED(hr))return hr;if(overlap){hr=title_gpu_capture_cpu_epochs(other.watch,other.writes,other.reads);if(FAILED(hr))return hr;}
+    }
+    InterlockedExchange(static_cast<volatile LONG*>(destination),LONG(value));label.value=value;return S_OK;
+}
 void stop_frame_capture(const char* reason) {
     std::fprintf(stderr,"xone-era: whole-frame capture refused: %s\n",reason);
     capture_frame.reset();capture_configuration.reset();graphics_capture_requested=false;graphics_frame_capture_requested=false;
@@ -327,12 +405,18 @@ void capture_frame_marker(DxgiObject* self,Texture* source,UINT64 value,UINT64 d
     try {
         if(!capture_frame) {
             if(draws<capture_configuration->frame_draws || self->guide.active())return;
+            capture_require(retire_value_writes(self->device),"retire labels preceding captured frame");
             capture_frame=std::make_unique<CaptureFrame>(self,source,value);return;
         }
         auto& frame=*capture_frame;frame.limit();
         if(frame.chain.Get()!=reinterpret_cast<IUnknown*>(self) || value!=frame.info.first+1 || frame.commands<capture_configuration->commands || frame.output_hash.empty())
             throw capture::Error("incomplete frame presentation boundaries");
         frame.info.last=value;
+        for(auto& [address,label]:frame.builder.labels) {
+            UINT64 writes=0,reads=0;if(label.watch.state)capture_require(title_gpu_capture_cpu_epochs(label.watch,writes,reads),"label changed at Present");
+            std::vector<TitleGpuCaptureSpan> spans;capture_require(snapshot_title_gpu_capture(label.memory->gpu,0,spans,4),"final label memory");
+            for(auto& span:spans){frame.builder.remember_mapping(span);frame.builder.account(24+span.bytes.size());frame.builder.expected.push_back({span.region,span.offset,std::move(span.bytes)});}
+        }
         for(const auto& entry:frame.builder.used) {
             UINT64 writes=0,reads=0;capture_require(title_gpu_capture_cpu_epochs(entry.watch,writes,reads),"frame observation changed at Present");
             if(entry.write || frame.builder.ids.at(entry.object)==frame.info.source) {
@@ -432,7 +516,7 @@ struct CaptureDocument {
     std::vector<std::span<const std::uint8_t>> objects,commands;
     struct Packet {UINT kind,flags;std::vector<CaptureRead> reads;std::vector<Patch> patches;std::vector<std::span<const std::uint8_t>> commands;};
     std::vector<Packet> packets;
-    bool whole_frame() const {return schema==6;}
+    bool whole_frame() const {return schema==6 || schema==7;}
     void range(UINT64 identity,UINT64 offset,UINT64 bytes) const {
         const auto& parent=region(identity);
         if(!bytes || offset>parent.size || bytes>parent.size-offset)throw capture::Error("invalid capture memory range");
@@ -451,7 +535,7 @@ struct CaptureDocument {
     }
     explicit CaptureDocument(const std::wstring& path):storage(capture::load(path)) {
         capture::Reader in{storage};const auto scope=in.string(64);schema=in.pod<UINT>();
-        if(!((scope=="era_command_stream" && (schema==4 || schema==5)) || (scope=="era_frame_stream" && schema==6)))throw capture::Error("unsupported capture scope/schema");
+        if(!((scope=="era_command_stream" && (schema==4 || schema==5)) || (scope=="era_frame_stream" && (schema==6 || schema==7))))throw capture::Error("unsupported capture scope/schema");
         flags=in.pod<UINT>();if(flags!=0x04000000)throw capture::Error("unsupported captured device profile");
         title_hash=in.string(64);abi_hash=in.string(64);xg_hash=in.string(64);capture_runtime_hash=in.string(64);
         for(const auto* hash:{&title_hash,&abi_hash,&xg_hash,&capture_runtime_hash})if(!hash->empty() && (hash->size()!=64 || hash->find_first_not_of("0123456789abcdef")!=std::string::npos))throw capture::Error("invalid capture provenance hash");
@@ -464,7 +548,8 @@ struct CaptureDocument {
         const auto count=[&] {const auto n=in.pod<UINT>();if(n>capture::record_limit)throw capture::Error("capture record count exceeds limit");return n;};
         for(UINT n=count();n--;) {
             const auto r=in.pod<CaptureRegion>();
-            if(r.address<65536 || r.address%65536 || !r.size || r.size%65536 || r.address>=(UINT64{1}<<40) || r.size>(UINT64{1}<<40)-r.address || r.flags>7)
+            const UINT64 limit=(r.flags&1) ? UINT64{1}<<40:UINT64_MAX;
+            if(r.address<65536 || r.address%65536 || !r.size || r.size%65536 || r.address>=limit || r.size>limit-r.address || r.flags>7)
                 throw capture::Error("invalid capture region");
             if(r.reserved)throw capture::Error("invalid capture region reserved bits");
             for(const auto& other:regions)if(r.address<other.address+other.size && other.address<r.address+r.size)throw capture::Error("overlapping capture regions");
@@ -475,6 +560,7 @@ struct CaptureDocument {
             const auto m=in.pod<CaptureMapping>();const auto& r=region(m.region);
             if(m.reserved || m.offset%65536 || !m.bytes || m.bytes%65536 || m.offset>r.size || m.bytes>r.size-m.offset ||
                 (m.esram!=UINT_MAX && (m.esram>=512 || m.bytes!=65536)))throw capture::Error("invalid capture mapping");
+            if(!(r.flags&1) && (!(r.flags&2) || m.offset || m.bytes!=r.size || m.esram!=UINT_MAX))throw capture::Error("invalid CPU allocation mapping");
             if(m.bytes>capture::byte_limit-committed)throw capture::Error("capture commits more than 1 GiB");committed+=m.bytes;
             for(const auto& other:mappings)if(m.region==other.region && m.offset<other.offset+other.bytes && other.offset<m.offset+m.bytes)throw capture::Error("overlapping capture mappings");
             mappings.push_back(m);
@@ -537,6 +623,7 @@ struct CaptureMemory {
             auto allocate=reinterpret_cast<void*(WINAPI*)(void*,SIZE_T,DWORD,DWORD)>(resolve_kernelx({"kernelx.dll","VirtualAlloc",0}));
             if(!allocate)throw capture::Error("capture memory adapter unavailable");
             for(const auto& m:document.mappings) {
+                if(!(document.region(m.region).flags&1))continue; // CPU XMem allocations are already committed by their owner.
                 auto* target=address(m.region+m.offset,m.bytes);
                 if(m.esram==UINT_MAX) {if(!allocate(target,SIZE_T(m.bytes),0x30001000,PAGE_READWRITE))throw capture::Error("capture DDR commit failed");}
                 else capture_require(map_title_esram(1,target,1,&m.esram),"capture ESRAM map");
@@ -722,6 +809,14 @@ struct CaptureObjects {
             if(capture_draw_operation(kind)) {
                 command->count=in.pod<UINT>();command->first=in.pod<UINT>();command->base=in.pod<INT>();command->instances=in.pod<UINT>();command->first_instance=in.pod<UINT>();
                 command->indirect_buffer=reinterpret_cast<IUnknown*>(get<Buffer>(in.pod<UINT>()));command->indirect_offset=in.pod<UINT>();command->state=state(in.blob(1u<<20));
+            } else if(kind==RecordedCommand::write_value) {
+                if(document.schema!=7)throw capture::Error("labels require frame schema 7");
+                const auto address=in.pod<UINT64>();if(address&3)throw capture::Error("unaligned captured label");
+                document.address(address,4);bool committed=false;
+                for(const auto& region:document.regions)if(address>=region.address && address-region.address<region.size){document.range(region.address,address-region.address,4);committed=true;break;}
+                if(!committed)throw capture::Error("uncommitted captured label");
+                command->destination=memory.address(address,4);command->count=in.pod<UINT>();
+                command->destination_owner=CaptureLabelMemory::retain(device,command->destination);
             } else if(kind==RecordedCommand::update) {
                 auto* target=get<GraphicsObject>(in.pod<UINT>());if(!target)throw capture::Error("captured update has no resource");
                 command->update_resource=reinterpret_cast<IUnknown*>(target);command->update_subresource=in.pod<UINT>();command->update_offset=in.pod<UINT>();
@@ -879,6 +974,7 @@ HRESULT replay_immediate(Context* context,const RecordedCommand& command) {
     if(command.kind==RecordedCommand::generate_mips)return generate_mips(context,command.view);
     if(command.kind==RecordedCommand::min_lod)return set_srv_min_lod(context,command.view,command.depth);
     if(command.kind==RecordedCommand::update)return execute_update(command);
+    if(command.kind==RecordedCommand::write_value)return execute_write_value(context,command.destination,command.count,command.destination_owner);
     if(command.kind==RecordedCommand::copy_resource)return copy_resource(context,reinterpret_cast<GraphicsObject*>(command.update_resource.Get()),reinterpret_cast<GraphicsObject*>(command.copy_source.Get()),command.partial_copy ? &command.copy_region:nullptr);
     if(command.kind==RecordedCommand::resolve)return resolve_resource(context,reinterpret_cast<Texture*>(command.update_resource.Get()),command.copy_region.destination_subresource,
         reinterpret_cast<Texture*>(command.copy_source.Get()),command.copy_region.source_subresource,DXGI_FORMAT(command.count));
@@ -902,6 +998,7 @@ HRESULT replay_graphics_capture(const std::wstring& path,const std::wstring& sys
     Microsoft::WRL::ComPtr<IUnknown> device_owner;device_owner.Attach(reinterpret_cast<IUnknown*>(raw_device));
     Microsoft::WRL::ComPtr<IUnknown> context_owner;context_owner.Attach(reinterpret_cast<IUnknown*>(raw_context));
     auto* device=static_cast<Device*>(raw_device);auto* context=static_cast<Context*>(raw_context);
+    struct DrainLabels {Device* device;~DrainLabels(){graphics_call(device,[&]{(void)retire_value_writes(device);});}} drain_labels{device};
     CaptureGpuSpan gpu_span(device);
     CaptureObjects objects(device,document,memory);objects.load();
     std::vector<Microsoft::WRL::ComPtr<IUnknown>> lists;SIZE_T command_count=0;
@@ -924,14 +1021,16 @@ HRESULT replay_graphics_capture(const std::wstring& path,const std::wstring& sys
         gpu_span.prepare();reset_capture_counters();const auto started=timing_tick();gpu_span.submit(0);
         if(document.whole_frame()) {
             for(SIZE_T i=0;i<document.packets.size();++i) {
-                const auto& packet=document.packets[i];memory.apply(packet);auto* list=reinterpret_cast<CommandList*>(lists[i].Get());
+                const auto& packet=document.packets[i];
+                if(!packet.reads.empty() || !packet.patches.empty())capture_require(graphics_call(device,[&]{return retire_value_writes(device);}),"retire replay label CPU dependency");
+                memory.apply(packet);auto* list=reinterpret_cast<CommandList*>(lists[i].Get());
                 if(packet.kind==0)context_execute_list(context,list,0);
                 else if(packet.kind==1)capture_require(replay_immediate(context,*list->commands.front()),"replay immediate frame operation");
                 else if(packet.kind==2)graphics_call(device,[]{});
                 else presentation->render(frame_source);
             }
         } else context_execute_list(context,reinterpret_cast<CommandList*>(lists.front().Get()),0);
-        graphics_call(device,[&]{finish_draw_batch(context);retire_graphics_submissions(device,true);});
+        graphics_call(device,[&]{finish_draw_batch(context);retire_graphics_submissions(device,true);capture_require(retire_value_writes(device),"retire replay labels");});
         CapturePass sample;sample.wall=timing_ms(timing_tick()-started);sample.producer=timing_ms(LONGLONG(graphics_call_ticks.load()));sample.worker=timing_ms(LONGLONG(graphics_work_ticks.load()));
         sample.wait=timing_ms(LONGLONG(graphics_wait_ticks.load()));sample.constants=timing_ms(LONGLONG(queued_constant_ticks.load()));sample.buffers=timing_ms(LONGLONG(queued_buffer_ticks.load()));sample.reserve=timing_ms(LONGLONG(queued_reserve_ticks.load()));
         sample.synchronous=graphics_guarded_sync.load();sample.queued=graphics_queued_calls.load();

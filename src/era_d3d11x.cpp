@@ -110,6 +110,7 @@ HRESULT capture_frame_immediate(Context*,std::shared_ptr<RecordedCommand>,std::f
 void capture_frame_boundary(struct Device*);
 void capture_frame_unrepresented(struct Device*,const char*);
 void capture_frame_cpu_update(struct GraphicsObject*);
+HRESULT capture_frame_publish_label(void*,UINT);
 void capture_frame_present_input(struct DxgiObject*,struct Texture*);
 void capture_frame_present_output(struct DxgiObject*,ID3D12Resource*);
 struct DeferredBuffer {
@@ -276,7 +277,7 @@ struct GraphicsSubmission : GraphicsCommands {
 // GPU-ordered 32-bit title memory writes (reference worker command 0x27), retired in issue order.
 struct ValueWrites {
     std::mutex lock;
-    std::deque<std::tuple<UINT64,volatile LONG*,LONG>> pending;
+    std::deque<std::tuple<UINT64,volatile LONG*,LONG,std::shared_ptr<void>>> pending;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     UINT64 issued=0;
 };
@@ -554,6 +555,7 @@ struct RecordedCommand {
     std::array<UINT,4> clear_values{};
     bool uav_float=false;
     void* destination=nullptr; // write_value target; count holds the value.
+    std::shared_ptr<void> destination_owner; // Opt-in replay/capture retains the canonical allocation through publication.
     ~RecordedCommand();
 };
 struct CommandList : GraphicsObject {
@@ -7084,7 +7086,7 @@ HRESULT execute_gpu_event(Context* self,UINT event);
 HRESULT execute_cache_flush(Context* self,UINT flags);
 HRESULT submit_global_gpu_barrier(Context* self,bool idle=false);
 HRESULT execute_gpu_wait(Context* self,UINT flags=0);
-HRESULT execute_write_value(Context* self,void* destination,UINT value);
+HRESULT execute_write_value(Context* self,void* destination,UINT value,std::shared_ptr<void> owner={});
 HRESULT execute_query_end(Context* self,Query* query);
 HRESULT execute_update(const RecordedCommand& command) {
     auto* resource=reinterpret_cast<GraphicsObject*>(command.update_resource.Get());
@@ -7784,7 +7786,7 @@ HRESULT execute_command_list(Context* self,CommandList* list,const Context& inhe
             else if(command.kind==RecordedCommand::cache_flush) hr=submit_global_gpu_barrier(self);
             else if(command.kind==RecordedCommand::generate_mips)hr=generate_mips(self,command.view);
             else if(command.kind==RecordedCommand::query_end)hr=execute_query_end(self,reinterpret_cast<Query*>(command.update_resource.Get()));
-            else if(command.kind==RecordedCommand::write_value)hr=execute_write_value(self,command.destination,command.count);
+            else if(command.kind==RecordedCommand::write_value)hr=execute_write_value(self,command.destination,command.count,command.destination_owner);
             else if(command.kind==RecordedCommand::min_lod)hr=set_srv_min_lod(self,command.view,command.depth);
             else if(command.kind==RecordedCommand::copy_structure_count)hr=copy_structure_count(self,reinterpret_cast<Buffer*>(command.update_resource.Get()),command.update_offset,command.view);
             else if(command.kind==RecordedCommand::copy_resource)hr=copy_resource(self,reinterpret_cast<GraphicsObject*>(command.update_resource.Get()),reinterpret_cast<GraphicsObject*>(command.copy_source.Get()),command.partial_copy ? &command.copy_region:nullptr);
@@ -8058,33 +8060,50 @@ struct ValueWait {
     HANDLE event=nullptr;
     ~ValueWait() {if(event)CloseHandle(event);}
 };
+void publish_completed_value_writes(ValueWrites& writes) {
+    std::lock_guard lock(writes.lock);
+    const UINT64 completed=writes.fence->GetCompletedValue();
+    if(completed==UINT64_MAX)return; // Device removal does not complete a GPU publication.
+    while(!writes.pending.empty() && std::get<0>(writes.pending.front())<=completed) {
+        const auto& [value,destination,data,owner]=writes.pending.front();
+        InterlockedExchange(destination,data);writes.pending.pop_front();
+    }
+}
+HRESULT retire_value_writes(Device* device) {
+    auto writes=device->value_writes;if(!writes)return S_OK;
+    finish_draw_batch(device->immediate); // A callback fault may need this worker's preceding resource batch.
+    ValueWait wait;wait.event=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!wait.event)return HRESULT_FROM_WIN32(GetLastError());
+    auto hr=writes->fence->SetEventOnCompletion(writes->issued,wait.event);if(FAILED(hr))return hr;
+    if(WaitForSingleObject(wait.event,30000)!=WAIT_OBJECT_0)return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    if(writes->fence->GetCompletedValue()==UINT64_MAX)return DXGI_ERROR_DEVICE_REMOVED;
+    publish_completed_value_writes(*writes);return S_OK;
+}
 VOID CALLBACK value_write_ready(PTP_CALLBACK_INSTANCE,PVOID context,PTP_WAIT wait,TP_WAIT_RESULT) {
     const std::unique_ptr<ValueWait> owned(static_cast<ValueWait*>(context));
     auto& writes=*owned->writes;
-    {
-        std::lock_guard lock(writes.lock);
-        const UINT64 completed=writes.fence->GetCompletedValue();
-        // A later callback may run first; it publishes every completed write in issue order.
-        while(!writes.pending.empty() && std::get<0>(writes.pending.front())<=completed) {
-            const auto& [value,destination,data]=writes.pending.front();
-            InterlockedExchange(destination,data);writes.pending.pop_front();
-        }
-    }
+    // A later callback may run first; publish every completed write in issue order.
+    publish_completed_value_writes(writes);
     CloseThreadpoolWait(wait); // Allowed from its own callback; freed after it returns.
 }
-HRESULT execute_write_value(Context* self,void* destination,UINT value) {
-    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && graphics_worker(self->device) && !self->deferred)capture_frame_unrepresented(self->device,"execute_write_value");
+HRESULT execute_write_value(Context* self,void* destination,UINT value,std::shared_ptr<void> owner) {
     if(!destination || reinterpret_cast<std::uintptr_t>(destination)&3) return E_INVALIDARG;
     MEMORY_BASIC_INFORMATION info{};
     constexpr DWORD writable=PAGE_READWRITE|PAGE_EXECUTE_READWRITE|PAGE_WRITECOPY|PAGE_EXECUTE_WRITECOPY;
-    if(!VirtualQuery(destination,&info,sizeof info) || info.State!=MEM_COMMIT || !(info.Protect&writable) || (info.Protect&PAGE_GUARD))
+    if((!VirtualQuery(destination,&info,sizeof info) || info.State!=MEM_COMMIT || !(info.Protect&writable) || (info.Protect&PAGE_GUARD)) &&
+        !title_graphics_cpu_writable(destination,sizeof(UINT)))
         return E_INVALIDARG;
     if(self->deferred) {
         auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::write_value;
-        command->destination=destination;command->count=value;
+        command->destination=destination;command->count=value;command->destination_owner=std::move(owner);
         self->recording.push_back(std::move(command));return S_OK;
     }
-    if(!graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_write_value(self,destination,value);});
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && !inside_graphics_capture) {
+        auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::write_value;command->destination=destination;command->count=value;
+        const auto captured=capture_frame_immediate(self,command,[=]{return execute_write_value(self,destination,value,command->destination_owner);},false);
+        if(captured!=S_FALSE)return captured;
+    }
+    if(!graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_write_value(self,destination,value,owner);});
+    finish_draw_batch(self);
     std::lock_guard submission(self->device->list_execution);
     if(self->device->suspended) return DXGI_ERROR_INVALID_CALL;
     auto& writes=self->device->value_writes;
@@ -8098,7 +8117,16 @@ HRESULT execute_write_value(Context* self,void* destination,UINT value) {
     wait->event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     if(!wait->event) return HRESULT_FROM_WIN32(GetLastError());
     const UINT64 target=writes->issued+1;
-    {std::lock_guard lock(writes->lock);writes->pending.emplace_back(target,static_cast<volatile LONG*>(destination),LONG(value));}
+    // Capturing drains this diagnostic publication at the real fence, before checking CPU epochs.
+    // Normal execution/replay keeps the existing asynchronous callback and retained allocation.
+    if(inside_graphics_capture && graphics_frame_capture_requested.load(std::memory_order_relaxed)) {
+        HRESULT hr=self->device->queue->Signal(writes->fence.Get(),target);if(FAILED(hr))return hr;
+        writes->issued=target;hr=writes->fence->SetEventOnCompletion(target,wait->event);if(FAILED(hr))return hr;
+        if(WaitForSingleObject(wait->event,30000)!=WAIT_OBJECT_0)return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        if(writes->fence->GetCompletedValue()==UINT64_MAX)return DXGI_ERROR_DEVICE_REMOVED;
+        return capture_frame_publish_label(destination,value);
+    }
+    {std::lock_guard lock(writes->lock);writes->pending.emplace_back(target,static_cast<volatile LONG*>(destination),LONG(value),std::move(owner));}
     PTP_WAIT pool=CreateThreadpoolWait(&value_write_ready,wait.get(),nullptr);
     // Every earlier GPU operation is already submitted to this queue, so the signal orders the write after it.
     HRESULT hr=pool ? self->device->queue->Signal(writes->fence.Get(),target) : HRESULT_FROM_WIN32(GetLastError());

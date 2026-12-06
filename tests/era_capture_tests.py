@@ -95,7 +95,8 @@ def changed_frame_reference(source, mode):
     data = bytearray(source[envelope.offset:])
     c = Cursor(data)
     c.blob()
-    assert c.number() == 6
+    schema_at = c.offset
+    assert c.number() == 7
     c.number()
     for _ in range(4):
         c.blob()
@@ -104,9 +105,20 @@ def changed_frame_reference(source, mode):
     presented_hash, size = c.blob()
     assert size == 64
     count = c.number()
-    c.offset += count * 32
+    cpu_regions = []
+    for _ in range(count):
+        at = c.offset
+        address, _, _, flags, _ = struct.unpack_from('<QQQII', data, at)
+        if not flags & 1:
+            cpu_regions.append((at, address))
+        c.offset += 32
+    assert cpu_regions, 'frame must retain an ordinary CPU allocation as an opaque identity'
     count = c.number()
-    c.offset += count * 32
+    cpu_mappings = []
+    for _ in range(count):
+        if struct.unpack_from('<Q', data, c.offset)[0] in [address for _, address in cpu_regions]:
+            cpu_mappings.append(c.offset)
+        c.offset += 32
     for _ in range(c.number()):
         c.offset += 16
         c.blob()
@@ -138,7 +150,22 @@ def changed_frame_reference(source, mode):
     assert len(lod_operations) == 2, 'frame must retain immediate and deferred LOD changes'
     updates = [at for at in operations if struct.unpack_from('<I', data, at)[0] == 7]
     assert len(updates) == 2, 'frame must retain immediate and deferred subresource updates'
-    if mode == 'update_range':
+    labels = [at for at in operations if struct.unpack_from('<I', data, at)[0] == 15]
+    assert len(labels) == 4, 'frame must retain CPU and resource-alias labels, immediate and deferred'
+    if mode == 'label_schema':
+        struct.pack_into('<I', data, schema_at, 6)
+    elif mode == 'cpu_mapping':
+        struct.pack_into('<I', data, cpu_mappings[0] + 24, 0)
+    elif mode == 'cpu_region_overflow':
+        struct.pack_into('<Q', data, cpu_regions[0][0], 0xffffffffffff0000)
+    elif mode == 'label_address':
+        struct.pack_into('<Q', data, labels[-1] + 4, 0)
+    elif mode == 'label_alignment':
+        address, = struct.unpack_from('<Q', data, labels[-1] + 4)
+        struct.pack_into('<Q', data, labels[-1] + 4, address + 1)
+    elif mode == 'label_value':
+        struct.pack_into('<I', data, labels[-1] + 12, 0xdeadbeef)
+    elif mode == 'update_range':
         struct.pack_into('<I', data, updates[0] + 8, 0xffffffff)
     elif mode == 'update_payload':
         data[updates[0] + 32] ^= 1
@@ -195,13 +222,13 @@ def main():
                 assert data['scope'] == 'era_frame_stream' and data['frame_count'] == 1
                 assert data['equivalent'] and data['repeatable'] and data['rendering_replay_fps'] > 0
                 assert not data['title_sha256'] and len(data['frame_output_sha256']) == 64
-            for mode in ('boundary', 'terminal', 'operation', 'cpu_write', 'presented_pixels', 'mip_reference', 'lod', 'update_range', 'update_payload'):
+            for mode in ('boundary', 'terminal', 'operation', 'cpu_write', 'presented_pixels', 'mip_reference', 'lod', 'update_range', 'update_payload', 'label_address', 'label_alignment', 'label_value', 'label_schema', 'cpu_mapping', 'cpu_region_overflow'):
                 bad, report = work / f'frame-bad-{mode}.capture', work / f'frame-bad-{mode}.json'
                 bad.write_bytes(changed_frame_reference(frame.read_bytes(), mode))
                 run([runtime, 'replay', bad, '--system-modules', modules, '--report', report, '--passes', '2'], False)
                 assert not report.exists(), 'incomplete or incorrect frame published a success report'
         assert log_path.stat().st_size < 2 * 1024 * 1024
-    print('Capture replay: command streams and adjacent-Present frames, CPU writes/readbacks, updates, mip generation/LOD, depth clears and exact GPU/WARP pixels; 15 invalid references refused')
+    print('Capture replay: adjacent-Present frames, CPU/resource-alias labels at real fences, updates/mips/LOD, exact GPU/WARP pixels; 21 invalid references refused')
 
 
 if __name__ == '__main__':

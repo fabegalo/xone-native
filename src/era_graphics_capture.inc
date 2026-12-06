@@ -22,7 +22,7 @@ bool capture_draw_operation(UINT kind) {return kind==RecordedCommand::draw || ki
 bool capture_supported_operation(UINT kind) {
     return capture_draw_operation(kind) || kind==RecordedCommand::clear_color || kind==RecordedCommand::clear_depth ||
         kind==RecordedCommand::clear_uav || kind==RecordedCommand::generate_mips || kind==RecordedCommand::min_lod ||
-        kind==RecordedCommand::update || kind==RecordedCommand::copy_resource || kind==RecordedCommand::resolve || kind==RecordedCommand::write_value;
+        kind==RecordedCommand::update || kind==RecordedCommand::copy_resource || kind==RecordedCommand::resolve || kind==RecordedCommand::write_value || kind==RecordedCommand::gpu_event;
 }
 
 struct CaptureLabelMemory {
@@ -176,7 +176,10 @@ struct CaptureBuilder {
             if(!capture_supported_operation(original->kind))throw capture::Error("unrepresented command-list operation");
             capture::Writer command;command.pod(UINT(original->kind));
             if(!capture_draw_operation(original->kind)) {
-                if(original->kind==RecordedCommand::write_value) {
+                if(original->kind==RecordedCommand::gpu_event) {
+                    if(original->count!=0x407 && original->count!=0x80000001u)throw capture::Error("unsupported captured GPU event");
+                    command.pod(original->count);
+                } else if(original->kind==RecordedCommand::write_value) {
                     if(!graphics_frame_capture_requested.load())throw capture::Error("labels require whole-frame capture");
                     const auto address=UINT64(reinterpret_cast<std::uintptr_t>(original->destination));
                     auto found=labels.find(address);
@@ -1014,6 +1017,9 @@ struct CaptureObjects {
             if(capture_draw_operation(kind)) {
                 command->count=in.pod<UINT>();command->first=in.pod<UINT>();command->base=in.pod<INT>();command->instances=in.pod<UINT>();command->first_instance=in.pod<UINT>();
                 command->indirect_buffer=reinterpret_cast<IUnknown*>(get<Buffer>(in.pod<UINT>()));command->indirect_offset=in.pod<UINT>();command->state=state(in.blob(1u<<20));
+            } else if(kind==RecordedCommand::gpu_event) {
+                command->count=in.pod<UINT>();
+                if(command->count!=0x407 && command->count!=0x80000001u)throw capture::Error("unsupported captured GPU event");
             } else if(kind==RecordedCommand::write_value) {
                 if(document.schema!=7)throw capture::Error("labels require frame schema 7");
                 const auto address=in.pod<UINT64>();if(address&3)throw capture::Error("unaligned captured label");
@@ -1178,6 +1184,7 @@ HRESULT replay_immediate(Context* context,const RecordedCommand& command) {
     if(command.kind==RecordedCommand::clear_uav)return clear_uav(context,command.view,&command.clear_values,command.uav_float);
     if(command.kind==RecordedCommand::generate_mips)return generate_mips(context,command.view);
     if(command.kind==RecordedCommand::min_lod)return set_srv_min_lod(context,command.view,command.depth);
+    if(command.kind==RecordedCommand::gpu_event)return execute_gpu_event(context,command.count);
     if(command.kind==RecordedCommand::update)return execute_update(command);
     if(command.kind==RecordedCommand::write_value)return execute_write_value(context,command.destination,command.count,command.destination_owner);
     if(command.kind==RecordedCommand::copy_resource)return copy_resource(context,reinterpret_cast<GraphicsObject*>(command.update_resource.Get()),reinterpret_cast<GraphicsObject*>(command.copy_source.Get()),command.partial_copy ? &command.copy_region:nullptr);

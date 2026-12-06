@@ -7875,12 +7875,16 @@ HRESULT STDMETHODCALLTYPE context_resume(Context* self) {
 }
 HRESULT execute_gpu_event(Context* self,UINT event) {
     if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_gpu_event(self,event);});
-    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && graphics_worker(self->device) && !self->deferred)capture_frame_unrepresented(self->device,"execute_gpu_event");
     // 11295 180017100: CS_PARTIAL_FLUSH EVENT_WRITE / PFP_SYNC_ME, not CPU sleeps.
     if(event!=0x407 && event!=0x80000001u) return DXGI_ERROR_UNSUPPORTED;
     if(self->deferred) {
         auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::gpu_event;command->count=event;
         self->recording.push_back(std::move(command));return S_OK;
+    }
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && !inside_graphics_capture) {
+        auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::gpu_event;command->count=event;
+        const auto recorded=capture_frame_immediate(self,command,[self,event]{return execute_gpu_event(self,event);},false);
+        if(recorded!=S_FALSE)return recorded;
     }
     return submit_global_gpu_barrier(self);
 }

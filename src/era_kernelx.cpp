@@ -1406,7 +1406,7 @@ void touch_input_proof(const std::shared_ptr<BufferInputProof>& proof) {
     proof->lru=input_proofs.insert(input_proofs.end(),proof);proof->cached=true;
 }
 std::shared_ptr<BufferInputProof> capture_input_proof(ID3D12Device* device,const void* source,SIZE_T bytes) {
-    if(bytes>(32u<<20))return {};
+    if(bytes>(64u<<20))return {}; // Large raw SRVs still share the existing 256-MiB global proof budget.
     if(MemoryTiming::enabled())++TMPING[6];
     // Bounded across every buffer/device; expired weak proofs simply upload again.
     while(!input_proofs.empty() && (input_proofs.size()>=8192 || input_proof_bytes+bytes>(256u<<20))) {
@@ -2153,9 +2153,9 @@ HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,std
 } catch(const std::bad_alloc&) {detach_gpu_tracking(window);return E_OUTOFMEMORY;}
 void detach_gpu_tracking(GpuWindow& window,int TMPWHY) {
     ++window.capture_registration;
-    {static std::atomic<UINT> n{0};if(window.tracked && window.tracked_resource.size>=(16u<<20) && n.fetch_add(1)<60)
-        std::fprintf(stderr,"xone-era: TMPDETACH why=%d size=%zu at=%p resident=%u\n",TMPWHY,window.tracked_resource.size,
-            static_cast<unsigned char*>(window.tracked_resource.allocation)+window.tracked_resource.canonical_offset,UINT(window.resident));}
+    {static std::atomic<UINT> n{0};if(window.tracked && (window.capture_observers || window.tracked_resource.size>=(16u<<20)) && n.fetch_add(1)<60)
+        std::fprintf(stderr,"xone-era: TMPDETACH why=%d size=%zu at=%p resident=%u capture_observers=%zu first_mip=%u\n",TMPWHY,window.tracked_resource.size,
+            static_cast<unsigned char*>(window.tracked_resource.allocation)+window.tracked_resource.canonical_offset,UINT(window.resident),window.capture_observers,window.first_mip);}
     for(const auto& key:window.watch_keys) {
         auto found=watched_physical.find(key);if(found==watched_physical.end())continue;
         auto& page=found->second;std::erase(page.windows,&window);
@@ -3010,7 +3010,7 @@ static bool arm_dirty_pages(std::shared_ptr<DirtyPages>& tracker,std::uintptr_t 
     for(auto watched=watched_virtual.lower_bound(base);watched!=watched_virtual.end() && watched->first<end;++watched) {
         if(!watched->second.first)continue;
         const auto owners=watched_physical.at(watched->second).windows;
-        if(std::any_of(owners.begin(),owners.end(),[](const auto* image){return image->queued || image->resident || image->pending_cpu ||
+        if(std::any_of(owners.begin(),owners.end(),[](const auto* image){return image->capture_observers || image->queued || image->resident || image->pending_cpu ||
             image->active || image->cpu || image->preparing || image->completing;}))return false;
         if(FAILED(reset_gpu_windows(owners)))return false;
     }

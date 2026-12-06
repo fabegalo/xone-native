@@ -109,6 +109,7 @@ struct RecordedCommand;
 HRESULT capture_frame_immediate(Context*,std::shared_ptr<RecordedCommand>,std::function<HRESULT()>,bool);
 void capture_frame_boundary(struct Device*);
 void capture_frame_unrepresented(struct Device*,const char*);
+void capture_frame_cpu_update(struct GraphicsObject*);
 void capture_frame_present_input(struct DxgiObject*,struct Texture*);
 void capture_frame_present_output(struct DxgiObject*,ID3D12Resource*);
 struct DeferredBuffer {
@@ -5161,7 +5162,6 @@ HRESULT clear_view(Context* self,BufferView* view,const FLOAT* color,FLOAT depth
     return hr;
 }
 HRESULT generate_mips(Context* self,BufferView* view) try {
-    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && graphics_worker(self->device) && !self->deferred)capture_frame_unrepresented(self->device,"generate_mips");
     if(!view) return S_OK; // Reference 140586630 returns no view for null, so 1405867a0 queues nothing.
     if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return generate_mips(self,view);});
     std::unique_lock submission(self->device->list_execution,std::defer_lock);
@@ -5188,6 +5188,13 @@ HRESULT generate_mips(Context* self,BufferView* view) try {
     if(self->deferred) {
         auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::generate_mips;
         command->view=view;view_add_ref(view);self->recording.push_back(std::move(command));return S_OK;
+    }
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && !inside_graphics_capture) {
+        auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::generate_mips;
+        command->view=view;view_add_ref(view);submission.unlock();
+        const auto recorded=capture_frame_immediate(self,command,[self,command]{return generate_mips(self,command->view);},false);
+        if(recorded!=S_FALSE)return recorded;
+        submission.lock();
     }
     auto& transfer=self->device->mip_transfers[view->srv_desc.Format];
     if(!transfer) {
@@ -5243,7 +5250,6 @@ HRESULT generate_mips(Context* self,BufferView* view) try {
 // Reference 1401ed300 records (SRV, MinLOD) in context order; streaming titles raise the
 // clamp as mips become resident. The clamp lives in the view, as in the native SRD.
 HRESULT set_srv_min_lod(Context* self,BufferView* view,FLOAT lod) try {
-    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && graphics_worker(self->device) && !self->deferred)capture_frame_unrepresented(self->device,"set_srv_min_lod");
     if(!view)return S_OK; // Reference 1401ed300 ignores a null view.
     if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return set_srv_min_lod(self,view,lod);});
     if(view->vtable!=srv_vtable().data() || view->device!=self->device || !view->resource ||
@@ -5264,6 +5270,12 @@ HRESULT set_srv_min_lod(Context* self,BufferView* view,FLOAT lod) try {
     if(self->deferred) {
         auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::min_lod;command->depth=lod;
         command->view=view;view_add_ref(view);self->recording.push_back(std::move(command));return S_OK;
+    }
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && !inside_graphics_capture) {
+        auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::min_lod;command->depth=lod;
+        command->view=view;view_add_ref(view);
+        const auto recorded=capture_frame_immediate(self,command,[self,command]{return set_srv_min_lod(self,command->view,command->depth);},false);
+        if(recorded!=S_FALSE)return recorded;
     }
     std::lock_guard submission(self->device->list_execution);
     if(*clamp==lod)return S_OK;
@@ -7078,12 +7090,19 @@ HRESULT execute_update(const RecordedCommand& command) {
     auto* resource=reinterpret_cast<GraphicsObject*>(command.update_resource.Get());
     auto* device=resource->vtable==buffer_vtable().data() ? static_cast<Buffer*>(resource)->device : static_cast<Texture*>(resource)->device;
     if(!graphics_worker(device))return graphics_call(device,[&] {return execute_update(command);});
-    if(graphics_frame_capture_requested.load(std::memory_order_relaxed))capture_frame_unrepresented(device,"execute_update");
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && !inside_graphics_capture) {
+        auto saved=std::make_shared<RecordedCommand>();saved->kind=RecordedCommand::update;saved->update_resource=command.update_resource;
+        saved->update_subresource=command.update_subresource;saved->update_offset=command.update_offset;
+        saved->update_row_pitch=command.update_row_pitch;saved->update_slice_pitch=command.update_slice_pitch;saved->update_bytes=command.update_bytes;
+        const auto recorded=capture_frame_immediate(device->immediate,saved,[saved]{return execute_update(*saved);},false);
+        if(recorded!=S_FALSE)return recorded;
+    }
     const bool buffer=resource->vtable==buffer_vtable().data();
     auto& gpu=buffer ? static_cast<Buffer*>(resource)->gpu : static_cast<Texture*>(resource)->gpu;
     void* canonical=nullptr;
     HRESULT hr=map_title_gpu_resource(gpu,&canonical,true);
     if(FAILED(hr)) return hr;
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed))capture_frame_cpu_update(resource);
     if(buffer) std::memcpy(static_cast<std::uint8_t*>(canonical)+command.update_offset,command.update_bytes.data(),command.update_bytes.size());
     else {
         auto* texture=static_cast<Texture*>(resource);

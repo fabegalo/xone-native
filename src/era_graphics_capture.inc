@@ -21,7 +21,8 @@ template<class T> CaptureBytes capture_pod_bytes(const T& value) {capture::Write
 bool capture_draw_operation(UINT kind) {return kind==RecordedCommand::draw || kind==RecordedCommand::draw_indexed || kind==RecordedCommand::dispatch;}
 bool capture_supported_operation(UINT kind) {
     return capture_draw_operation(kind) || kind==RecordedCommand::clear_color || kind==RecordedCommand::clear_depth ||
-        kind==RecordedCommand::clear_uav || kind==RecordedCommand::copy_resource || kind==RecordedCommand::resolve;
+        kind==RecordedCommand::clear_uav || kind==RecordedCommand::generate_mips || kind==RecordedCommand::min_lod ||
+        kind==RecordedCommand::update || kind==RecordedCommand::copy_resource || kind==RecordedCommand::resolve;
 }
 
 struct CaptureBuilder {
@@ -137,13 +138,21 @@ struct CaptureBuilder {
             if(!capture_supported_operation(original->kind))throw capture::Error("unrepresented command-list operation");
             capture::Writer command;command.pod(UINT(original->kind));
             if(!capture_draw_operation(original->kind)) {
-                if(original->kind==RecordedCommand::copy_resource || original->kind==RecordedCommand::resolve) {
+                if(original->kind==RecordedCommand::update) {
+                    auto* target=reinterpret_cast<GraphicsObject*>(original->update_resource.Get());
+                    command.pod(this->object(target));command.pod(original->update_subresource);command.pod(original->update_offset);
+                    command.pod(original->update_row_pitch);command.pod(original->update_slice_pitch);command.blob(original->update_bytes);this->use(target,true);
+                } else if(original->kind==RecordedCommand::copy_resource || original->kind==RecordedCommand::resolve) {
                     auto* destination=reinterpret_cast<GraphicsObject*>(original->update_resource.Get());
                     command.pod(this->object(destination));command.pod(this->object(reinterpret_cast<GraphicsObject*>(original->copy_source.Get())));
                     const auto& r=original->copy_region;
                     command.pod(std::array<UINT,5>{r.destination_subresource,r.x,r.y,r.z,r.source_subresource});command.pod(r.box);
                     command.pod(UINT(r.has_box));command.pod(UINT(original->partial_copy));command.pod(original->count);this->use(destination,true);
                 } else {
+                    if(original->kind==RecordedCommand::generate_mips && original->view)this->use(original->view->resource,true);
+                    if(original->kind==RecordedCommand::min_lod) {
+                        UINT first=0;if(!original->view || !srv_mip_clamp(original->view->native_srv,first))throw capture::Error("unsupported captured LOD view");
+                    }
                     command.pod(this->object(original->view));command.pod(original->color);command.pod(original->depth);
                     command.pod(original->clear_flags);command.pod(original->stencil);command.pod(original->clear_values);command.pod(UINT(original->uav_float));
                 }
@@ -262,6 +271,15 @@ void stop_frame_capture(const char* reason) {
     std::fprintf(stderr,"xone-era: whole-frame capture refused: %s\n",reason);
     capture_frame.reset();capture_configuration.reset();graphics_capture_requested=false;graphics_frame_capture_requested=false;
 }
+void capture_frame_cpu_update(GraphicsObject* resource) {
+    // The enclosing capture operation owns the configuration lock. Map just admitted this known CPU writer;
+    // later, unrelated writes still fail completed(), including writes through another observed alias.
+    if(!inside_graphics_capture || !capture_frame)return;
+    for(auto& entry:capture_frame->builder.used)if(entry.object==resource) {
+        const auto hr=title_gpu_capture_cpu_epochs(entry.watch,entry.writes,entry.reads);
+        if(FAILED(hr))stop_frame_capture("UpdateSubresource invalidated observation");return;
+    }
+}
 void capture_frame_unrepresented(Device* device,const char* operation) {
     if(inside_graphics_capture)return;CaptureScope inside;std::lock_guard lock(capture_configuration_mutex);
     if(capture_frame && capture_frame->builder.device==device)stop_frame_capture(operation);
@@ -281,7 +299,7 @@ HRESULT capture_frame_immediate(Context* self,std::shared_ptr<RecordedCommand> c
             capture_frame->packet(1,0,capture_frame->builder.encode(&list,inherited,versions));
         }catch(const std::exception& e){stop_frame_capture(e.what());return S_FALSE;}
         try {const auto result=operation();if(FAILED(result))stop_frame_capture("immediate operation failed");
-            else try {capture_frame->completed();}catch(const std::exception& e){stop_frame_capture(e.what());}return result;}
+            else if(capture_frame)try {capture_frame->completed();}catch(const std::exception& e){stop_frame_capture(e.what());}return result;}
         catch(...) {stop_frame_capture("immediate operation raised");throw;}
     },preserve_batch);
 }
@@ -343,7 +361,7 @@ HRESULT capture_command_list(Context* self,CommandList* list,const std::shared_p
             try {capture_frame->packet(0,list->context_flags,capture_frame->builder.encode(list,*inherited,*versions));}
             catch(const std::exception& e){stop_frame_capture(e.what());return S_FALSE;}
             try {const auto result=execute_command_list(self,list,*inherited,*versions);if(FAILED(result))stop_frame_capture("command list failed");
-                else try {capture_frame->completed();}catch(const std::exception& e){stop_frame_capture(e.what());}return result;}
+                else if(capture_frame)try {capture_frame->completed();}catch(const std::exception& e){stop_frame_capture(e.what());}return result;}
             catch(...) {stop_frame_capture("command list raised");throw;}
         },true);
     }
@@ -566,6 +584,7 @@ struct CaptureObjects {
     std::vector<Microsoft::WRL::ComPtr<IUnknown>> objects{1};
     std::vector<CaptureObject> kinds{CaptureObject::buffer};
     std::vector<std::pair<Texture*,TitleGpuClearState>> initial_clears;
+    std::vector<std::pair<BufferView*,FLOAT>> initial_lods;
     CaptureObjects(Device* d,const CaptureDocument& f,CaptureMemory& m):device(d),document(f),memory(m) {}
     template<class T> T* get(UINT id) const {
         if(!id)return nullptr;if(id>=objects.size())throw capture::Error("capture object reference is not backwards");
@@ -652,7 +671,8 @@ struct CaptureObjects {
                     if(SUCCEEDED(hr) && resource->vtable==texture_vtable().data()) {
                         auto* view=static_cast<BufferView*>(raw);UINT first=0;auto* requested=srv_mip_clamp(native,first);auto* clamp=srv_mip_clamp(view->native_srv,first);
                         if(requested && clamp){if(!std::isfinite(*requested) || *requested<0)throw capture::Error("invalid captured LOD");*clamp=*requested;
-                            device->d3d12->CreateShaderResourceView(static_cast<Texture*>(resource)->gpu.resource,&view->native_srv,view->host);view->applied_min_lod=*clamp;}
+                            device->d3d12->CreateShaderResourceView(static_cast<Texture*>(resource)->gpu.resource,&view->native_srv,view->host);view->applied_min_lod=*clamp;
+                            initial_lods.emplace_back(view,*clamp);}
                     }break;}
                 case 3:{auto desc=in.pod<D3D11_UNORDERED_ACCESS_VIEW_DESC>();hr=device_create_uav(device,resource,&desc,&raw);break;}
                 default:throw capture::Error("invalid captured view type");}break;
@@ -702,6 +722,27 @@ struct CaptureObjects {
             if(capture_draw_operation(kind)) {
                 command->count=in.pod<UINT>();command->first=in.pod<UINT>();command->base=in.pod<INT>();command->instances=in.pod<UINT>();command->first_instance=in.pod<UINT>();
                 command->indirect_buffer=reinterpret_cast<IUnknown*>(get<Buffer>(in.pod<UINT>()));command->indirect_offset=in.pod<UINT>();command->state=state(in.blob(1u<<20));
+            } else if(kind==RecordedCommand::update) {
+                auto* target=get<GraphicsObject>(in.pod<UINT>());if(!target)throw capture::Error("captured update has no resource");
+                command->update_resource=reinterpret_cast<IUnknown*>(target);command->update_subresource=in.pod<UINT>();command->update_offset=in.pod<UINT>();
+                command->update_row_pitch=in.pod<UINT>();command->update_slice_pitch=in.pod<UINT>();const auto data=in.blob(capture::byte_limit);
+                if(target->vtable==buffer_vtable().data()) {
+                    const auto& desc=static_cast<Buffer*>(target)->desc.standard;
+                    if(desc.Usage!=D3D11_USAGE_DEFAULT || (desc.BindFlags&D3D11_BIND_DEPTH_STENCIL) || command->update_subresource || command->update_offset>desc.ByteWidth ||
+                        data.empty() || data.size()>desc.ByteWidth-command->update_offset ||
+                        (command->update_row_pitch && command->update_row_pitch!=data.size()) ||
+                        (command->update_slice_pitch && command->update_slice_pitch!=data.size()) ||
+                        ((desc.BindFlags&D3D11_BIND_CONSTANT_BUFFER) && (command->update_offset || data.size()!=desc.ByteWidth)))throw capture::Error("invalid captured buffer update range");
+                } else {
+                    auto* texture=static_cast<Texture*>(target);const auto& desc=texture->desc.standard;
+                    if(desc.Usage!=D3D11_USAGE_DEFAULT || desc.SampleDesc.Count!=1 || (desc.BindFlags&D3D11_BIND_DEPTH_STENCIL) ||
+                        command->update_offset || command->update_subresource>=UINT64(desc.MipLevels)*(texture->volume ? 1:desc.ArraySize))throw capture::Error("invalid captured texture update range");
+                    UINT rows=0;UINT64 row_bytes=0;D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+                    device->d3d12->GetCopyableFootprints(&texture->layout.resource_desc,command->update_subresource,1,0,&footprint,&rows,&row_bytes,nullptr);
+                    if(!row_bytes || command->update_row_pitch!=row_bytes || command->update_slice_pitch!=row_bytes*rows ||
+                        data.size()!=row_bytes*rows*footprint.Footprint.Depth)throw capture::Error("invalid captured update pitches/payload");
+                }
+                command->update_bytes.assign(data.begin(),data.end());
             } else if(kind==RecordedCommand::copy_resource || kind==RecordedCommand::resolve) {
                 auto* destination=get<GraphicsObject>(in.pod<UINT>());auto* source=get<GraphicsObject>(in.pod<UINT>());
                 if(!destination || !source || (kind==RecordedCommand::resolve &&
@@ -712,10 +753,13 @@ struct CaptureObjects {
                 command->partial_copy=partial!=0;command->count=in.pod<UINT>();
             } else {
                 field(in,command->view);if(!command->view)throw capture::Error("captured operation has no view");
-                const UINT type=kind==RecordedCommand::clear_color ? 0:kind==RecordedCommand::clear_depth ? 1:3;
+                const UINT type=kind==RecordedCommand::clear_color ? 0:kind==RecordedCommand::clear_depth ? 1:(kind==RecordedCommand::generate_mips || kind==RecordedCommand::min_lod) ? 2:3;
                 if(command->view->view_type!=type)throw capture::Error("captured operation view type mismatch");
                 command->color=in.pod<decltype(command->color)>();command->depth=in.pod<FLOAT>();command->clear_flags=in.pod<UINT>();command->stencil=in.pod<UINT8>();
                 command->clear_values=in.pod<decltype(command->clear_values)>();const auto floating=in.pod<UINT>();if(floating>1)throw capture::Error("invalid captured UAV clear mode");command->uav_float=floating!=0;
+                if(kind==RecordedCommand::min_lod) {
+                    UINT first=0;if(!std::isfinite(command->depth) || command->depth<0 || !srv_mip_clamp(command->view->native_srv,first))throw capture::Error("invalid captured LOD operation");
+                }
             }
             in.end();list->commands.push_back(std::move(command));
         }
@@ -832,6 +876,9 @@ HRESULT replay_immediate(Context* context,const RecordedCommand& command) {
     if(command.kind==RecordedCommand::clear_color || command.kind==RecordedCommand::clear_depth)return clear_view(context,command.view,
         command.kind==RecordedCommand::clear_color ? command.color.data():nullptr,command.depth,command.clear_flags,command.stencil);
     if(command.kind==RecordedCommand::clear_uav)return clear_uav(context,command.view,&command.clear_values,command.uav_float);
+    if(command.kind==RecordedCommand::generate_mips)return generate_mips(context,command.view);
+    if(command.kind==RecordedCommand::min_lod)return set_srv_min_lod(context,command.view,command.depth);
+    if(command.kind==RecordedCommand::update)return execute_update(command);
     if(command.kind==RecordedCommand::copy_resource)return copy_resource(context,reinterpret_cast<GraphicsObject*>(command.update_resource.Get()),reinterpret_cast<GraphicsObject*>(command.copy_source.Get()),command.partial_copy ? &command.copy_region:nullptr);
     if(command.kind==RecordedCommand::resolve)return resolve_resource(context,reinterpret_cast<Texture*>(command.update_resource.Get()),command.copy_region.destination_subresource,
         reinterpret_cast<Texture*>(command.copy_source.Get()),command.copy_region.source_subresource,DXGI_FORMAT(command.count));
@@ -872,7 +919,8 @@ HRESULT replay_graphics_capture(const std::wstring& path,const std::wstring& sys
     }
     std::vector<CapturePass> measurements;std::string reference;const auto session_start=timing_tick();
     for(UINT pass=0;pass<passes;++pass) {
-        memory.restore();graphics_call(device,[&]{for(const auto& [texture,clear]:objects.initial_clears)texture->gpu.clear=clear;});
+        memory.restore();graphics_call(device,[&]{for(const auto& [texture,clear]:objects.initial_clears)texture->gpu.clear=clear;
+            for(const auto& [view,lod]:objects.initial_lods)capture_require(set_srv_min_lod(context,view,lod),"restore replay LOD");});
         gpu_span.prepare();reset_capture_counters();const auto started=timing_tick();gpu_span.submit(0);
         if(document.whole_frame()) {
             for(SIZE_T i=0;i<document.packets.size();++i) {

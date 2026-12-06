@@ -347,6 +347,71 @@ HRESULT linear_sample_copy(void*, bool into, void* linear, void* canonical, UINT
     return S_OK;
 }
 }
+int large_buffer_ingress(ID3D12Device* device) {
+    // Exact byte count and 16-byte placement from the slow FH2 raw SRV; independently generated contents.
+    constexpr SIZE_T bytes=62128404,timestamp_offset=(bytes+255)&~SIZE_T(255);
+    constexpr UINT64 attributes=0x04034000; // Ordinary DDR exercises the fallback when graphics page tracking is unavailable.
+    const auto allocate=reinterpret_cast<void*(WINAPI*)(SIZE_T,UINT64)>(resolve_kernelx({"kernelx.dll","XMemAllocDefault",0}));
+    const auto release=reinterpret_cast<void(WINAPI*)(void*,UINT64)>(resolve_kernelx({"kernelx.dll","XMemFreeDefault",0}));
+    auto* allocation=static_cast<BYTE*>(allocate(bytes+32,attributes));if(!allocation)return 1;
+    std::memset(allocation,0x5a,bytes+32);auto* canonical=allocation+16;
+    for(SIZE_T i=0;i<bytes;++i)canonical[i]=BYTE(i*17+i/4096);
+    TitleGpuResource input;ComPtr<ID3D12CommandQueue> queue;ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;ComPtr<ID3D12Fence> fence;ComPtr<ID3D12QueryHeap> query;ComPtr<ID3D12Resource> output;
+    D3D12_COMMAND_QUEUE_DESC queue_desc{};D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=timestamp_offset+16;
+    desc.Height=desc.DepthOrArraySize=desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const D3D12_QUERY_HEAP_DESC query_desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,2,0};
+    if(acquire_title_gpu_buffer(canonical,bytes,device,input,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK ||
+        FAILED(device->CreateCommandQueue(&queue_desc,IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,allocator.Get(),nullptr,IID_PPV_ARGS(&list))) ||
+        FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence))) ||
+        FAILED(device->CreateQueryHeap(&query_desc,IID_PPV_ARGS(&query))) ||
+        FAILED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&output))))return 1;
+    check(!input.composite,"large borrowed DDR input exercises byte proofs rather than graphics page tracking");
+    UINT64 frequency=0;if(FAILED(queue->GetTimestampFrequency(&frequency)) || !frequency)return 1;
+    const auto thread_cpu=[] {
+        FILETIME created{},exited{},kernel{},user{};
+        if(!GetThreadTimes(GetCurrentThread(),&created,&exited,&kernel,&user))return UINT64{0};
+        return (UINT64(kernel.dwHighDateTime)<<32)+kernel.dwLowDateTime+(UINT64(user.dwHighDateTime)<<32)+user.dwLowDateTime;
+    };
+    const auto ms=[](auto start){return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();};
+    for(UINT pass=0;pass<9;++pass) {
+        if(pass && (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr))))return 1;
+        if(pass==4){canonical[17]^=0x7f;canonical[bytes/2]^=0x3f;canonical[bytes-1]^=0xff;}
+        const bool cache=pass!=6,reused=pass==1 || pass==2 || pass==3 || pass==5 || pass==8;
+        const auto started=std::chrono::steady_clock::now();const auto cpu_start=thread_cpu();UINT64 uploaded=UINT64_MAX,cpu_cycles=0,cpu_cycle_end=0;
+        if(!QueryThreadCycleTime(GetCurrentThread(),&cpu_cycles))return 1;
+        list->EndQuery(query.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
+        if(begin_title_gpu_buffer(input,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true,queue.Get(),cache,&uploaded)!=S_OK)return 1;
+        list->CopyBufferRegion(output.Get(),0,input.resource,0,bytes);
+        if(end_title_gpu_buffer(input,list.Get())!=S_OK)return 1;
+        list->EndQuery(query.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);
+        list->ResolveQueryData(query.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,2,output.Get(),timestamp_offset);
+        std::shared_ptr<void> lease;TitleGpuResource* resources[]{&input};
+        if(FAILED(list->Close()) || prepare_title_gpu_submission(resources,lease)!=S_OK)return 1;
+        const double producer_ms=ms(started),cpu_ms=double(thread_cpu()-cpu_start)/10000;
+        if(!QueryThreadCycleTime(GetCurrentThread(),&cpu_cycle_end))return 1;
+        ID3D12CommandList* commands[]{list.Get()};queue->ExecuteCommandLists(1,commands);
+        if(FAILED(queue->Signal(fence.Get(),pass+1)) || publish_title_gpu_submission(lease,queue.Get(),fence.Get(),pass+1)!=S_OK)return 1;
+        HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!event || FAILED(fence->SetEventOnCompletion(pass+1,event)))return 1;
+        const auto waiting=std::chrono::steady_clock::now();const auto done=WaitForSingleObject(event,5000);const double wait_ms=ms(waiting);CloseHandle(event);
+        if(done!=WAIT_OBJECT_0)return 1;
+        const double wall_ms=ms(started);void* mapped=nullptr;const D3D12_RANGE range{0,timestamp_offset+16};
+        if(FAILED(output->Map(0,&range,&mapped)))return 1;
+        const bool exact=!std::memcmp(mapped,canonical,bytes);UINT64 ticks[2];std::memcpy(ticks,static_cast<BYTE*>(mapped)+timestamp_offset,16);
+        const D3D12_RANGE no_write{0,0};output->Unmap(0,&no_write);lease.reset();
+        check(exact && ticks[1]>=ticks[0],"large input preserves every native GPU byte, including CPU edits near both ends and the middle");
+        check(uploaded==(reused ? 0:bytes),"large byte proof reuses unchanged input; raw CPU writes and disabled caching force complete uploads");
+        std::cout<<"large-buffer pass="<<pass<<" uploaded="<<uploaded<<" producer_ms="<<producer_ms<<" cpu_ms="<<cpu_ms<<" cpu_cycles="<<cpu_cycle_end-cpu_cycles
+            <<" gpu_submission_ms="<<double(ticks[1]-ticks[0])*1000/double(frequency)<<" fence_wait_ms="<<wait_ms<<" wall_ms="<<wall_ms<<" exact="<<exact<<'\n';
+    }
+    check(std::all_of(allocation,allocation+16,[](BYTE b){return b==0x5a;}) &&
+        std::all_of(canonical+bytes,canonical+bytes+16,[](BYTE b){return b==0x5a;}),"large input preserves placement guards");
+    if(release_title_gpu_resource(input,fence.Get(),9)!=S_OK)return 1;
+    forget_title_gpu_pools(device);release(allocation,attributes);return failures ? 1:0;
+}
 int main(int argc, char** argv) {
     std::cout<<std::unitbuf;
     forget_title_gpu_pools(nullptr); // An absent device keeps the existing no-op cleanup contract.
@@ -382,6 +447,7 @@ int main(int argc, char** argv) {
     const bool software = (adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
     std::wcout << L"adapter=" << adapter_desc.Description << L" software=" << software << L'\n';
     if (!warp && software) return 77;
+    if(argc>=2 && std::strcmp(argv[argc-1],"--large-buffer-ingress")==0)return large_buffer_ingress(device.Get());
     check(!warp || software, "WARP evidence comes from a software adapter");
     using Allocate = void* (WINAPI*)(SIZE_T, ULONGLONG);
     using Release = void (WINAPI*)(void*, ULONGLONG);
@@ -1246,6 +1312,26 @@ int main(int argc, char** argv) {
         check(release_title_gpu_resource(input,batch_fence.Get(),6)==S_OK && !snapshot.unchanged(),
             "buffer retirement invalidates retained snapshot proofs without leaking ownership");
         release(source,attributes);
+    }
+    {
+        constexpr UINT64 graphics_attributes=0x64804000;
+        auto* canonical=static_cast<BYTE*>(allocate(65536,graphics_attributes));if(!canonical)return 1;
+        std::memset(canonical,0x37,65536);TitleGpuResource input;TitleGpuCaptureWatch observation;
+        if(acquire_title_gpu_buffer(canonical,4096,device.Get(),input,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK ||
+            observe_title_gpu_capture(input,0,std::make_shared<int>(1),observation)!=S_OK)return 1;
+        UINT64 before=0,after=0;std::array<BYTE,64> copied{};TitleGpuBufferToken proof;
+        if(title_gpu_capture_cpu_generation(observation,before)!=S_OK)return 1;
+        check(copy_title_gpu_batch_input(input,0,copied.size(),copied.data(),&proof)==S_OK &&
+            std::all_of(copied.begin(),copied.end(),[](BYTE b){return b==0x37;}),"a recorder can snapshot bytes while capture owns their page observation");
+        check(title_gpu_capture_cpu_generation(observation,after)==S_OK && before==after && !proof.unchanged(),
+            "snapshot dirty tracking preserves an active capture observer instead of detaching its guard");
+        canonical[17]=0x7a;
+        check(title_gpu_capture_cpu_generation(observation,after)==S_OK && after>before,
+            "the preserved capture guard still observes an actual subsequent CPU write");
+        observation.state.reset();ComPtr<ID3D12Fence> retired;
+        if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&retired))) ||
+            release_title_gpu_resource(input,retired.Get(),0)!=S_OK)return 1;
+        release(canonical,graphics_attributes);
     }
     for(const SIZE_T bytes:{SIZE_T(16),SIZE_T(127),SIZE_T(4096),SIZE_T(4113),SIZE_T(65543),SIZE_T(4u<<20)}) {
         constexpr UINT64 graphics_attributes=0x64804000;

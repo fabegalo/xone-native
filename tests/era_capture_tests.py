@@ -132,7 +132,21 @@ def changed_frame_reference(source, mode):
             operations.append(at)
         packets.append((start, kind))
     assert reads and writes and operations and packets[-1][1] == 3
-    if mode == 'boundary':
+    mip_operations = [at for at in operations if struct.unpack_from('<I', data, at)[0] == 10]
+    assert len(mip_operations) == 2, 'frame must retain immediate and deferred mip generation'
+    lod_operations = [at for at in operations if struct.unpack_from('<I', data, at)[0] == 14]
+    assert len(lod_operations) == 2, 'frame must retain immediate and deferred LOD changes'
+    updates = [at for at in operations if struct.unpack_from('<I', data, at)[0] == 7]
+    assert len(updates) == 2, 'frame must retain immediate and deferred subresource updates'
+    if mode == 'update_range':
+        struct.pack_into('<I', data, updates[0] + 8, 0xffffffff)
+    elif mode == 'update_payload':
+        data[updates[0] + 32] ^= 1
+    elif mode == 'lod':
+        struct.pack_into('<f', data, lod_operations[0] + 24, float('nan'))
+    elif mode == 'mip_reference':
+        struct.pack_into('<I', data, mip_operations[0] + 4, 0)
+    elif mode == 'boundary':
         first, = struct.unpack_from('<Q', data, boundary)
         struct.pack_into('<Q', data, boundary + 8, first + 2)
     elif mode == 'terminal':
@@ -181,13 +195,13 @@ def main():
                 assert data['scope'] == 'era_frame_stream' and data['frame_count'] == 1
                 assert data['equivalent'] and data['repeatable'] and data['rendering_replay_fps'] > 0
                 assert not data['title_sha256'] and len(data['frame_output_sha256']) == 64
-            for mode in ('boundary', 'terminal', 'operation', 'cpu_write', 'presented_pixels'):
+            for mode in ('boundary', 'terminal', 'operation', 'cpu_write', 'presented_pixels', 'mip_reference', 'lod', 'update_range', 'update_payload'):
                 bad, report = work / f'frame-bad-{mode}.capture', work / f'frame-bad-{mode}.json'
                 bad.write_bytes(changed_frame_reference(frame.read_bytes(), mode))
                 run([runtime, 'replay', bad, '--system-modules', modules, '--report', report, '--passes', '2'], False)
                 assert not report.exists(), 'incomplete or incorrect frame published a success report'
         assert log_path.stat().st_size < 2 * 1024 * 1024
-    print('Capture replay: command streams and adjacent-Present frames, CPU writes/readbacks, depth clears and exact GPU/WARP pixels; 11 invalid references refused')
+    print('Capture replay: command streams and adjacent-Present frames, CPU writes/readbacks, updates, mip generation/LOD, depth clears and exact GPU/WARP pixels; 15 invalid references refused')
 
 
 if __name__ == '__main__':

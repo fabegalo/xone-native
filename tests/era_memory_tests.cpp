@@ -3828,14 +3828,19 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             check(reserve_title_gpu_access(read_access,owner,[](void*){},nullptr,refused_reservation,&reason)==S_FALSE &&
                 !refused_reservation && reason==TitleGpuQueuedFallback::allocator_callback,
                 "pending allocator callbacks also stop new static buffer readers");
+            TitleGpuCaptureWatch pending_capture;
+            check(observe_title_gpu_capture(read_input,0,owner,pending_capture)==S_FALSE && !pending_capture.state && !queued_free_calls,
+                "capture cannot drain an allocator callback while a real reader still owns its pages");
             auto* read_alias=physical ? alias+128:canonical+128;
             const BYTE observed=*read_alias;
             auto writer=std::async(std::launch::async,[&]{*static_cast<volatile BYTE*>(read_alias)=0x61;});
             const bool read_excludes_write=writer.wait_for(std::chrono::milliseconds(20))==std::future_status::timeout;
             reservation.reset();writer.get();
-            drain_title_gpu_allocation_callbacks();
+            check(observe_title_gpu_capture(read_input,0,owner,pending_capture)==S_OK && pending_capture.state,
+                "capture drains retired allocation callbacks before acquiring its observation guard");
             check(observed==0x42 && read_excludes_write && canonical[128]==0x61 && queued_free_calls==1,
                 "DDR and ESRAM static read leases allow CPU reads, exclude alias writes and release callbacks after handoff");
+            pending_capture.state.reset();
             TitleGpuResource watched_input;
             if(acquire_title_gpu_buffer(canonical+128,8192,device.Get(),watched_input,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
             auto capture_owner=std::make_shared<int>(1);std::weak_ptr<void> capture_lifetime=capture_owner;

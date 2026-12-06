@@ -2605,7 +2605,7 @@ struct CaptureObservation {
 }
 HRESULT observe_title_gpu_capture(TitleGpuResource& resource,UINT first_mip,std::shared_ptr<void> owner,TitleGpuCaptureWatch& watch) try {
     watch.state.reset();if(!owner)return E_INVALIDARG;
-    drain_current_gpu_batch();
+    drain_title_gpu_batch();
     std::shared_ptr<void> lease;
     std::lock_guard lock(memory_mutex);
     const TitleGpuQueuedAccess access[]{ {&resource,false,first_mip} };
@@ -2614,6 +2614,8 @@ HRESULT observe_title_gpu_capture(TitleGpuResource& resource,UINT first_mip,std:
     if(ready!=S_OK) {
         std::fprintf(stderr,"xone-era: capture observation refused address=%p offset=%zu bytes=%zu first_mip=%u reason=%u hr=0x%08lX\n",
             resource.allocation,resource.canonical_offset,resource.size,first_mip,UINT(fallback),ready);
+        if(fallback==TitleGpuQueuedFallback::allocator_callback)std::fprintf(stderr,"xone-era: capture allocator boundary active=%zu pending=%zu queued_buffer_accesses=%zu\n",
+            active_graphics_frees,pending_graphics_frees.size(),queued_buffer_accesses);
         return ready;
     }
     auto* source=gpu_window(resource,gpu_backing(resource));

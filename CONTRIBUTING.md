@@ -2,7 +2,7 @@
 
 This is an experimental research project, **not** a game-ready emulator. Small, measurable contributions are welcome: synthetic regression tests, read-only binary inspection, architecture research based on public sources, build fixes, documentation and evidence-backed compatibility improvements.
 
-Read [STATUS.md](STATUS.md) and [docs/M0.md](docs/M0.md) first. Coding agents must follow [AGENTS.md](AGENTS.md) and [CLAUDE.md](CLAUDE.md), including scope restrictions and focused tests. The original Xbox One dashboard is a primary goal; synthetic screenshots or replacement shells never qualify.
+Read the relevant current sections of [STATUS.md](STATUS.md) and [docs/NEXT-TASK.md](docs/NEXT-TASK.md), then the affected code. Coding agents must follow [AGENTS.md](AGENTS.md); [CLAUDE.md](CLAUDE.md) points to the same policy. The approved near-term system UI is a locally recreated Xbox One-style dashboard, labeled `local_recreation` and backed by shared console state. Original retail SystemOS remains a separate future backend; local UI and synthetic frames do not establish original SystemOS execution.
 
 ## Build and test
 

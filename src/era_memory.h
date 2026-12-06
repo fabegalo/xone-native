@@ -120,6 +120,8 @@ HRESULT title_gpu_capture_cpu_epochs(const TitleGpuCaptureWatch& watch,UINT64& w
 HRESULT title_gpu_capture_shared_pages(const TitleGpuCaptureWatch& first,const TitleGpuCaptureWatch& second,bool& shared);
 // A represented CPU writer temporarily unprotects its pages; rearm after its ownership interval ends.
 HRESULT rearm_title_gpu_capture(const TitleGpuCaptureWatch& watch);
+struct TitleGpuCaptureWriter {DWORD thread=0;const void* instruction=nullptr;const void* address=nullptr;std::array<void*,8> stack{};};
+HRESULT title_gpu_capture_writer(const TitleGpuCaptureWatch& watch,TitleGpuCaptureWriter& writer);
 // Snapshot under the existing queued read lease, so the returned generation and bytes agree.
 HRESULT snapshot_title_gpu_capture_observed(const TitleGpuCaptureWatch& watch,std::vector<TitleGpuCaptureSpan>& spans,SIZE_T byte_budget,UINT64& generation,UINT64* publications=nullptr);
 // Linear native rows exclude XG tiling and D3D row padding; false retains legacy capture hashes.

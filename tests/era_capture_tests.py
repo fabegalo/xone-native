@@ -2,6 +2,7 @@
 """Local original-XG capture/replay regression, including independently invalid output references."""
 import hashlib
 import json
+import re
 from pathlib import Path
 import struct
 import subprocess
@@ -119,11 +120,17 @@ def changed_frame_reference(source, mode):
         if struct.unpack_from('<Q', data, c.offset)[0] in [address for _, address in cpu_regions]:
             cpu_mappings.append(c.offset)
         c.offset += 32
+    initial_patches = []
     for _ in range(c.number()):
-        c.offset += 16
-        c.blob()
+        region, offset = c.number('Q'), c.number('Q')
+        start, size = c.blob()
+        initial_patches.append((region + offset, start, size))
+    small_dynamic = None
     for _ in range(c.number()):
-        c.blob()
+        start, size = c.blob()
+        if size >= 44 and struct.unpack_from('<IIIII', data, start) == (0, 32, 2, 4, 0x10000):
+            small_dynamic, = struct.unpack_from('<Q', data, start + 36)
+    assert small_dynamic is not None, 'frame must render with a small dynamic constant snapshot'
     packets, writes, reads, operations = [], [], 0, []
     for _ in range(c.number()):
         start, size = c.blob()
@@ -152,7 +159,14 @@ def changed_frame_reference(source, mode):
     assert len(updates) == 3, 'frame must retain texture updates and a buffer update sharing an observed page/label'
     labels = [at for at in operations if struct.unpack_from('<I', data, at)[0] == 15]
     assert len(labels) == 4, 'frame must retain CPU and resource-alias labels, immediate and deferred'
-    if mode == 'label_schema':
+    if mode == 'small_dynamic_input':
+        for address, start, size in initial_patches:
+            if address <= small_dynamic and small_dynamic + 4 <= address + size:
+                struct.pack_into('<f', data, start + small_dynamic - address, .875)
+                break
+        else:
+            raise AssertionError('dynamic constant has no recorded input bytes')
+    elif mode == 'label_schema':
         struct.pack_into('<I', data, schema_at, 6)
     elif mode == 'cpu_mapping':
         struct.pack_into('<I', data, cpu_mappings[0] + 24, 0)
@@ -215,6 +229,8 @@ def main():
                 assert not report.exists(), 'invalid output reference published a success report'
             frame = work / 'frame.capture'
             run([loader, '--xg-graphics', modules / 'combase.dll', modules / 'xg_x.dll', '--capture-frame', frame])
+            log.flush()
+            assert re.search(r'constant_ingress_reads=[1-9][0-9]*', log_path.read_text(errors='replace')), 'capture did not validate actual immutable constant ingress'
             for warp in (False, True):
                 report = work / f'frame-{warp}.json'
                 run([runtime, 'replay', frame, '--system-modules', modules, '--report', report, '--passes', '4'] + (['--warp'] if warp else []))
@@ -222,13 +238,13 @@ def main():
                 assert data['scope'] == 'era_frame_stream' and data['frame_count'] == 1
                 assert data['equivalent'] and data['repeatable'] and data['rendering_replay_fps'] > 0
                 assert not data['title_sha256'] and len(data['frame_output_sha256']) == 64
-            for mode in ('boundary', 'terminal', 'operation', 'cpu_write', 'presented_pixels', 'mip_reference', 'lod', 'update_range', 'update_payload', 'label_address', 'label_alignment', 'label_value', 'label_schema', 'cpu_mapping', 'cpu_region_overflow'):
+            for mode in ('boundary', 'terminal', 'operation', 'cpu_write', 'presented_pixels', 'mip_reference', 'lod', 'update_range', 'update_payload', 'label_address', 'label_alignment', 'label_value', 'label_schema', 'cpu_mapping', 'cpu_region_overflow', 'small_dynamic_input'):
                 bad, report = work / f'frame-bad-{mode}.capture', work / f'frame-bad-{mode}.json'
                 bad.write_bytes(changed_frame_reference(frame.read_bytes(), mode))
                 run([runtime, 'replay', bad, '--system-modules', modules, '--report', report, '--passes', '2'], False)
                 assert not report.exists(), 'incomplete or incorrect frame published a success report'
         assert log_path.stat().st_size < 2 * 1024 * 1024
-    print('Capture replay: adjacent-Present frames, CPU/resource-alias labels at real fences, updates/mips/LOD, exact GPU/WARP pixels; 21 invalid references refused')
+    print('Capture replay: adjacent-Present frames, immutable dynamic-constant ingress, CPU/resource-alias labels, exact GPU/WARP pixels; 22 invalid references refused')
 
 
 if __name__ == '__main__':

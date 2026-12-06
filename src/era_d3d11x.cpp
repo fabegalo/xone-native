@@ -111,6 +111,8 @@ void capture_frame_boundary(struct Device*);
 void capture_frame_unrepresented(struct Device*,const char*);
 void capture_frame_cpu_update(struct GraphicsObject*,const RecordedCommand&);
 void capture_frame_cpu_update_end();
+void capture_frame_operation(UINT,SIZE_T);
+void capture_frame_constant_input(Context*,UINT,UINT,const D3D12_CONSTANT_BUFFER_VIEW_DESC&) noexcept;
 HRESULT capture_frame_publish_label(void*,UINT);
 void capture_frame_present_input(struct DxgiObject*,struct Texture*);
 void capture_frame_present_output(struct DxgiObject*,ID3D12Resource*);
@@ -4602,6 +4604,10 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
                       std::vector<std::pair<ConstantCacheKey,D3D12_CONSTANT_BUFFER_VIEW_DESC>>* draw_cache=nullptr,
                       bool* did_copy=nullptr) {
     out={};if(did_copy)*did_copy=false;
+    struct CaptureInput {
+        Context* self;UINT stage,slot;const D3D12_CONSTANT_BUFFER_VIEW_DESC& out;
+        ~CaptureInput(){if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && out.BufferLocation && out.SizeInBytes)capture_frame_constant_input(self,stage,slot,out);}
+    } capture_input{self,stage,slot,out};
     if(const auto captured=self->captured_constants.find({stage,slot});captured!=self->captured_constants.end()) {
         out=captured->second.desc;
         windows.insert(windows.end(),captured->second.windows.begin(),captured->second.windows.end());
@@ -7746,6 +7752,7 @@ HRESULT execute_command_list(Context* self,CommandList* list,const Context& inhe
     } batch_scope(self);
     for(SIZE_T i=0;i<list->commands.size();++i) {
         auto& command=*list->commands[i];
+        if(graphics_frame_capture_requested.load(std::memory_order_relaxed))capture_frame_operation(UINT(command.kind),i);
         if(command.kind!=RecordedCommand::draw && command.kind!=RecordedCommand::draw_indexed && command.kind!=RecordedCommand::execute_list){if(self->draw_batch && self->draw_batch->draws)++TMPFIN[8];finish_draw_batch(self);}
         HRESULT hr=E_OUTOFMEMORY;
         try {

@@ -1339,6 +1339,25 @@ int main(int argc, char** argv) {
         canonical[18]=0x7b;
         check(title_gpu_capture_cpu_generation(observation,after)==S_OK && after>before,
             "rearming after a represented writer detects a later CPU write on the same page");
+        TitleGpuCaptureWriter writer;
+        check(title_gpu_capture_writer(observation,writer)==S_OK && writer.thread==GetCurrentThreadId() && writer.instruction && writer.address==canonical+18,
+            "a capture CPU generation identifies the actual faulting writer without walking its exception stack");
+        TitleGpuResource constant_slice;TitleGpuCaptureWatch small_watch;
+        if(acquire_title_gpu_buffer(canonical+128,32,device.Get(),constant_slice,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK ||
+            observe_title_gpu_capture(constant_slice,0,std::make_shared<int>(2),small_watch)!=S_OK)return 1;
+        std::array<BYTE,32> before_small{},after_small{};UINT64 small_before=0,small_after=0;
+        if(copy_title_gpu_batch_input(constant_slice,0,32,before_small.data())!=S_OK || title_gpu_capture_cpu_generation(small_watch,small_before)!=S_OK ||
+            rearm_title_gpu_capture(small_watch)!=S_OK)return 1;
+        canonical[256]=0x79; // An allocator header outside this constant shares its physical page.
+        check(title_gpu_capture_cpu_generation(small_watch,small_after)==S_OK && small_after>small_before &&
+            copy_title_gpu_batch_input(constant_slice,0,32,after_small.data())==S_OK && before_small==after_small,
+            "a neighboring CPU write changes the page epoch while the exact constant input remains unchanged");
+        if(rearm_title_gpu_capture(small_watch)!=S_OK)return 1;
+        canonical[128]=0x7a;
+        check(copy_title_gpu_batch_input(constant_slice,0,32,after_small.data())==S_OK && before_small!=after_small,
+            "a write inside the constant changes the consumed bytes instead of receiving a neighbor-write exemption");
+        small_watch.state.reset();ComPtr<ID3D12Fence> small_retired;
+        if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&small_retired))) || release_title_gpu_resource(constant_slice,small_retired.Get(),0)!=S_OK)return 1;
         observation.state.reset();ComPtr<ID3D12Fence> retired;
         if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&retired))) ||
             release_title_gpu_resource(input,retired.Get(),0)!=S_OK)return 1;

@@ -240,6 +240,7 @@ struct GpuWindow {
     SIZE_T queued_readers=0,queued_writers=0;
     SIZE_T capture_observers=0;
     UINT64 capture_cpu_generation=0,capture_cpu_publications=0,capture_registration=0;
+    TitleGpuCaptureWriter capture_writer;
     std::shared_ptr<GpuWindow> queued_guard; // Reuse this representation's physical-page registration.
     void(*queued_notify)(void*)=nullptr;
     void* queued_context=nullptr;
@@ -1961,7 +1962,7 @@ HRESULT seal_tracked_window(GpuWindow& window) {
     SetLastError(last_error);return hr;
 }
 thread_local UINT capture_snapshot_depth=0;
-HRESULT access_watched(WatchedPage& page,bool write,bool wait=true) {
+HRESULT access_watched(WatchedPage& page,bool write,bool wait=true,const void* instruction=nullptr,const void* address=nullptr) {
     for(auto* window:page.windows) {
         if(window->queued && (write || !window->read_only)) {window->request_queued();return E_PENDING;}
         // Reference 1401ddfa0/1401de320 preserves clean CPU reads; prior GPU writes still need publication.
@@ -1981,10 +1982,17 @@ HRESULT access_watched(WatchedPage& page,bool write,bool wait=true) {
         // Keep mapping/alias metadata for reuse, and preserve protection required by other pending images.
         try {
             const auto invalidated=page.windows;
+            TitleGpuCaptureWriter writer;
+            if(std::any_of(invalidated.begin(),invalidated.end(),[](const auto* window){return window->capture_observers!=0;})) {
+                writer.thread=GetCurrentThreadId();writer.instruction=instruction;writer.address=address;
+                if(!instruction)(void)CaptureStackBackTrace(1,UINT(writer.stack.size()),writer.stack.data(),nullptr);
+            }
             for(auto* window:invalidated) {
                 window->resident=false;
                 // One fault unseals the whole registered window, including writes on later pages.
-                if(window->capture_observers)++window->capture_cpu_generation;
+                if(window->capture_observers) {
+                    ++window->capture_cpu_generation;window->capture_writer=writer;
+                }
             }
             for(auto* window:invalidated){const auto hr=seal_tracked_window(*window);if(FAILED(hr))return hr;}
             if(!invalidated.empty())return S_OK;
@@ -2063,7 +2071,7 @@ LONG CALLBACK gpu_memory_fault(EXCEPTION_POINTERS* exception) {
             entry=watched_virtual.find(address);if(entry==watched_virtual.end())return EXCEPTION_CONTINUE_SEARCH;
             if(!entry->second.first)return retired_fault();
         }
-        const HRESULT hr=access_watched(watched_physical.at(entry->second),record->ExceptionInformation[0]==1);
+        const HRESULT hr=access_watched(watched_physical.at(entry->second),record->ExceptionInformation[0]==1,true,record->ExceptionAddress,reinterpret_cast<void*>(record->ExceptionInformation[1]));
         if(FAILED(hr)) {
             std::fprintf(stderr,"xone-era: tracked CPU access failed 0x%08lX at %p\n",hr,reinterpret_cast<void*>(address));
             return EXCEPTION_CONTINUE_SEARCH;
@@ -2452,7 +2460,7 @@ HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait,b
             return !window->resident && !window->pending_cpu && !window->queued_fence && !window->active &&
                 !window->preparing && !window->completing && window->sealed && window->sealed_access==PAGE_READWRITE;
         }))continue;
-        const auto hr=access_watched(page,write,wait);
+        const auto hr=access_watched(page,write,wait,nullptr,address);
         if(hr==E_PENDING && wait && retry_active && std::any_of(page.windows.begin(),page.windows.end(),[](const auto* w){return w->queued || (w->batch_request && w->active_thread!=GetCurrentThreadId());})) {
             retry=true;break;
         }
@@ -2628,6 +2636,11 @@ HRESULT title_gpu_capture_cpu_epochs(const TitleGpuCaptureWatch& watch,UINT64& g
     std::lock_guard lock(memory_mutex);
     if(!observation->valid())return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
     generation=observation->guard->capture_cpu_generation;publications=observation->guard->capture_cpu_publications;return S_OK;
+}
+HRESULT title_gpu_capture_writer(const TitleGpuCaptureWatch& watch,TitleGpuCaptureWriter& writer) {
+    if(!watch.state)return E_INVALIDARG;const auto observation=std::static_pointer_cast<CaptureObservation>(watch.state);
+    std::lock_guard lock(memory_mutex);if(!observation->valid())return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
+    writer=observation->guard->capture_writer;return S_OK;
 }
 HRESULT title_gpu_capture_shared_pages(const TitleGpuCaptureWatch& first,const TitleGpuCaptureWatch& second,bool& shared) try {
     shared=false;if(!first.state || !second.state)return E_INVALIDARG;

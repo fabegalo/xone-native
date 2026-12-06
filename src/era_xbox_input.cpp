@@ -156,12 +156,18 @@ struct HostInput {
         return n && n < 16 ? DWORD(wcstoul(value, nullptr, 10)) : 0ul;
     }();
     // Opt-in integration input on the existing test pad; never overrides a physical controller.
-    const DWORD test_drive = [] {
+    // XONE_ERA_TEST_DRIVE_AFTER_MS moves the A-to-drive switch (default 120000) for slow storage mounts.
+    const DWORD drive_after = [] {
+        wchar_t value[16]{};const DWORD n=GetEnvironmentVariableW(L"XONE_ERA_TEST_DRIVE_AFTER_MS",value,16);
+        const auto after=n && n<16 ? DWORD(wcstoul(value,nullptr,10)) : 0ul;
+        return after>=10000 && after<=300000 ? after : 120000ul;
+    }();
+    const DWORD test_drive = [this] {
         wchar_t value[16]{};const DWORD n=GetEnvironmentVariableW(L"XONE_ERA_TEST_DRIVE_MS",value,16);
         if(!n || n>=16)return 0ul;
         wchar_t* end=nullptr;const auto duration=wcstoul(value,&end,10);
-        if(!end || *end || duration<=120000 || duration>600000)return 0ul;
-        std::fprintf(stderr,"xone-era: synthetic test-pad drive enabled for %lu ms; controls begin after 120000 ms\n",duration);
+        if(!end || *end || duration<=drive_after || duration>600000)return 0ul;
+        std::fprintf(stderr,"xone-era: synthetic test-pad drive enabled for %lu ms; controls begin after %lu ms\n",duration,drive_after);
         return DWORD(duration);
     }();
     const ULONGLONG test_start=GetTickCount64();
@@ -174,10 +180,10 @@ struct HostInput {
         else if (error) return error;
         if(test_drive && error==ERROR_SUCCESS)return error;
         const auto elapsed=GetTickCount64()-test_start;
-        if(auto_a && (!test_drive || elapsed<120000) && GetTickCount64() % (auto_a < 300 ? 300 : auto_a) < 150)
+        if(auto_a && (!test_drive || elapsed<drive_after) && GetTickCount64() % (auto_a < 300 ? 300 : auto_a) < 150)
             out->Gamepad.wButtons |= XINPUT_GAMEPAD_A;
-        if(test_drive && error==ERROR_DEVICE_NOT_CONNECTED && elapsed>=120000 && elapsed<test_drive) {
-            const auto phase=(elapsed-120000)%16000;
+        if(test_drive && error==ERROR_DEVICE_NOT_CONNECTED && elapsed>=drive_after && elapsed<test_drive) {
+            const auto phase=(elapsed-drive_after)%16000;
             out->Gamepad.bRightTrigger=phase<8000 || phase>=12000 ? 255:0;
             out->Gamepad.sThumbLX=phase>=6000 && phase<8000 ? 16384:phase>=12000 ? -16384:0;
         }

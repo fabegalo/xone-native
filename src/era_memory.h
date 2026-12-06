@@ -124,6 +124,9 @@ struct TitleGpuCaptureWriter {DWORD thread=0;const void* instruction=nullptr;con
 HRESULT title_gpu_capture_writer(const TitleGpuCaptureWatch& watch,TitleGpuCaptureWriter& writer);
 // Snapshot under the existing queued read lease, so the returned generation and bytes agree.
 HRESULT snapshot_title_gpu_capture_observed(const TitleGpuCaptureWatch& watch,std::vector<TitleGpuCaptureSpan>& spans,SIZE_T byte_budget,UINT64& generation,UINT64* publications=nullptr);
+// Diagnostic proof of the immutable bytes actually copied into a small read-only native buffer.
+// S_FALSE means no complete upload proof is available; canonical RAM is never a substitute.
+HRESULT snapshot_title_gpu_buffer_input(const TitleGpuResource& resource,std::vector<std::uint8_t>& bytes);
 // Linear native rows exclude XG tiling and D3D row padding; false retains legacy capture hashes.
 HRESULT snapshot_title_gpu_capture_image(TitleGpuResource& resource,std::string& sha256,UINT64& bytes,bool linear_pixels=false);
 void* allocate_title_gpu_capture_region(const TitleGpuCaptureSpan& region);

@@ -1356,8 +1356,30 @@ int main(int argc, char** argv) {
         canonical[128]=0x7a;
         check(copy_title_gpu_batch_input(constant_slice,0,32,after_small.data())==S_OK && before_small!=after_small,
             "a write inside the constant changes the consumed bytes instead of receiving a neighbor-write exemption");
-        small_watch.state.reset();ComPtr<ID3D12Fence> small_retired;
-        if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&small_retired))) || release_title_gpu_resource(constant_slice,small_retired.Get(),0)!=S_OK)return 1;
+        ComPtr<ID3D12Fence> small_retired;
+        if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&small_retired))))return 1;
+        std::vector<std::uint8_t> native_input;
+        check(snapshot_title_gpu_buffer_input(constant_slice,native_input)==S_FALSE && native_input.empty(),
+            "canonical bytes alone never establish an immutable native input proof");
+        for(UINT pass=0;pass<4;++pass) {
+            if(pass==2)canonical[256]=0x6b;
+            if(pass==3){canonical[128]=0x6c;after_small[0]=0x6c;}
+            if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
+                begin_title_gpu_buffer(constant_slice,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true,queue.Get())!=S_OK)return 1;
+            check(snapshot_title_gpu_buffer_input(constant_slice,native_input)==S_OK &&
+                native_input.size()==after_small.size() && !std::memcmp(native_input.data(),after_small.data(),after_small.size()),
+                "small read-only proof follows actual uploads, native reuse, neighboring writes and changed data");
+            list->CopyBufferRegion(readback.Get(),0,constant_slice.resource,constant_slice.offset,32);
+            if(end_title_gpu_buffer(constant_slice,list.Get())!=S_OK || FAILED(list->Close()))return 1;
+            queue->ExecuteCommandLists(1,lists);
+            if(FAILED(queue->Signal(small_retired.Get(),pass+1)) || FAILED(small_retired->SetEventOnCompletion(pass+1,nullptr)) ||
+                complete_title_gpu_resource(constant_slice,small_retired.Get(),pass+1)!=S_OK)return 1;
+            void* result=nullptr;if(FAILED(readback->Map(0,nullptr,&result)))return 1;
+            check(!std::memcmp(result,after_small.data(),32),"immutable input evidence matches every byte read by the real GPU");
+            const D3D12_RANGE no_write{0,0};readback->Unmap(0,&no_write);
+        }
+        small_watch.state.reset();
+        if(release_title_gpu_resource(constant_slice,small_retired.Get(),4)!=S_OK)return 1;
         observation.state.reset();ComPtr<ID3D12Fence> retired;
         if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&retired))) ||
             release_title_gpu_resource(input,retired.Get(),0)!=S_OK)return 1;

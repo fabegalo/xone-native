@@ -113,6 +113,7 @@ void capture_frame_cpu_update(struct GraphicsObject*,const RecordedCommand&);
 void capture_frame_cpu_update_end();
 void capture_frame_operation(UINT,SIZE_T);
 void capture_frame_constant_input(Context*,UINT,UINT,const D3D12_CONSTANT_BUFFER_VIEW_DESC&) noexcept;
+void capture_frame_buffer_input(Context*,TitleGpuResource&) noexcept;
 HRESULT capture_frame_publish_label(void*,UINT);
 void capture_frame_present_input(struct DxgiObject*,struct Texture*);
 void capture_frame_present_output(struct DxgiObject*,ID3D12Resource*);
@@ -6393,11 +6394,15 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     };
     for(auto& entry : uses) {
         const bool read_only=!(entry.state&(D3D12_RESOURCE_STATE_RENDER_TARGET|D3D12_RESOURCE_STATE_DEPTH_WRITE|D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-        if(is_open(entry))continue; // Already in this state in the batch's list.
+        if(is_open(entry)) {
+            if(!entry.texture && graphics_frame_capture_requested.load(std::memory_order_relaxed))capture_frame_buffer_input(self,*entry.gpu);
+            continue;
+        } // Already in this state in the batch's list.
         if(entry.texture && self->draw_batch)self->draw_batch->cmd_state.valid=false; // MSAA/GPU-detile ingress may alter command list state.
         const auto entry_started=measure ? timing_tick() : 0;
         UINT64 uploaded_bytes=0;
         hr=entry.texture ? begin_title_gpu_texture(*entry.gpu,self->command_list.Get(),entry.state,false,nullptr,read_only,queued || read_only ? self->device->queue:nullptr,entry.first_mip) : begin_title_gpu_buffer(*entry.gpu,self->command_list.Get(),entry.state,read_only,queued || read_only ? self->device->queue:nullptr,true,&uploaded_bytes,batched ? &entry.token:nullptr);
+        if(SUCCEEDED(hr) && !entry.texture && graphics_frame_capture_requested.load(std::memory_order_relaxed))capture_frame_buffer_input(self,*entry.gpu);
         snapshot_bytes+=(uploaded_bytes+65535)&~UINT64{65535};
         if(measure && !entry.texture && SUCCEEDED(hr)) {
             const auto flags=static_cast<Buffer*>(entry.owner)->desc.standard.BindFlags;
@@ -6825,6 +6830,7 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
         const bool read_only=!entry.writable;
         hr=entry.texture ? begin_title_gpu_texture(*entry.gpu,self->command_list.Get(),entry.state,false,nullptr,read_only,queued || read_only ? self->device->queue:nullptr,entry.first_mip) : begin_title_gpu_buffer(*entry.gpu,self->command_list.Get(),entry.state,read_only,queued || read_only ? self->device->queue:nullptr);
         if(FAILED(hr)) return TMPFAIL(hr);
+        if(!entry.texture && graphics_frame_capture_requested.load(std::memory_order_relaxed))capture_frame_buffer_input(self,*entry.gpu);
     }
     // Reference 1401f89d0 -> 1401bdea0 applies UAV states after SRVs, to the view's mip/slices only.
     for(UINT i=0;i<counts[1];++i)if(auto* view=self->compute_uavs[i];view && view->resource->vtable==texture_vtable().data()) {

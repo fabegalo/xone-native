@@ -3024,13 +3024,13 @@ int main(int argc, char** argv) {
                                                 using Query=HRESULT(STDMETHODCALLTYPE*)(void*,REFIID,void**);
                                                 SetWindowTextW(core_window_hwnd(window),L"ERA synthetic replay frame");
                                                 const GUID device_iid=__uuidof(IDXGIDevice1),factory2_iid=__uuidof(IDXGIFactory2);
-                                                void* handles[16]{};
+                                                void* handles[17]{};
                                                 auto* cpu_label=static_cast<UINT*>(allocate(65536,0x04034000));if(!cpu_label)return E_OUTOFMEMORY;
                                                 struct FreeLabel {void* pointer;Free release;~FreeLabel(){release(pointer,0x04034000);}} free_label{cpu_label,free_memory};
                                                 *cpu_label=0xabcdef01;
                                                 auto* alias_label=reinterpret_cast<UINT*>(batch_canonical+64);*alias_label=0x10203040;
                                                 using WriteLabel=void(STDMETHODCALLTYPE*)(void*,void*,UINT);
-                                                struct Retire {void** handles;~Retire(){for(UINT i=16;i--;)if(handles[i])reinterpret_cast<IUnknown*>(handles[i])->Release();}} retire{handles};
+                                                struct Retire {void** handles;~Retire(){for(UINT i=17;i--;)if(handles[i])reinterpret_cast<IUnknown*>(handles[i])->Release();}} retire{handles};
                                                 const BatchBufferDesc alias_desc{{256,D3D11_USAGE_DEFAULT,D3D11_BIND_CONSTANT_BUFFER,0,0,0},0};
                                                 auto placed=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,void*,void**)>(vt(device)[62])(
                                                     device,&alias_desc,batch_canonical+64,&handles[13]);if(FAILED(placed))return placed;
@@ -3045,6 +3045,10 @@ int main(int argc, char** argv) {
                                                 small_result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[3])(
                                                     device,&unused_desc,&small_initial,&handles[15]);if(FAILED(small_result))return small_result;
                                                 const UINT unused_first=0,unused_count=1;
+                                                const BatchBufferDesc index_desc{{36,D3D11_USAGE_DEFAULT,D3D11_BIND_INDEX_BUFFER,0,0,0},0};
+                                                const std::array<UINT16,18> index_values{0,1,2};const D3D11_SUBRESOURCE_DATA index_initial{index_values.data(),0,0};
+                                                small_result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[3])(
+                                                    device,&index_desc,&index_initial,&handles[16]);if(FAILED(small_result))return small_result;
                                                 auto result=reinterpret_cast<Query>(vt(device)[0])(device,device_iid,&handles[0]);if(FAILED(result))return result;
                                                 result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void**)>(vt(handles[0])[8])(handles[0],&handles[1]);if(FAILED(result))return result;
                                                 result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,REFIID,void**)>(vt(handles[1])[7])(handles[1],factory2_iid,&handles[2]);if(FAILED(result))return result;
@@ -3104,7 +3108,9 @@ int main(int argc, char** argv) {
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*,const UINT*)>(vt(context)[123])(
                                                     context,0,1,&handles[14],&small_first,&small_count);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*,const UINT*)>(vt(context)[123])(
-                                                    context,2,1,&handles[15],&unused_first,&unused_count);draw(context,3,0);
+                                                    context,2,1,&handles[15],&unused_first,&unused_count);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,void*,UINT)>(vt(context)[20])(context,0,handles[16],0);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT64,INT)>(vt(context)[13])(context,UINT64(3)<<32,0);
                                                 const auto copied=pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr);
                                                 check(SUCCEEDED(copied) && std::all_of(linear.begin(),linear.end(),[](BYTE value){return value==64;}),
                                                     "captured frame CPU read retires an immediate draw through the actual resource fence");
@@ -3122,6 +3128,7 @@ int main(int argc, char** argv) {
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(context)[17])(context,1,1,&no_alias);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(context)[17])(context,0,1,&no_alias);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(context)[17])(context,2,1,&no_alias);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,void*,UINT)>(vt(context)[20])(context,0,nullptr,0);
                                                 std::memcpy(batch_canonical+168*16,&original,4);std::memcpy(batch_canonical+160*16,&original,4);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);
                                                 return result==S_OK ? S_OK:FAILED(result) ? result:E_FAIL;

@@ -125,15 +125,18 @@ def changed_frame_reference(source, mode):
         region, offset = c.number('Q'), c.number('Q')
         start, size = c.blob()
         initial_patches.append((region + offset, start, size))
-    small_dynamic = unused_dynamic = None
+    small_dynamic = unused_dynamic = small_index = None
     for _ in range(c.number()):
         start, size = c.blob()
         if size >= 44 and struct.unpack_from('<IIIII', data, start) == (0, 32, 2, 4, 0x10000):
             small_dynamic, = struct.unpack_from('<Q', data, start + 36)
         if size >= 44 and struct.unpack_from('<IIIII', data, start) == (0, 16, 2, 4, 0x10000):
             unused_dynamic, = struct.unpack_from('<Q', data, start + 36)
+        if size >= 44 and struct.unpack_from('<IIIII', data, start) == (0, 36, 0, 2, 0):
+            small_index, = struct.unpack_from('<Q', data, start + 36)
     assert small_dynamic is not None, 'frame must render with a small dynamic constant snapshot'
     assert unused_dynamic is not None, 'frame must retain a bound constant absent from shader tables'
+    assert small_index is not None, 'frame must retain the small native index input'
     packets, writes, reads, operations = [], [], 0, []
     for _ in range(c.number()):
         start, size = c.blob()
@@ -162,11 +165,14 @@ def changed_frame_reference(source, mode):
     assert len(updates) == 3, 'frame must retain texture updates and a buffer update sharing an observed page/label'
     labels = [at for at in operations if struct.unpack_from('<I', data, at)[0] == 15]
     assert len(labels) == 4, 'frame must retain CPU and resource-alias labels, immediate and deferred'
-    if mode in ('small_dynamic_input', 'unused_dynamic_input'):
-        target = small_dynamic if mode == 'small_dynamic_input' else unused_dynamic
+    if mode in ('small_dynamic_input', 'unused_dynamic_input', 'small_index_input'):
+        target = small_dynamic if mode == 'small_dynamic_input' else small_index if mode == 'small_index_input' else unused_dynamic
         for address, start, size in initial_patches:
             if address <= target and target + 4 <= address + size:
-                struct.pack_into('<f', data, start + target - address, .875)
+                if mode == 'small_index_input':
+                    struct.pack_into('<3H', data, start + target - address, 0, 0, 0)
+                else:
+                    struct.pack_into('<f', data, start + target - address, .875)
                 break
         else:
             raise AssertionError('dynamic constant has no recorded input bytes')
@@ -236,6 +242,7 @@ def main():
             log.flush()
             assert re.search(r'constant_ingress_reads=[1-9][0-9]*', log_path.read_text(errors='replace')), 'capture did not validate actual immutable constant ingress'
             assert re.search(r'constant_unused_bindings=[1-9][0-9]*', log_path.read_text(errors='replace')), 'capture did not prove bound constants absent from shader tables'
+            assert re.search(r'buffer_ingress_reads=[1-9][0-9]*', log_path.read_text(errors='replace')), 'capture did not verify actual immutable native index input'
             for warp in (False, True):
                 report = work / f'frame-{warp}.json'
                 run([runtime, 'replay', frame, '--system-modules', modules, '--report', report, '--passes', '4'] + (['--warp'] if warp else []))
@@ -243,7 +250,7 @@ def main():
                 assert data['scope'] == 'era_frame_stream' and data['frame_count'] == 1
                 assert data['equivalent'] and data['repeatable'] and data['rendering_replay_fps'] > 0
                 assert not data['title_sha256'] and len(data['frame_output_sha256']) == 64
-            for mode in ('boundary', 'terminal', 'operation', 'cpu_write', 'presented_pixels', 'mip_reference', 'lod', 'update_range', 'update_payload', 'label_address', 'label_alignment', 'label_value', 'label_schema', 'cpu_mapping', 'cpu_region_overflow', 'small_dynamic_input'):
+            for mode in ('boundary', 'terminal', 'operation', 'cpu_write', 'presented_pixels', 'mip_reference', 'lod', 'update_range', 'update_payload', 'label_address', 'label_alignment', 'label_value', 'label_schema', 'cpu_mapping', 'cpu_region_overflow', 'small_dynamic_input', 'small_index_input'):
                 bad, report = work / f'frame-bad-{mode}.capture', work / f'frame-bad-{mode}.json'
                 bad.write_bytes(changed_frame_reference(frame.read_bytes(), mode))
                 run([runtime, 'replay', bad, '--system-modules', modules, '--report', report, '--passes', '2'], False)
@@ -256,7 +263,7 @@ def main():
                 data = json.loads(report.read_text())
                 assert data['equivalent'] and data['repeatable'], 'unused binding changed GPU output'
         assert log_path.stat().st_size < 2 * 1024 * 1024
-    print('Capture replay: adjacent-Present frames, consumed/unused dynamic constants, CPU/resource-alias labels, exact GPU/WARP pixels; 22 invalid references refused')
+    print('Capture replay: adjacent-Present frames, immutable index/constant ingress, unused bindings, CPU/resource-alias labels, exact GPU/WARP pixels; 23 invalid references refused')
 
 
 if __name__ == '__main__':

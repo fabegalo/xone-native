@@ -49,6 +49,7 @@ struct CaptureBuilder {
     struct Used {GraphicsObject* object;bool write;UINT first;TitleGpuCaptureWatch watch;UINT64 writes=0,reads=0;std::vector<CaptureRead> ranges;TitleGpuClearState clear;
         bool nonconstant=false,constant_valid=false,constant_eligible=false,constant_missing=false;UINT64 constant_reads=0;CaptureBytes constant_input;};
     std::vector<Used> used;
+    std::unordered_set<Buffer*> constant_bindings;
     struct Label {std::shared_ptr<CaptureLabelMemory> memory;TitleGpuCaptureWatch watch;UINT64 writes=0,reads=0;UINT value=0;bool initial=true;};
     std::map<UINT64,Label> labels;
     std::vector<CapturePatch> initial,expected;
@@ -154,6 +155,7 @@ struct CaptureBuilder {
         out.pod(UINT(patches.size()));for(const auto& patch:patches){out.pod(patch.region);out.pod(patch.offset);out.blob(patch.bytes);}
     }
     std::vector<CaptureBytes> encode(CommandList* list,const Context& inherited,const CurrentVersions& versions) {
+        constant_bindings.clear();
         std::vector<CaptureBytes> commands;
         const auto version=[&](Buffer*& slot) {const auto found=versions.find(slot);if(found==versions.end())return;auto* next=reinterpret_cast<Buffer*>(found->second.Get());
             if(next==slot)return;if(next)add_ref(next);if(slot)buffer_release(slot);slot=next;};
@@ -208,6 +210,22 @@ struct CaptureBuilder {
             auto* indirect=reinterpret_cast<GraphicsObject*>(original->indirect_buffer.Get());
             command.pod(original->instances);command.pod(original->first_instance);command.pod(this->object(indirect));command.pod(original->indirect_offset);
             command.blob(this->state(*state));nonconstant_read(indirect);
+            if(original->kind==RecordedCommand::dispatch) {
+                UINT count=0;
+                if(state->compute_shader)for(const auto& binding:state->compute_shader->bindings)if(binding.Type==D3D_SIT_CBUFFER) {
+                    if(binding.BindPoint>state->constants[3].size() || binding.BindCount>state->constants[3].size()-binding.BindPoint)
+                        throw capture::Error("capture compute constant binding range");
+                    count=(std::max)(count,binding.BindPoint+binding.BindCount);
+                }
+                // Compute builds a contiguous CBV table, including gaps between declared registers.
+                for(UINT slot=0;slot<count;++slot)if(auto* buffer=state->constants[3][slot])constant_bindings.insert(buffer);
+            } else for(UINT stage=0;stage<3;++stage)if(auto* shader=state->shaders[stage]) {
+                if(!shader->bindings_valid)throw capture::Error("capture invalid graphics binding table");
+                for(UINT slot:shader->precomputed_tables[0].slots) {
+                    if(slot>=state->constants[stage].size())throw capture::Error("capture graphics constant binding range");
+                    if(auto* buffer=state->constants[stage][slot])constant_bindings.insert(buffer);
+                }
+            }
             for(auto* vertex:state->vertex_buffers)nonconstant_read(vertex);nonconstant_read(state->index_buffer);
             for(const auto& stage:state->shader_resources)for(auto* view:stage)if(view)nonconstant_read(view->resource);
             this->account(command.bytes.size()+8);commands.push_back(std::move(command.bytes));owners.push_back(std::move(state));
@@ -235,7 +253,7 @@ struct CaptureFrame {
     std::vector<TitleGpuCaptureWatch> rearm;
     std::map<UINT64,std::vector<std::pair<UINT64,UINT64>>> covered;
     UINT commands=0;
-    UINT64 constant_ingress_reads=0,constant_page_changes=0;bool constant_mismatch=false;
+    UINT64 constant_ingress_reads=0,constant_page_changes=0,constant_unused_bindings=0;bool constant_mismatch=false;
     UINT packet_kind=UINT_MAX,operation_kind=UINT_MAX;SIZE_T operation_index=0;
     bool presented=false;
     ULONGLONG started=GetTickCount64();
@@ -324,6 +342,7 @@ struct CaptureFrame {
                     if(overlap){entry.constant_eligible=false;break;}
                 }
             }
+            if(entry.constant_eligible && !builder.constant_bindings.contains(static_cast<Buffer*>(entry.object)))++constant_unused_bindings;
         }
         for(auto& [address,label]:builder.labels) {
             if(!label.watch.state) {
@@ -346,6 +365,7 @@ struct CaptureFrame {
         }
     }
     void packet(UINT kind,UINT flags,std::vector<CaptureBytes> operations) {
+        if(operations.empty())builder.constant_bindings.clear();
         packet_kind=kind;operation_index=0;operation_kind=UINT_MAX;
         if(!operations.empty())std::memcpy(&operation_kind,operations.front().data(),sizeof(UINT));
         limit();if(operations.size()>capture::record_limit-commands)throw capture::Error("frame operation limit");
@@ -365,7 +385,8 @@ struct CaptureFrame {
         for(auto& entry:builder.used) {
             UINT64 writes=0,reads=0;capture_require(title_gpu_capture_cpu_epochs(entry.watch,writes,reads),"frame operation invalidated observation");
             if(writes!=entry.writes) {
-                if(entry.constant_eligible && entry.constant_reads && !entry.constant_missing) {
+                if(entry.constant_eligible && !entry.constant_missing &&
+                    (entry.constant_reads || !builder.constant_bindings.contains(static_cast<Buffer*>(entry.object)))) {
                     ++constant_page_changes;
                     if(constant_page_changes<=8) {
                         TitleGpuCaptureWriter writer;capture_require(title_gpu_capture_writer(entry.watch,writer),"constant page writer");
@@ -411,7 +432,9 @@ void capture_frame_constant_input(Context* context,UINT stage,UINT slot,const D3
         auto& frame=*capture_frame;auto& used=frame.builder.used;
         const auto at=std::find_if(used.begin(),used.end(),[&](const auto& entry){return entry.object==buffer;});
         if(at==used.end()){frame.constant_mismatch=true;return;}
-        auto& entry=*at;if(!entry.constant_eligible)return;
+        auto& entry=*at;
+        if(!frame.builder.constant_bindings.contains(buffer)){frame.constant_mismatch=true;return;}
+        if(!entry.constant_eligible)return;
         const auto range=context->constant_ranges[stage][slot];const UINT64 first=UINT64(range.first)*16;
         const auto width=UINT64(buffer->desc.standard.ByteWidth);
         if(!entry.constant_valid || first>=width){entry.constant_missing=true;return;}
@@ -557,7 +580,7 @@ void capture_frame_marker(DxgiObject* self,Texture* source,UINT64 value,UINT64 d
         }
         auto bytes=frame.builder.file(self->device->creation_flags,frame.packets,*capture_configuration,&frame.info,frame.output_hash);
         capture::save(capture_configuration->path,bytes);
-        std::fprintf(stderr,"xone-era: whole-frame capture complete packets=%zu commands=%u bytes=%zu presents=%llu..%llu constant_ingress_reads=%llu constant_page_changes=%llu\n",frame.packets.size(),frame.commands,bytes.size(),frame.info.first,frame.info.last,frame.constant_ingress_reads,frame.constant_page_changes);
+        std::fprintf(stderr,"xone-era: whole-frame capture complete packets=%zu commands=%u bytes=%zu presents=%llu..%llu constant_ingress_reads=%llu constant_page_changes=%llu constant_unused_bindings=%llu\n",frame.packets.size(),frame.commands,bytes.size(),frame.info.first,frame.info.last,frame.constant_ingress_reads,frame.constant_page_changes,frame.constant_unused_bindings);
         capture_frame.reset();capture_configuration.reset();graphics_capture_requested=false;graphics_frame_capture_requested=false;
     }catch(const std::exception& e){stop_frame_capture(e.what());}
 }

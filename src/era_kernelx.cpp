@@ -2028,9 +2028,22 @@ LONG CALLBACK gpu_memory_fault(EXCEPTION_POINTERS* exception) {
         // A second fault may already be queued when another thread retires the watch.
         if(!entry->second.first) {
             const auto result=retired_fault();
-            static std::atomic<UINT> reports{0};if(result==EXCEPTION_CONTINUE_SEARCH && reports.fetch_add(1)<8)
+            static std::atomic<UINT> reports{0};if(result==EXCEPTION_CONTINUE_SEARCH && reports.fetch_add(1)<8) {
                 std::fprintf(stderr,"xone-era: tracked CPU fault blocked reason=retired-protection at=%p write=%u thread=%lu\n",
                     reinterpret_cast<void*>(address),UINT(record->ExceptionInformation[0]==1),GetCurrentThreadId());
+                const bool writable=title_graphics_cpu_writable(reinterpret_cast<void*>(address),4096);
+                std::lock_guard dirty(dirty_mutex);const auto page=dirty_page_versions.find(address);
+                std::fprintf(stderr,"xone-era: retired page ownership guest_writable=%u dirty_present=%u active=%zu references=%zu\n",
+                    UINT(writable),UINT(page!=dirty_page_versions.end()),page==dirty_page_versions.end() ? 0:page->second.active,
+                    page==dirty_page_versions.end() ? 0:page->second.references);
+                if(page!=dirty_page_versions.end()) {
+                    UINT n=0;for(const auto* owner:page->second.owners) {
+                        if(n++==8)break;
+                        std::fprintf(stderr,"xone-era: retired page tracker base=%p pages=%zu armed=%u snapshot=%u clean=%llu current=%llu\n",
+                            reinterpret_cast<void*>(owner->base),owner->pages.size(),UINT(owner->armed),UINT(owner->snapshot_only),owner->clean_seq,owner->fault_seq.load());
+                    }
+                }
+            }
             return result;
         }
         const auto blocked=[&](const char* reason) {

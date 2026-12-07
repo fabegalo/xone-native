@@ -37,6 +37,28 @@ UINT queued_free_calls=0;
 void WINAPI queued_metadata_free(void*,ULONGLONG) {
     *queued_free_metadata=0x79;++queued_free_calls;
 }
+struct SynchronousCaptureCallback {
+    TitleGpuResource* resource=nullptr;
+    std::shared_ptr<void> owner;
+    TitleGpuCaptureWatch* watch=nullptr;
+    std::vector<TitleGpuCaptureSpan>* spans=nullptr;
+    UINT64 generation=0;
+    BYTE* write_after=nullptr;
+    HRESULT read=E_PENDING,write=E_PENDING,observed=E_PENDING,snapshot=E_PENDING,rearmed=E_PENDING,copied=E_PENDING;
+    TitleGpuQueuedFallback read_reason{},write_reason{};
+};
+SynchronousCaptureCallback* synchronous_capture_callback=nullptr;
+void WINAPI synchronous_capture_free(void*,ULONGLONG) {
+    auto& f=*synchronous_capture_callback;std::shared_ptr<void> lease;
+    const TitleGpuQueuedAccess read[]{ {f.resource,false} },write[]{ {f.resource,true} };
+    f.read=reserve_title_gpu_access(read,f.owner,[](void*){},nullptr,lease,&f.read_reason);
+    f.write=reserve_title_gpu_access(write,f.owner,[](void*){},nullptr,lease,&f.write_reason);
+    f.observed=f.watch->state ? S_OK:observe_title_gpu_capture(*f.resource,0,f.owner,*f.watch);
+    if(f.observed!=S_OK)return;
+    f.snapshot=snapshot_title_gpu_capture_observed(*f.watch,*f.spans,f.resource->size,f.generation);
+    f.rearmed=rearm_title_gpu_capture(*f.watch);
+    if(f.write_after){const BYTE value=0x7a;f.copied=copy_title_cpu_memory(f.write_after,&value,1);}
+}
 void* WINAPI cycle_allocate(SIZE_T,ULONGLONG) {
     auto& state=*allocation_hook_cycle;
     SetEvent(state.entered);
@@ -3863,6 +3885,34 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             check(observed==0x42 && read_excludes_write && canonical[128]==0x61 && queued_free_calls==1,
                 "DDR and ESRAM static read leases allow CPU reads, exclude alias writes and release callbacks after handoff");
             pending_capture.state.reset();
+            {
+                TitleGpuCaptureWatch callback_watch;std::vector<TitleGpuCaptureSpan> callback_spans;
+                auto callback_owner=std::make_shared<int>(2);std::weak_ptr<void> callback_lifetime=callback_owner;
+                SynchronousCaptureCallback callback;callback.resource=&read_input;callback.owner=callback_owner;callback.watch=&callback_watch;callback.spans=&callback_spans;
+                synchronous_capture_callback=&callback;hooks(nullptr,reinterpret_cast<void*>(&synchronous_capture_free));
+                void* cpu=nullptr;if(map_title_gpu_resource(read_input,&cpu,false,false)!=S_OK)return 1;
+                release_title_gpu_allocation(canonical+512,attributes,false);
+                check(callback.observed==S_FALSE && !callback_watch.state,
+                    "an active allocator callback cannot observe a CPU-mapped resource or alias");
+                if(unmap_title_gpu_resource(read_input)!=S_OK)return 1;
+                if(reserve_title_gpu_access(read_access,owner,[](void*){},nullptr,reservation)!=S_OK)return 1;
+                release_title_gpu_allocation(canonical+512,attributes,false);
+                check(callback.observed==S_FALSE && !callback_watch.state,
+                    "an active callback still refuses capture while any buffer access remains enqueued");
+                reservation.reset();
+                callback.write_after=physical ? alias+16:canonical+16;
+                release_title_gpu_allocation(canonical+512,attributes,false);
+                UINT64 changed=0;
+                check(callback.read==S_FALSE && callback.write==S_FALSE && callback.read_reason==TitleGpuQueuedFallback::allocator_callback &&
+                    callback.write_reason==TitleGpuQueuedFallback::allocator_callback && callback.observed==S_OK && callback.snapshot==S_OK &&
+                    callback.rearmed==S_OK && callback.copied==S_OK && callback_spans.size()==1 && callback_spans[0].bytes[0]==0x61 &&
+                    title_gpu_capture_cpu_generation(callback_watch,changed)==S_OK && changed>callback.generation,
+                    "same-thread allocator capture releases each synchronous lease before callback writes while ordinary reservations stay refused");
+                callback_owner.reset();callback.owner.reset();
+                check(!callback_lifetime.expired(),"the synchronous capture watch retains its owner after all transient leases retire");
+                callback_watch.state.reset();check(callback_lifetime.expired(),"capture retirement releases the retained owner without a queued lease leak");
+                hooks(nullptr,reinterpret_cast<void*>(&queued_metadata_free));synchronous_capture_callback=nullptr;
+            }
             TitleGpuResource watched_input;
             if(acquire_title_gpu_buffer(canonical+128,8192,device.Get(),watched_input,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
             auto capture_owner=std::make_shared<int>(1);std::weak_ptr<void> capture_lifetime=capture_owner;
@@ -3910,12 +3960,17 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             reservation.reset();
             check(title_gpu_capture_cpu_generation(capture_watch,generation)==S_OK && generation==clean_generation,
                 "a native GPU writer does not become a CPU publication in the frame trace");
-            auto observed_snapshot=std::async(std::launch::async,[&]{return snapshot_title_gpu_capture_observed(capture_watch,captured,8192,generation);});
+            SynchronousCaptureCallback callback;callback.resource=&watched_input;callback.owner=owner;callback.watch=&capture_watch;callback.spans=&captured;
+            synchronous_capture_callback=&callback;hooks(nullptr,reinterpret_cast<void*>(&synchronous_capture_free));
+            auto observed_snapshot=std::async(std::launch::async,[&]{release_title_gpu_allocation(canonical+512,attributes,false);return callback.snapshot;});
             const bool snapshot_waited=observed_snapshot.wait_for(std::chrono::milliseconds(20))==std::future_status::timeout;
             gate->Signal(2);const auto snapshot_result=observed_snapshot.get();
+            generation=callback.generation;
             check(snapshot_waited && snapshot_result==S_OK && generation==clean_generation && captured[0].bytes[16]==0xb6 &&
-                captured[0].bytes[0]==0x72 && captured[0].bytes[5000]==0x66,
-                "observed snapshots wait for the actual GPU fence and preserve GPU results without fabricating CPU changes");
+                captured[0].bytes[0]==0x72 && captured[0].bytes[5000]==0x66 && callback.rearmed==S_OK &&
+                callback.read==S_FALSE && callback.write==S_FALSE,
+                "capture inside an active allocator callback waits for the real GPU fence without a worker/callback deadlock or fabricated CPU writes");
+            hooks(nullptr,reinterpret_cast<void*>(&queued_metadata_free));synchronous_capture_callback=nullptr;
             submission.reset();
             UINT64 publications=UINT64_MAX;
             check(title_gpu_capture_cpu_epochs(capture_watch,generation,publications)==S_OK && publications==0,

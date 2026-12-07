@@ -2221,11 +2221,12 @@ GpuWindow::~GpuWindow() {
 }
 const std::vector<GpuWindow*>& coherent_aliases(GpuWindow& window);
 HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> access,std::shared_ptr<void> owner,
-                                void(*notify)(void*),void* context,std::shared_ptr<void>& lease,TitleGpuQueuedFallback* fallback) {
+                                void(*notify)(void*),void* context,std::shared_ptr<void>& lease,TitleGpuQueuedFallback* fallback,bool synchronous_capture=false) {
     lease.reset();
     if(fallback)*fallback=TitleGpuQueuedFallback::none;
     const auto decline=[&](TitleGpuQueuedFallback reason){if(fallback)*fallback=reason;return S_FALSE;};
     if(!owner || !notify)return E_INVALIDARG;
+    if(synchronous_capture && (access.size()!=1 || access.front().write))return E_INVALIDARG;
     static SIZE_T pending_pages=0; // Guard metadata is bounded independently of the command count.
     struct Reservation {
         std::shared_ptr<void> owner;
@@ -2262,7 +2263,10 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
                 if(overlap)return decline(TitleGpuQueuedFallback::cpu_owner);
             }
             if(source->texture.context && !source->texture.demand_coherence)return decline(TitleGpuQueuedFallback::texture_coherence);
-            if(!source->texture.context && (active_graphics_frees || !pending_graphics_frees.empty()))return decline(TitleGpuQueuedFallback::allocator_callback);
+            // Capture releases this read lease inside its synchronous call, before a callback can wait on queued work.
+            const bool transient_capture=synchronous_capture && !queued_buffer_accesses && pending_graphics_frees.empty();
+            if(!source->texture.context && (active_graphics_frees || !pending_graphics_frees.empty()) && !transient_capture)
+                return decline(TitleGpuQueuedFallback::allocator_callback);
             if(!source->texture.context && entry.write && !source->tracked) {
                 if(source->active || source->queued_fence)return decline(TitleGpuQueuedFallback::active_buffer);
                 const auto tracked=initialize_gpu_tracking(*entry.resource,*source,{},true);
@@ -2625,7 +2629,7 @@ HRESULT observe_title_gpu_capture(TitleGpuResource& resource,UINT first_mip,std:
     std::lock_guard lock(memory_mutex);
     const TitleGpuQueuedAccess access[]{ {&resource,false,first_mip} };
     TitleGpuQueuedFallback fallback{};
-    const auto ready=reserve_title_gpu_access(access,owner,[](void*){},nullptr,lease,&fallback);
+    const auto ready=reserve_title_gpu_access_impl(access,owner,[](void*){},nullptr,lease,&fallback,true);
     if(ready!=S_OK) {
         std::fprintf(stderr,"xone-era: capture observation refused address=%p offset=%zu bytes=%zu first_mip=%u reason=%u hr=0x%08lX\n",
             resource.allocation,resource.canonical_offset,resource.size,first_mip,UINT(fallback),ready);
@@ -2673,7 +2677,7 @@ HRESULT rearm_title_gpu_capture(const TitleGpuCaptureWatch& watch) {
     drain_current_gpu_batch();std::shared_ptr<void> lease;
     std::lock_guard lock(memory_mutex);if(!observation->valid())return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
     const TitleGpuQueuedAccess access[]{ {observation->resource,false,observation->first_mip} };
-    return reserve_title_gpu_access(access,observation->owner,[](void*){},nullptr,lease);
+    return reserve_title_gpu_access_impl(access,observation->owner,[](void*){},nullptr,lease,nullptr,true);
 }
 HRESULT snapshot_title_gpu_capture_observed(const TitleGpuCaptureWatch& watch,std::vector<TitleGpuCaptureSpan>& spans,SIZE_T byte_budget,UINT64& generation,UINT64* publications) {
     if(!watch.state)return E_INVALIDARG;
@@ -2683,7 +2687,7 @@ HRESULT snapshot_title_gpu_capture_observed(const TitleGpuCaptureWatch& watch,st
     std::lock_guard lock(memory_mutex);
     if(!observation->valid())return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
     const TitleGpuQueuedAccess access[]{ {observation->resource,false,observation->first_mip} };
-    const auto ready=reserve_title_gpu_access(access,observation->owner,[](void*){},nullptr,lease);if(ready!=S_OK)return ready;
+    const auto ready=reserve_title_gpu_access_impl(access,observation->owner,[](void*){},nullptr,lease,nullptr,true);if(ready!=S_OK)return ready;
     if(!observation->valid())return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
     std::vector<TitleGpuCaptureSpan> captured;
     const auto copied=snapshot_title_gpu_capture(*observation->resource,observation->first_mip,captured,byte_budget);

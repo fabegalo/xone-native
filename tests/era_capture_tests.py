@@ -97,7 +97,7 @@ def changed_frame_reference(source, mode):
     c = Cursor(data)
     c.blob()
     schema_at = c.offset
-    assert c.number() == 7
+    assert c.number() == 8
     c.number()
     for _ in range(4):
         c.blob()
@@ -126,8 +126,16 @@ def changed_frame_reference(source, mode):
         start, size = c.blob()
         initial_patches.append((region + offset, start, size))
     small_dynamic = unused_dynamic = small_index = None
-    for _ in range(c.number()):
+    buffer_addresses, counter_views = {}, []
+    for object_id in range(1, c.number() + 1):
         start, size = c.blob()
+        if size >= 44 and struct.unpack_from('<I', data, start)[0] == 0:
+            buffer_addresses[object_id] = struct.unpack_from('<Q', data, start + 36)[0]
+        if size >= 16 and struct.unpack_from('<II', data, start) == (8, 3):
+            counter_id, = struct.unpack_from('<I', data, start + size - 4)
+            if counter_id:
+                resource_id, = struct.unpack_from('<I', data, start + 8)
+                counter_views.append((start, start + size - 4, counter_id, resource_id))
         if size >= 44 and struct.unpack_from('<IIIII', data, start) == (0, 32, 2, 4, 0x10000):
             small_dynamic, = struct.unpack_from('<Q', data, start + 36)
         if size >= 44 and struct.unpack_from('<IIIII', data, start) == (0, 16, 2, 4, 0x10000):
@@ -137,7 +145,10 @@ def changed_frame_reference(source, mode):
     assert small_dynamic is not None, 'frame must render with a small dynamic constant snapshot'
     assert unused_dynamic is not None, 'frame must retain a bound constant absent from shader tables'
     assert small_index is not None, 'frame must retain the small native index input'
-    packets, writes, reads, operations = [], [], 0, []
+    assert len(counter_views) == 1, 'frame must retain one shared UAV/canonical-counter binding'
+    counter_view, counter_reference, counter_id, counter_resource = counter_views[0]
+    counter_address = buffer_addresses[counter_id]
+    packets, writes, reads, operations, large_writes = [], [], 0, [], []
     for _ in range(c.number()):
         start, size = c.blob()
         p = Cursor(data)
@@ -152,6 +163,8 @@ def changed_frame_reference(source, mode):
             at, size = p.blob()
             assert size
             writes.append(at)
+            if size >= 3072:
+                large_writes.append(at)
         for _ in range(p.number()):
             at, _ = p.blob()
             operations.append(at)
@@ -162,22 +175,39 @@ def changed_frame_reference(source, mode):
     lod_operations = [at for at in operations if struct.unpack_from('<I', data, at)[0] == 14]
     assert len(lod_operations) == 2, 'frame must retain immediate and deferred LOD changes'
     updates = [at for at in operations if struct.unpack_from('<I', data, at)[0] == 7]
-    assert len(updates) == 3, 'frame must retain texture updates and a buffer update sharing an observed page/label'
+    assert len(updates) == 4, 'frame must retain texture, alias-buffer and UAV-counter updates'
     labels = [at for at in operations if struct.unpack_from('<I', data, at)[0] == 15]
     assert len(labels) == 4, 'frame must retain CPU and resource-alias labels, immediate and deferred'
     events = [at for at in operations if struct.unpack_from('<I', data, at)[0] == 5]
     assert [struct.unpack_from('<I', data, at + 4)[0] for at in events] == [0x407, 0x80000001] * 2, 'frame must retain both GPU events, immediate and deferred'
-    if mode in ('small_dynamic_input', 'unused_dynamic_input', 'small_index_input'):
-        target = small_dynamic if mode == 'small_dynamic_input' else small_index if mode == 'small_index_input' else unused_dynamic
+    count_copies = [at for at in operations if struct.unpack_from('<I', data, at)[0] == 11]
+    assert len(count_copies) == 1, 'frame must retain the GPU-observed counter value before reset'
+    if mode in ('small_dynamic_input', 'unused_dynamic_input', 'small_index_input', 'counter_input'):
+        target = {'small_dynamic_input': small_dynamic, 'small_index_input': small_index, 'unused_dynamic_input': unused_dynamic, 'counter_input': counter_address}[mode]
         for address, start, size in initial_patches:
             if address <= target and target + 4 <= address + size:
                 if mode == 'small_index_input':
                     struct.pack_into('<3H', data, start + target - address, 0, 0, 0)
+                elif mode == 'counter_input':
+                    assert struct.unpack_from('<I', data, start + target - address)[0] == 3
+                    struct.pack_into('<I', data, start + target - address, 4)
                 else:
                     struct.pack_into('<f', data, start + target - address, .875)
                 break
         else:
             raise AssertionError('dynamic constant has no recorded input bytes')
+    elif mode == 'count_source':
+        struct.pack_into('<I', data, count_copies[0] + 12, 0)
+    elif mode == 'count_range':
+        struct.pack_into('<I', data, count_copies[0] + 8, 0xffffffff)
+    elif mode == 'counter_reference':
+        struct.pack_into('<I', data, counter_reference, 0)
+    elif mode == 'counter_resource':
+        struct.pack_into('<I', data, counter_reference, counter_resource)
+    elif mode == 'counter_flags':
+        struct.pack_into('<I', data, counter_view + 28, 0)
+    elif mode == 'counter_schema':
+        struct.pack_into('<I', data, schema_at, 7)
     elif mode == 'gpu_event':
         struct.pack_into('<I', data, events[0] + 4, 0xffffffff)
     elif mode == 'label_schema':
@@ -210,7 +240,8 @@ def changed_frame_reference(source, mode):
         struct.pack_into('<I', data, operations[0], 0xffffffff)
     elif mode == 'cpu_write':
         # Constants at the beginning of the changed buffer feed both rendered stripes.
-        struct.pack_into('<f', data, writes[0] + 168 * 16, .875)
+        assert large_writes
+        struct.pack_into('<f', data, large_writes[0] + 168 * 16, .875)
     else:
         data[presented_hash] = ord('0') if data[presented_hash] != ord('0') else ord('1')
     return (encode_blob(b'XONE_ERA_CAPTURE_1') + struct.pack('<Q', len(data)) +
@@ -254,7 +285,7 @@ def main():
                 assert data['scope'] == 'era_frame_stream' and data['frame_count'] == 1
                 assert data['equivalent'] and data['repeatable'] and data['rendering_replay_fps'] > 0
                 assert not data['title_sha256'] and len(data['frame_output_sha256']) == 64
-            for mode in ('boundary', 'terminal', 'operation', 'cpu_write', 'presented_pixels', 'mip_reference', 'lod', 'update_range', 'update_payload', 'label_address', 'label_alignment', 'label_value', 'label_schema', 'cpu_mapping', 'cpu_region_overflow', 'small_dynamic_input', 'small_index_input', 'gpu_event'):
+            for mode in ('boundary', 'terminal', 'operation', 'cpu_write', 'presented_pixels', 'mip_reference', 'lod', 'update_range', 'update_payload', 'label_address', 'label_alignment', 'label_value', 'label_schema', 'cpu_mapping', 'cpu_region_overflow', 'small_dynamic_input', 'small_index_input', 'gpu_event', 'counter_input', 'counter_reference', 'counter_resource', 'counter_flags', 'counter_schema', 'count_source', 'count_range'):
                 bad, report = work / f'frame-bad-{mode}.capture', work / f'frame-bad-{mode}.json'
                 bad.write_bytes(changed_frame_reference(frame.read_bytes(), mode))
                 run([runtime, 'replay', bad, '--system-modules', modules, '--report', report, '--passes', '2'], False)
@@ -267,7 +298,7 @@ def main():
                 data = json.loads(report.read_text())
                 assert data['equivalent'] and data['repeatable'], 'unused binding changed GPU output'
         assert log_path.stat().st_size < 2 * 1024 * 1024
-    print('Capture replay: adjacent-Present frames, GPU events, immutable index/constant ingress, CPU/resource-alias labels, exact GPU/WARP pixels; 24 invalid references refused')
+    print('Capture replay: adjacent-Present frames, canonical UAV counters/count copies, GPU events, immutable ingress, CPU/resource-alias labels, exact GPU/WARP pixels; 31 invalid references refused')
 
 
 if __name__ == '__main__':

@@ -374,7 +374,7 @@ HRESULT reset_esram_tracking(std::uintptr_t at,SIZE_T bytes,const std::vector<UI
 void reserve_esram_aliases(const std::vector<EsramRemapChange>& changes,const std::vector<GpuWindow*>& aliases);
 void update_esram_aliases(const std::vector<EsramRemapChange>& changes,const std::vector<GpuWindow*>& aliases,bool rollback);
 // retry=false leaves waits on active windows to a caller that already holds memory_mutex.
-HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait=true,bool drain_batch=true,bool retry=true);
+HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait=true,bool drain_batch=true,bool retry=true,bool guest_write=true);
 void release_dirty_pages(std::uintptr_t start,SIZE_T size);
 HRESULT suspend_dirty_pages(std::uintptr_t start,SIZE_T size);
 void disarm_dirty_pages(GpuWindow& window);
@@ -1963,7 +1963,7 @@ HRESULT seal_tracked_window(GpuWindow& window) {
     SetLastError(last_error);return hr;
 }
 thread_local UINT capture_snapshot_depth=0;
-HRESULT access_watched(WatchedPage& page,bool write,bool wait=true,const void* instruction=nullptr,const void* address=nullptr) {
+HRESULT access_watched(WatchedPage& page,bool write,bool wait=true,const void* instruction=nullptr,const void* address=nullptr,bool guest_write=true) {
     for(auto* window:page.windows) {
         if(window->queued && (write || !window->read_only)) {window->request_queued();return E_PENDING;}
         // Reference 1401ddfa0/1401de320 preserves clean CPU reads; prior GPU writes still need publication.
@@ -1991,7 +1991,7 @@ HRESULT access_watched(WatchedPage& page,bool write,bool wait=true,const void* i
             for(auto* window:invalidated) {
                 window->resident=false;
                 // One fault unseals the whole registered window, including writes on later pages.
-                if(window->capture_observers) {
+                if(window->capture_observers && guest_write) {
                     ++window->capture_cpu_generation;window->capture_writer=writer;
                 }
             }
@@ -2455,7 +2455,7 @@ HRESULT drain_pending_gpu_range(std::uintptr_t start,SIZE_T size) {
         if(memory_changed.wait_until(lock,deadline)==std::cv_status::timeout){std::fprintf(stderr,"xone-era: TMPWAIT batch own=%u\n",UINT(own));return HRESULT_FROM_WIN32(ERROR_TIMEOUT);}
     }
 }
-HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait,bool drain_batch,bool retry_active) {
+HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait,bool drain_batch,bool retry_active,bool guest_write) {
     if(!size)return S_OK;
     MemoryTiming timing(20);
     const auto start=reinterpret_cast<std::uintptr_t>(address);if(size>UINTPTR_MAX-start)return E_INVALIDARG;
@@ -2475,7 +2475,7 @@ HRESULT cpu_memory_access(const void* address,SIZE_T size,bool write,bool wait,b
             return !window->resident && !window->pending_cpu && !window->queued_fence && !window->active &&
                 !window->preparing && !window->completing && window->sealed && window->sealed_access==PAGE_READWRITE;
         }))continue;
-        const auto hr=access_watched(page,write,wait,nullptr,address);
+        const auto hr=access_watched(page,write,wait,nullptr,address,guest_write);
         if(hr==E_PENDING && wait && retry_active && std::any_of(page.windows.begin(),page.windows.end(),[](const auto* w){return w->queued || (w->batch_request && w->active_thread!=GetCurrentThreadId());})) {
             retry=true;break;
         }
@@ -3574,9 +3574,18 @@ HRESULT publish_ddr_buffer(TitleGpuResource& buffer,GpuWindow& window,GpuBacking
     std::uintptr_t base=0;auto* commit=contiguous_ddr_commit(buffer,base);
     if(!commit || !commit->buffer || commit->initial_state!=D3D12_RESOURCE_STATE_COMMON)return E_INVALIDARG;
     auto* canonical=static_cast<BYTE*>(buffer.allocation)+buffer.canonical_offset;
-    auto hr=cpu_memory_access(canonical,buffer.size,true,true,false,false);if(FAILED(hr))return hr;
+    auto hr=cpu_memory_access(canonical,buffer.size,true,true,false,false,false);if(FAILED(hr))return hr;
     // Arm before the GPU publication: a racing CPU edit must invalidate the current native image.
     const bool tracked=arm_dirty_pages(window.dirty,reinterpret_cast<std::uintptr_t>(canonical),buffer.size);
+    // Hardware publication is not a guest CPU edit. Keep observed pages armed for the next real edit.
+    const auto start=reinterpret_cast<std::uintptr_t>(canonical);
+    if(capture_watch_pages)for(auto at=watched_virtual.lower_bound(start&~std::uintptr_t(4095));at!=watched_virtual.end() && at->first<start+buffer.size;++at)if(at->second.first) {
+        auto& page=watched_physical.at(at->second);
+        if(std::any_of(page.windows.begin(),page.windows.end(),[](const auto* observed){return observed->capture_observers!=0;})) {
+            auto protection=sealed_protection(page);if(protection==PAGE_READWRITE)protection=PAGE_READONLY;
+            hr=protect_watched(page,protection);if(FAILED(hr))return hr;
+        }
+    }
     hr=ensure_coherence_copy(parent,buffer.resource);if(FAILED(hr))return hr;
     auto& copy=*parent->coherence;hr=wait_coherence_copy(copy);if(FAILED(hr))return hr;
     hr=copy.allocator->Reset();if(SUCCEEDED(hr))hr=copy.list->Reset(copy.allocator.Get(),nullptr);

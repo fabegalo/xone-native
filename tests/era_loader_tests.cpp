@@ -3024,13 +3024,13 @@ int main(int argc, char** argv) {
                                                 using Query=HRESULT(STDMETHODCALLTYPE*)(void*,REFIID,void**);
                                                 SetWindowTextW(core_window_hwnd(window),L"ERA synthetic replay frame");
                                                 const GUID device_iid=__uuidof(IDXGIDevice1),factory2_iid=__uuidof(IDXGIFactory2);
-                                                void* handles[17]{};
+                                                void* handles[21]{};
                                                 auto* cpu_label=static_cast<UINT*>(allocate(65536,0x04034000));if(!cpu_label)return E_OUTOFMEMORY;
                                                 struct FreeLabel {void* pointer;Free release;~FreeLabel(){release(pointer,0x04034000);}} free_label{cpu_label,free_memory};
                                                 *cpu_label=0xabcdef01;
                                                 auto* alias_label=reinterpret_cast<UINT*>(batch_canonical+64);*alias_label=0x10203040;
                                                 using WriteLabel=void(STDMETHODCALLTYPE*)(void*,void*,UINT);
-                                                struct Retire {void** handles;~Retire(){for(UINT i=17;i--;)if(handles[i])reinterpret_cast<IUnknown*>(handles[i])->Release();}} retire{handles};
+                                                struct Retire {void** handles;~Retire(){for(UINT i=21;i--;)if(handles[i])reinterpret_cast<IUnknown*>(handles[i])->Release();}} retire{handles};
                                                 const BatchBufferDesc alias_desc{{256,D3D11_USAGE_DEFAULT,D3D11_BIND_CONSTANT_BUFFER,0,0,0},0};
                                                 auto placed=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,void*,void**)>(vt(device)[62])(
                                                     device,&alias_desc,batch_canonical+64,&handles[13]);if(FAILED(placed))return placed;
@@ -3049,6 +3049,27 @@ int main(int argc, char** argv) {
                                                 const std::array<UINT16,18> index_values{0,1,2};const D3D11_SUBRESOURCE_DATA index_initial{index_values.data(),0,0};
                                                 small_result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[3])(
                                                     device,&index_desc,&index_initial,&handles[16]);if(FAILED(small_result))return small_result;
+                                                const BatchBufferDesc counter_desc{{64,D3D11_USAGE_DEFAULT,D3D11_BIND_UNORDERED_ACCESS,0,D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,4},0};
+                                                const std::array<UINT,16> counter_zero{};const D3D11_SUBRESOURCE_DATA counter_initial{counter_zero.data(),0,0};
+                                                small_result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[3])(
+                                                    device,&counter_desc,&counter_initial,&handles[17]);if(FAILED(small_result))return small_result;
+                                                D3D11_UNORDERED_ACCESS_VIEW_DESC counter_view{};counter_view.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;
+                                                counter_view.Buffer.NumElements=16;counter_view.Buffer.Flags=D3D11_BUFFER_UAV_FLAG_COUNTER;
+                                                small_result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_UNORDERED_ACCESS_VIEW_DESC*,void**)>(vt(device)[8])(
+                                                    device,handles[17],&counter_view,&handles[18]);if(FAILED(small_result))return small_result;
+                                                const char* counter_source="RWStructuredBuffer<uint> output:register(u0);[numthreads(1,1,1)]void main(){uint i=output.IncrementCounter();output[i]=i+7;}";
+                                                Microsoft::WRL::ComPtr<ID3DBlob> counter_code;
+                                                small_result=compile(counter_source,std::strlen(counter_source),nullptr,nullptr,nullptr,"main","cs_5_0",0,0,&counter_code,nullptr);if(FAILED(small_result))return small_result;
+                                                small_result=reinterpret_cast<CreateShader>(vt(device)[18])(device,counter_code->GetBufferPointer(),counter_code->GetBufferSize(),nullptr,&handles[19]);if(FAILED(small_result))return small_result;
+                                                const auto bind_counter=[&](void* target,UINT initial) {
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(target)[69])(target,handles[19]);
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(target)[68])(target,0,1,&handles[18],&initial);
+                                                };
+                                                bind_counter(context,3);
+                                                const BatchBufferDesc count_desc{{16,D3D11_USAGE_DEFAULT,0,0,0,0},0};
+                                                std::array<UINT,4> count_values;count_values.fill(0xa5a5a5a5);const D3D11_SUBRESOURCE_DATA count_initial{count_values.data(),0,0};
+                                                small_result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[3])(
+                                                    device,&count_desc,&count_initial,&handles[20]);if(FAILED(small_result))return small_result;
                                                 auto result=reinterpret_cast<Query>(vt(device)[0])(device,device_iid,&handles[0]);if(FAILED(result))return result;
                                                 result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void**)>(vt(handles[0])[8])(handles[0],&handles[1]);if(FAILED(result))return result;
                                                 result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,REFIID,void**)>(vt(handles[1])[7])(handles[1],factory2_iid,&handles[2]);if(FAILED(result))return result;
@@ -3081,17 +3102,26 @@ int main(int argc, char** argv) {
                                                 reinterpret_cast<WriteLabel>(vt(handles[11])[214])(handles[11],cpu_label,0x12345678);
                                                 reinterpret_cast<WriteLabel>(vt(handles[11])[214])(handles[11],alias_label,0x87654321);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT,const D3D11_BOX*,const void*,UINT,UINT)>(vt(handles[11])[48])(handles[11],handles[8],2,nullptr,&mip_white,4,4);
+                                                bind_counter(handles[11],UINT_MAX);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT)>(vt(handles[11])[41])(handles[11],1,1,1);
                                                 result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**)>(vt(handles[11])[114])(handles[11],FALSE,&handles[12]);if(FAILED(result))return result;
                                                 const FLOAT mip_green[]{0,1,0,1},mip_blue[]{0,0,1,1};
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,handles[10],mip_green);
                                                 struct PresentParameters {UINT reserved[2]{};RECT source{};POINT destination{};FLOAT scale[2]{1,1};UINT64 cookie{};UINT flags{},tail{};} parameters;
                                                 result=present_array(0,20,0,1,&handles[3],&parameters);if(result!=S_OK)return FAILED(result) ? result:E_FAIL;
+                                                bind_counter(context,UINT_MAX);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT)>(vt(context)[41])(context,1,1,1);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,FLOAT)>(vt(context)[223])(context,handles[9],1.0f);
                                                 generate(context,handles[9]);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT)>(vt(context)[197])(context,0x407);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT)>(vt(context)[197])(context,0x80000001u);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,handles[10],mip_blue);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,handles[12],FALSE);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT,void*)>(vt(context)[49])(context,handles[20],4,handles[18]);
+                                                BYTE* count_canonical=nullptr;std::memcpy(&count_canonical,static_cast<BYTE*>(handles[20])+48,sizeof count_canonical);
+                                                std::array<UINT,4> count_actual{};count_values[1]=5;
+                                                check(copy_title_cpu_memory(count_actual.data(),count_canonical,16)==S_OK && count_actual==count_values,
+                                                    "captured structure count preserves both GPU increments before the later reset and every destination guard byte");
                                                 const UINT32 mip_red[4]{0xff0000ff,0xff0000ff,0xff0000ff,0xff0000ff};
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT,const D3D11_BOX*,const void*,UINT,UINT)>(vt(context)[48])(context,handles[8],1,nullptr,mip_red,8,16);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,batch_list,FALSE);
@@ -3102,6 +3132,16 @@ int main(int argc, char** argv) {
                                                 const FLOAT changed=.375f,original=.25f;
                                                 std::memcpy(batch_canonical+168*16,&changed,4);std::memcpy(batch_canonical+160*16,&changed,4);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,batch_list,FALSE);
+                                                bind_counter(context,7);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT)>(vt(context)[41])(context,1,1,1);
+                                                BYTE* counter_canonical=nullptr;std::memcpy(&counter_canonical,static_cast<BYTE*>(handles[17])+48,sizeof counter_canonical);
+                                                std::array<UINT,16> counter_actual{},counter_expected{};counter_expected[3]=10;counter_expected[4]=11;counter_expected[7]=14;
+                                                check(copy_title_cpu_memory(counter_actual.data(),counter_canonical,64)==S_OK && counter_actual==counter_expected,
+                                                    "captured UAV counter preserves nonzero initial state, immediate/deferred increments and an ordered reset");
+                                                const UINT cpu_after_gpu=0x12345678;std::memcpy(counter_canonical+60,&cpu_after_gpu,4);
+                                                void* no_compute=nullptr;
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(context)[68])(context,0,1,&no_compute,nullptr);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(context)[69])(context,nullptr);
                                                 bind_targets(context,1,&queued_view,nullptr);
                                                 const D3D11_VIEWPORT frame_viewport{0,0,32,16,0,1};
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(context)[44])(context,1,&frame_viewport);
@@ -3251,6 +3291,7 @@ int main(int argc, char** argv) {
                                                 return memory_status && memory_status(status.data()) ? status[6]:UINT64_MAX; // Existing 64-byte ABI, used at +48.
                                             };
                                             const auto before_inputs=title_used();
+                                            const auto posting_started=GetTickCount64();ULONG64 posting_cycles=0;QueryThreadCycleTime(GetCurrentThread(),&posting_cycles);
                                             for(UINT packet=1;packet<packets.size();++packet) {
                                                 reinterpret_cast<Execute>(vt(context)[58])(context,packets[packet],FALSE);
                                                 if(packet==2) {
@@ -3262,7 +3303,13 @@ int main(int argc, char** argv) {
                                                 }
                                                 reinterpret_cast<Count>(vt(packets[packet])[2])(packets[packet]);
                                             }
-                                            check(WaitForSingleObject(retirement.written,0)==WAIT_TIMEOUT,
+                                            const bool posting_pending=WaitForSingleObject(retirement.written,0)==WAIT_TIMEOUT;
+                                            if(!posting_pending) {
+                                                ULONG64 cycles=0;QueryThreadCycleTime(GetCurrentThread(),&cycles);
+                                                std::fprintf(stderr,"queued retirement control posting_ms=%llu cpu_cycles=%llu entered=%u header_hr=0x%08X frees=%u\n",
+                                                    GetTickCount64()-posting_started,cycles-posting_cycles,UINT(entered),UINT(retirement.header_write.load()),retirement.frees.load());
+                                            }
+                                            check(posting_pending,
                                                 "a list sharing constant windows fits the packet budget and returns before the blocked worker retires");
                                             const auto during_inputs=title_used();
                                             check(before_inputs!=UINT64_MAX && during_inputs==before_inputs,

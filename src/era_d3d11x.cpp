@@ -2958,8 +2958,12 @@ HRESULT create_texture_uav(Device* self, Texture* texture, const D3D11_UNORDERED
     } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
 }
 HRESULT typed_buffer_format(DXGI_FORMAT format,UINT& element,UINT& encoding);
-HRESULT STDMETHODCALLTYPE device_create_uav(Device* self, GraphicsObject* input_resource, const D3D11_UNORDERED_ACCESS_VIEW_DESC* input, void** out) {
+HRESULT create_uav(Device* self, GraphicsObject* input_resource, const D3D11_UNORDERED_ACCESS_VIEW_DESC* input, void** out,Buffer* counter=nullptr) {
     if (out) *out = nullptr;
+    if(counter && (counter->device!=self || counter->desc.standard.ByteWidth!=4 || counter->desc.standard.Usage!=D3D11_USAGE_DEFAULT ||
+        counter->desc.standard.BindFlags!=D3D11_BIND_UNORDERED_ACCESS || counter->desc.standard.CPUAccessFlags || counter->desc.standard.MiscFlags ||
+        counter->desc.standard.StructureByteStride || !counter->gpu.resource || counter->gpu.size!=4 || counter->gpu.offset%D3D12_UAV_COUNTER_PLACEMENT_ALIGNMENT ||
+        !input_resource || input_resource->vtable!=buffer_vtable().data()))return E_INVALIDARG;
     if (input_resource && input_resource->vtable==texture_vtable().data()) return create_texture_uav(self,static_cast<Texture*>(input_resource),input,out);
     if (!input_resource || input_resource->vtable!=buffer_vtable().data()) return E_INVALIDARG;
     auto* resource=static_cast<Buffer*>(input_resource);
@@ -3000,6 +3004,7 @@ HRESULT STDMETHODCALLTYPE device_create_uav(Device* self, GraphicsObject* input_
     if (desc.ViewDimension != D3D11_UAV_DIMENSION_BUFFER) return E_INVALIDARG;
     if (structured && (desc.Format != DXGI_FORMAT_UNKNOWN || (desc.Buffer.Flags & ~(D3D11_BUFFER_UAV_FLAG_APPEND | D3D11_BUFFER_UAV_FLAG_COUNTER)))) return unsupported("format or flags");
     if (desc.Buffer.Flags == (D3D11_BUFFER_UAV_FLAG_APPEND | D3D11_BUFFER_UAV_FLAG_COUNTER)) return E_INVALIDARG;
+    if(counter && !(desc.Buffer.Flags&(D3D11_BUFFER_UAV_FLAG_APPEND|D3D11_BUFFER_UAV_FLAG_COUNTER)))return E_INVALIDARG;
     const UINT count = structured && !desc.Buffer.FirstElement && !desc.Buffer.NumElements ? records : desc.Buffer.NumElements;
     if (!count || desc.Buffer.FirstElement >= records || count > records - desc.Buffer.FirstElement) return E_INVALIDARG;
     if (raw ? (resource->gpu.offset + UINT64(desc.Buffer.FirstElement) * element) % 16 != 0 : resource->gpu.offset % element != 0)
@@ -3024,13 +3029,16 @@ HRESULT STDMETHODCALLTYPE device_create_uav(Device* self, GraphicsObject* input_
         }
         HRESULT hr = S_OK;
         if (desc.Buffer.Flags & (D3D11_BUFFER_UAV_FLAG_APPEND | D3D11_BUFFER_UAV_FLAG_COUNTER)) {
-            const UINT zero = 0;
-            const D3D11_SUBRESOURCE_DATA initial{&zero, 0, 0};
-            const LegacyBufferDesc counter_desc{{4, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, 0, 0}, 0};
-            void* counter_object = nullptr;
-            hr = device_create_buffer(self, &counter_desc, &initial, &counter_object);
-            if (FAILED(hr)) return hr;
-            view->counter_buffer = static_cast<Buffer*>(counter_object);
+            if(counter){buffer_add_ref(counter);view->counter_buffer=counter;}
+            else {
+                const UINT zero = 0;
+                const D3D11_SUBRESOURCE_DATA initial{&zero, 0, 0};
+                const LegacyBufferDesc counter_desc{{4, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, 0, 0}, 0};
+                void* counter_object = nullptr;
+                hr = device_create_buffer(self, &counter_desc, &initial, &counter_object);
+                if (FAILED(hr)) return hr;
+                view->counter_buffer = static_cast<Buffer*>(counter_object);
+            }
             if (view->counter_buffer->gpu.offset % D3D12_UAV_COUNTER_PLACEMENT_ALIGNMENT) return unsupported("counter suballocation alignment");
         }
         const D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
@@ -3055,6 +3063,9 @@ HRESULT STDMETHODCALLTYPE device_create_uav(Device* self, GraphicsObject* input_
     } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
 }
 
+HRESULT STDMETHODCALLTYPE device_create_uav(Device* self,GraphicsObject* resource,const D3D11_UNORDERED_ACCESS_VIEW_DESC* input,void** out) {
+    return create_uav(self,resource,input,out);
+}
 HRESULT STDMETHODCALLTYPE device_create_buffer_srv(Device* self, Buffer* resource, const D3D11_SHADER_RESOURCE_VIEW_DESC* input, void** out) {
     if (out) *out = nullptr;
     if (!resource || resource->vtable != buffer_vtable().data() || resource->device != self ||
@@ -7523,7 +7534,6 @@ void STDMETHODCALLTYPE context_copy_region(Context* self,GraphicsObject* destina
 }
 HRESULT copy_structure_count(Context* self,Buffer* destination,UINT offset,BufferView* source) {
     if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return copy_structure_count(self,destination,offset,source);});
-    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && graphics_worker(self->device) && !self->deferred)capture_frame_unrepresented(self->device,"copy_structure_count");
     std::unique_lock submission(self->device->list_execution,std::defer_lock);
     if(!self->deferred)submission.lock();
     OperationTiming timing(frame_timing() && !self->deferred ? &self->device->timing.copy:nullptr);
@@ -7534,6 +7544,12 @@ HRESULT copy_structure_count(Context* self,Buffer* destination,UINT offset,Buffe
         !source || !ReadProcessMemory(GetCurrentProcess(),source,&view,sizeof view,&read) || read!=sizeof view ||
         view.table!=uav_vtable().data() || view.device!=self->device || !source->counter_buffer)return E_INVALIDARG;
     if(destination->borrowed)return DXGI_ERROR_UNSUPPORTED; // Reference 140561070 rejects placement destinations.
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && !self->deferred && !inside_graphics_capture) {
+        auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::copy_structure_count;
+        command->update_resource=reinterpret_cast<IUnknown*>(destination);command->view=source;if(source)view_add_ref(source);command->update_offset=offset;
+        const auto recorded=capture_frame_immediate(self,command,[self,destination,offset,source]{return copy_structure_count(self,destination,offset,source);},false);
+        if(recorded!=S_FALSE)return recorded;
+    }
     if(graphics_diagnostics.load()) {
         static std::atomic<UINT> observations{0};
         if(observations.fetch_add(1)<8)std::fprintf(stderr,"xone-era: CopyStructureCount deferred=%u offset=%u bytes=%u\n",self->deferred,offset,destination->desc.standard.ByteWidth);

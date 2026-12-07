@@ -22,7 +22,7 @@ bool capture_draw_operation(UINT kind) {return kind==RecordedCommand::draw || ki
 bool capture_supported_operation(UINT kind) {
     return capture_draw_operation(kind) || kind==RecordedCommand::clear_color || kind==RecordedCommand::clear_depth ||
         kind==RecordedCommand::clear_uav || kind==RecordedCommand::generate_mips || kind==RecordedCommand::min_lod ||
-        kind==RecordedCommand::update || kind==RecordedCommand::copy_resource || kind==RecordedCommand::resolve || kind==RecordedCommand::write_value || kind==RecordedCommand::gpu_event;
+        kind==RecordedCommand::update || kind==RecordedCommand::copy_resource || kind==RecordedCommand::resolve || kind==RecordedCommand::write_value || kind==RecordedCommand::gpu_event || kind==RecordedCommand::copy_structure_count;
 }
 
 struct CaptureLabelMemory {
@@ -41,6 +41,7 @@ struct CaptureLabelMemory {
 
 struct CaptureBuilder {
     Device* device;
+    bool whole_frame=false;
     std::unordered_map<GraphicsObject*,UINT> ids;
     std::vector<CaptureBytes> objects;
     std::vector<Microsoft::WRL::ComPtr<IUnknown>> retained;
@@ -57,7 +58,7 @@ struct CaptureBuilder {
     std::vector<CapturePatch> initial,expected;
     std::vector<CaptureImage> images;
     SIZE_T captured_bytes=0,metadata_bytes=0;
-    explicit CaptureBuilder(Device* value):device(value) {}
+    explicit CaptureBuilder(Device* value,bool whole=false):device(value),whole_frame(whole) {}
     void account(SIZE_T bytes) {
         if(bytes>capture::byte_limit-captured_bytes-metadata_bytes)throw capture::Error("capture metadata exceeds budget");metadata_bytes+=bytes;
     }
@@ -135,7 +136,7 @@ struct CaptureBuilder {
         } else if(value->vtable[1]==reinterpret_cast<const void*>(&view_add_ref) && value->vtable[2]==reinterpret_cast<const void*>(&view_release)) {
             auto* view=static_cast<BufferView*>(value);
             // create_srv recreates the runtime's immutable identity FMASK from the MSAA source descriptor.
-            if(view->counter_buffer)throw capture::Error("capture requires an explicit counter view binding");
+            if(view->counter_buffer && !whole_frame)throw capture::Error("counter bindings require whole-frame capture");
             out.pod(CaptureObject::view);out.pod(view->view_type);out.pod(object(view->resource));
             switch(view->view_type) {
             case 0:out.pod(view->rtv_desc);break;case 1:out.pod(view->dsv_desc);break;case 2:out.pod(view->srv_desc);break;case 3:out.pod(view->desc);break;
@@ -143,6 +144,10 @@ struct CaptureBuilder {
             }
             if(view->view_type==2)out.pod(view->native_srv);
             else use(view->resource,true);
+            if(whole_frame) {
+                const auto counter=object(view->counter_buffer);out.pod(counter);
+                if(view->counter_buffer)use(view->counter_buffer,true);
+            }
         } else throw capture::Error("unsupported capture object");
         // Dependencies were inserted first, so every file reference points backwards.
         account(out.bytes.size()+8);retained.emplace_back(reinterpret_cast<IUnknown*>(value));const auto id=UINT(objects.size()+1);ids.emplace(value,id);objects.push_back(std::move(out.bytes));return id;
@@ -176,7 +181,13 @@ struct CaptureBuilder {
             if(!capture_supported_operation(original->kind))throw capture::Error("unrepresented command-list operation");
             capture::Writer command;command.pod(UINT(original->kind));
             if(!capture_draw_operation(original->kind)) {
-                if(original->kind==RecordedCommand::gpu_event) {
+                if(original->kind==RecordedCommand::copy_structure_count) {
+                    auto* target=reinterpret_cast<GraphicsObject*>(original->update_resource.Get());
+                    if(!original->view || !original->view->counter_buffer)throw capture::Error("captured structure count has no counter");
+                    if(!target || target->vtable!=buffer_vtable().data() || original->update_offset>static_cast<Buffer*>(target)->desc.standard.ByteWidth ||
+                        static_cast<Buffer*>(target)->desc.standard.ByteWidth-original->update_offset<4)throw capture::Error("unsupported captured structure count range");
+                    command.pod(this->object(target));command.pod(original->update_offset);command.pod(this->object(original->view));use(target,true);
+                } else if(original->kind==RecordedCommand::gpu_event) {
                     if(original->count!=0x407 && original->count!=0x80000001u)throw capture::Error("unsupported captured GPU event");
                     command.pod(original->count);
                 } else if(original->kind==RecordedCommand::write_value) {
@@ -266,7 +277,7 @@ struct CaptureBuilder {
         return commands;
     }
     CaptureBytes file(UINT flags,const std::vector<CaptureBytes>& commands,const CaptureConfig& provenance,const CaptureFrameInfo* frame=nullptr,const std::string& output_hash={}) {
-        capture::Writer out;out.string(frame ? "era_frame_stream":"era_command_stream");out.pod(UINT(frame ? 7:5));out.pod(flags);
+        capture::Writer out;out.string(frame ? "era_frame_stream":"era_command_stream");out.pod(UINT(frame ? 8:5));out.pod(flags);
         out.string(provenance.title_hash);out.string(provenance.abi_hash);out.string(xg_identity);out.string(provenance.runtime_hash);
         if(frame){out.pod(*frame);out.string(output_hash);}
         out.pod(UINT(regions.size()));for(const auto& [key,region]:regions)out.pod(region);
@@ -291,7 +302,7 @@ struct CaptureFrame {
     bool presented=false;
     ULONGLONG started=GetTickCount64();
     std::string output_hash;
-    explicit CaptureFrame(DxgiObject* value,Texture* source,UINT64 first):builder(value->device),chain(reinterpret_cast<IUnknown*>(value)) {
+    explicit CaptureFrame(DxgiObject* value,Texture* source,UINT64 first):builder(value->device,true),chain(reinterpret_cast<IUnknown*>(value)) {
         info.first=first;info.source=builder.object(source);info.width=source->desc.standard.Width;info.height=source->desc.standard.Height;
         info.format=UINT(strip_srgb(value->requested_desc.Format));info.display=value->display ? 1:0;
     }
@@ -724,7 +735,7 @@ struct CaptureDocument {
     std::vector<std::span<const std::uint8_t>> objects,commands;
     struct Packet {UINT kind,flags;std::vector<CaptureRead> reads;std::vector<Patch> patches;std::vector<std::span<const std::uint8_t>> commands;};
     std::vector<Packet> packets;
-    bool whole_frame() const {return schema==6 || schema==7;}
+    bool whole_frame() const {return schema>=6 && schema<=8;}
     void range(UINT64 identity,UINT64 offset,UINT64 bytes) const {
         const auto& parent=region(identity);
         if(!bytes || offset>parent.size || bytes>parent.size-offset)throw capture::Error("invalid capture memory range");
@@ -743,7 +754,7 @@ struct CaptureDocument {
     }
     explicit CaptureDocument(const std::wstring& path):storage(capture::load(path)) {
         capture::Reader in{storage};const auto scope=in.string(64);schema=in.pod<UINT>();
-        if(!((scope=="era_command_stream" && (schema==4 || schema==5)) || (scope=="era_frame_stream" && (schema==6 || schema==7))))throw capture::Error("unsupported capture scope/schema");
+        if(!((scope=="era_command_stream" && (schema==4 || schema==5)) || (scope=="era_frame_stream" && whole_frame())))throw capture::Error("unsupported capture scope/schema");
         flags=in.pod<UINT>();if(flags!=0x04000000)throw capture::Error("unsupported captured device profile");
         title_hash=in.string(64);abi_hash=in.string(64);xg_hash=in.string(64);capture_runtime_hash=in.string(64);
         for(const auto* hash:{&title_hash,&abi_hash,&xg_hash,&capture_runtime_hash})if(!hash->empty() && (hash->size()!=64 || hash->find_first_not_of("0123456789abcdef")!=std::string::npos))throw capture::Error("invalid capture provenance hash");
@@ -959,17 +970,24 @@ struct CaptureObjects {
             case CaptureObject::sampler:{auto desc=in.pod<D3D12_SAMPLER_DESC>();auto extended=in.pod<std::array<UINT32,4>>();hr=create_sampler(device,&desc,&raw,&extended);break;}
             case CaptureObject::view: {
                 const auto type=in.pod<UINT>();auto* resource=get<GraphicsObject>(in.pod<UINT>());if(!resource)throw capture::Error("captured view has no resource");
+                const auto no_counter=[&]{if(document.schema>=8 && in.pod<UINT>())throw capture::Error("counter on an incompatible captured view");};
                 switch(type) {
-                case 0:{auto desc=in.pod<D3D11_RENDER_TARGET_VIEW_DESC>();hr=device_create_rtv(device,resource,&desc,&raw);break;}
-                case 1:{auto desc=in.pod<D3D11_DEPTH_STENCIL_VIEW_DESC>();hr=device_create_dsv(device,resource,&desc,&raw);break;}
-                case 2:{auto desc=in.pod<D3D11_SHADER_RESOURCE_VIEW_DESC>();hr=create_srv(device,resource,&desc,&raw);auto native=in.pod<D3D12_SHADER_RESOURCE_VIEW_DESC>();
+                case 0:{auto desc=in.pod<D3D11_RENDER_TARGET_VIEW_DESC>();no_counter();hr=device_create_rtv(device,resource,&desc,&raw);break;}
+                case 1:{auto desc=in.pod<D3D11_DEPTH_STENCIL_VIEW_DESC>();no_counter();hr=device_create_dsv(device,resource,&desc,&raw);break;}
+                case 2:{auto desc=in.pod<D3D11_SHADER_RESOURCE_VIEW_DESC>();auto native=in.pod<D3D12_SHADER_RESOURCE_VIEW_DESC>();no_counter();hr=create_srv(device,resource,&desc,&raw);
                     if(SUCCEEDED(hr) && resource->vtable==texture_vtable().data()) {
                         auto* view=static_cast<BufferView*>(raw);UINT first=0;auto* requested=srv_mip_clamp(native,first);auto* clamp=srv_mip_clamp(view->native_srv,first);
                         if(requested && clamp){if(!std::isfinite(*requested) || *requested<0)throw capture::Error("invalid captured LOD");*clamp=*requested;
                             device->d3d12->CreateShaderResourceView(static_cast<Texture*>(resource)->gpu.resource,&view->native_srv,view->host);view->applied_min_lod=*clamp;
                             initial_lods.emplace_back(view,*clamp);}
                     }break;}
-                case 3:{auto desc=in.pod<D3D11_UNORDERED_ACCESS_VIEW_DESC>();hr=device_create_uav(device,resource,&desc,&raw);break;}
+                case 3:{auto desc=in.pod<D3D11_UNORDERED_ACCESS_VIEW_DESC>();Buffer* counter=nullptr;
+                    if(document.schema>=8) {
+                        counter=get<Buffer>(in.pod<UINT>());
+                        const bool needs_counter=resource->vtable==buffer_vtable().data() && (desc.Buffer.Flags&(D3D11_BUFFER_UAV_FLAG_APPEND|D3D11_BUFFER_UAV_FLAG_COUNTER));
+                        if(needs_counter!=(counter!=nullptr))throw capture::Error("captured UAV counter binding missing or unexpected");
+                    }
+                    hr=create_uav(device,resource,&desc,&raw,counter);break;}
                 default:throw capture::Error("invalid captured view type");}break;
             }
             default:throw capture::Error("unknown capture object type");
@@ -1017,11 +1035,17 @@ struct CaptureObjects {
             if(capture_draw_operation(kind)) {
                 command->count=in.pod<UINT>();command->first=in.pod<UINT>();command->base=in.pod<INT>();command->instances=in.pod<UINT>();command->first_instance=in.pod<UINT>();
                 command->indirect_buffer=reinterpret_cast<IUnknown*>(get<Buffer>(in.pod<UINT>()));command->indirect_offset=in.pod<UINT>();command->state=state(in.blob(1u<<20));
+            } else if(kind==RecordedCommand::copy_structure_count) {
+                auto* target=get<Buffer>(in.pod<UINT>());command->update_offset=in.pod<UINT>();auto* view=get<BufferView>(in.pod<UINT>());
+                if(!target || !view || view->view_type!=3 || !view->counter_buffer || target->borrowed ||
+                    command->update_offset>target->desc.standard.ByteWidth || target->desc.standard.ByteWidth-command->update_offset<4)
+                    throw capture::Error("invalid captured structure count destination or source");
+                command->update_resource=reinterpret_cast<IUnknown*>(target);command->view=view;view_add_ref(view);
             } else if(kind==RecordedCommand::gpu_event) {
                 command->count=in.pod<UINT>();
                 if(command->count!=0x407 && command->count!=0x80000001u)throw capture::Error("unsupported captured GPU event");
             } else if(kind==RecordedCommand::write_value) {
-                if(document.schema!=7)throw capture::Error("labels require frame schema 7");
+                if(document.schema<7)throw capture::Error("labels require frame schema 7 or later");
                 const auto address=in.pod<UINT64>();if(address&3)throw capture::Error("unaligned captured label");
                 document.address(address,4);bool committed=false;
                 for(const auto& region:document.regions)if(address>=region.address && address-region.address<region.size){document.range(region.address,address-region.address,4);committed=true;break;}
@@ -1185,6 +1209,7 @@ HRESULT replay_immediate(Context* context,const RecordedCommand& command) {
     if(command.kind==RecordedCommand::generate_mips)return generate_mips(context,command.view);
     if(command.kind==RecordedCommand::min_lod)return set_srv_min_lod(context,command.view,command.depth);
     if(command.kind==RecordedCommand::gpu_event)return execute_gpu_event(context,command.count);
+    if(command.kind==RecordedCommand::copy_structure_count)return copy_structure_count(context,reinterpret_cast<Buffer*>(command.update_resource.Get()),command.update_offset,command.view);
     if(command.kind==RecordedCommand::update)return execute_update(command);
     if(command.kind==RecordedCommand::write_value)return execute_write_value(context,command.destination,command.count,command.destination_owner);
     if(command.kind==RecordedCommand::copy_resource)return copy_resource(context,reinterpret_cast<GraphicsObject*>(command.update_resource.Get()),reinterpret_cast<GraphicsObject*>(command.copy_source.Get()),command.partial_copy ? &command.copy_region:nullptr);

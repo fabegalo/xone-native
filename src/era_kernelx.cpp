@@ -191,7 +191,7 @@ std::mutex dirty_mutex; // Leaf lock: the fault handler takes only this one.
 std::vector<std::shared_ptr<DirtyPages>> dirty_trackers;
 std::map<std::uintptr_t,DirtyPageVersion> dirty_page_versions; // dirty_mutex; shared by overlapping inputs.
 std::array<std::atomic<UINT64>,8> TMPREQ{};
-std::array<std::atomic<UINT64>,43> TMPING{};
+std::array<std::atomic<UINT64>,46> TMPING{};
 inline UINT64 TMPNS();
 struct MemoryTiming {
     UINT slot,detail;UINT64 start=0;
@@ -1513,7 +1513,10 @@ static HRESULT ensure_native_buffer(GpuWindow& window,ID3D12Device* device,SIZE_
     D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
     desc.Width=(size+255)&~UINT64(255);desc.Height=1;desc.DepthOrArraySize=desc.MipLevels=1;
     desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;desc.Flags=window.native_flags;
-    window.resource=take_pooled(buffer_pool,buffer_pool_bytes,std::make_pair(desc.Width,UINT(desc.Flags)),device);
+    const auto key=std::make_pair(desc.Width,UINT(desc.Flags));
+    window.resource=take_pooled(buffer_pool,buffer_pool_bytes,key,device);
+    // XONE_ERA_TIMING pool outcome: reused, only in-flight entries of this width remain, or none.
+    if(MemoryTiming::enabled())++TMPING[window.resource ? 43:buffer_pool.contains(key) ? 44:45];
     if(window.resource)return S_OK;
     const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
     return device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&window.resource));

@@ -4025,6 +4025,7 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
                 tmp_batch_request(38),double(tmp_batch_request(39))/1e6);
             std::fprintf(stderr,"xone-era: timing-buffer-readback copies=%llu bytes=%llu\n",tmp_batch_request(40),tmp_batch_request(41));
             std::fprintf(stderr,"xone-era: timing-buffer-transport gpu_copies=%llu bytes=%llu\n",tmp_batch_request(49),tmp_batch_request(50));
+            std::fprintf(stderr,"xone-era: timing-native-buffer-pool hits=%llu busy=%llu empty=%llu\n",tmp_batch_request(51),tmp_batch_request(52),tmp_batch_request(53));
             std::fprintf(stderr,"xone-era: timing-texture-ingress lock=%.3f claim=%.3f track=%.3f wait=%.3f mirror=%.3f upload=%.3f ms calls=%llu\n",
                 double(tmp_batch_request(42))/1e6,double(tmp_batch_request(43))/1e6,double(tmp_batch_request(44))/1e6,
                 double(tmp_batch_request(45))/1e6,double(tmp_batch_request(46))/1e6,double(tmp_batch_request(47))/1e6,tmp_batch_request(48));

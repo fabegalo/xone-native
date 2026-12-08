@@ -342,6 +342,30 @@ struct ConstantCacheKeyHash {
         return SIZE_T(h^(h>>33));
     }
 };
+// Reference 1401a8cd0 ("Azimuth pipelines"): a bounded pool builds the PSOs a replayed command list will
+// need while the worker records its draws in order, waiting only for the pipeline of its next draw.
+class PipelineCompiler {
+public:
+    ~PipelineCompiler() {
+        {std::lock_guard lock(mutex_);stopping_=true;}
+        wake_.notify_all();for(auto& thread:threads_)thread.join();
+    }
+    void post(std::function<void()> task) {
+        std::lock_guard lock(mutex_);
+        if(threads_.empty())for(UINT i=0,count=std::clamp(std::thread::hardware_concurrency()/2,1u,8u);i<count;++i)
+            threads_.emplace_back([this] {run();});
+        tasks_.push_back(std::move(task));wake_.notify_one();
+    }
+private:
+    void run() {
+        for(;;) {
+            std::function<void()> task;
+            {std::unique_lock lock(mutex_);wake_.wait(lock,[this] {return stopping_ || !tasks_.empty();});if(stopping_)return;task=std::move(tasks_.front());tasks_.pop_front();}
+            task();
+        }
+    }
+    std::mutex mutex_;std::condition_variable wake_;std::deque<std::function<void()>> tasks_;std::vector<std::thread> threads_;bool stopping_=false;
+};
 struct Device : GraphicsObject {
     ID3D12Device* d3d12 = nullptr;
     ID3D12CommandQueue* queue = nullptr;
@@ -385,6 +409,17 @@ struct Device : GraphicsObject {
     std::unordered_map<GraphicsPipelineKey,GraphicsPipeline,GraphicsPipelineKeyHash> graphics_pipelines; // Immutable state, shared by contexts on this device.
     std::unordered_map<GraphicsRootKey,std::shared_ptr<GraphicsRootEntry>,GraphicsRootKeyHash> graphics_roots; // Precomputed root signature + tables by shader triple.
     std::map<std::vector<UINT>,Microsoft::WRL::ComPtr<ID3DBlob>> graphics_root_layouts; // Serialized by descriptor-table layout.
+    // A pipeline a replayed command list requested from pipeline_compiler. Whichever thread claims it first builds
+    // it, so the worker never waits for a build no pool thread has started.
+    struct PrefetchedPipeline {
+        std::atomic<bool> claimed{false};
+        std::packaged_task<GraphicsPipeline()> build;
+        std::shared_future<GraphicsPipeline> ready;
+        GraphicsPipeline take() {if(!claimed.exchange(true))build();return ready.get();}
+    };
+    // Worker-only: prefetched pipelines not yet consumed by their draw.
+    std::unordered_map<GraphicsPipelineKey,std::shared_ptr<PrefetchedPipeline>,GraphicsPipelineKeyHash> pending_pipelines;
+    std::unique_ptr<PipelineCompiler> pipeline_compiler;
     struct ComputePipeline {
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
@@ -1221,6 +1256,7 @@ ULONG STDMETHODCALLTYPE device_release(Device* self) {
     if (destroy) {
         self->call_stream.reset(); // Drain calls before native fences, contexts or devices are destroyed.
         self->published_call_stream.store(nullptr,std::memory_order_release);
+        self->pipeline_compiler.reset();self->pending_pipelines.clear();
         retire_graphics_submissions(self,true);
         // 6.2.11295 creation bit 26 disables the deferred-deletion worker.
         // Do not release GPU ownership until the queue has retired synchronously.
@@ -5900,6 +5936,173 @@ template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run r
       catch(const std::system_error&) {return E_FAIL;}
 }
 #define TMPFAIL(value) ([&](HRESULT TMPV,int TMPL){if(FAILED(TMPV))std::fprintf(stderr,"xone-era: TMPFAIL line=%d hr=0x%08lX\n",TMPL,TMPV);return TMPV;}((value),__LINE__))
+D3D_PRIMITIVE_TOPOLOGY draw_primitive(const Context& s) {
+    UINT64 topology=0;std::memcpy(&topology,s.inline_state.data()+0x170-32,sizeof topology);
+    return topology == 0x000009ffc0009e00ull ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST :
+        topology == 0x00000dffc0009e00ull ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP :
+        topology == 0x000003ffc0009e00ull ? D3D_PRIMITIVE_TOPOLOGY_POINTLIST : D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+}
+// Precomputed root signature and descriptor tables of a shader triple (worker only).
+HRESULT graphics_root(Device* device,const Context& s,std::shared_ptr<GraphicsRootEntry>& out) {
+    const GraphicsRootKey root_key{{s.shaders[0] ? s.shaders[0]->identity:0,s.shaders[1] ? s.shaders[1]->identity:0,s.shaders[2] ? s.shaders[2]->identity:0}};
+    if(const auto found=device->graphics_roots.find(root_key);found!=device->graphics_roots.end()) {out=found->second;return S_OK;}
+    auto built=std::make_shared<GraphicsRootEntry>();
+    std::array<D3D12_ROOT_PARAMETER,12> parameters{};
+    for(UINT stage=0;stage<3;++stage) if(auto* shader=s.shaders[stage]) {
+        for(UINT kind=0;kind<4;++kind) if(!shader->precomputed_tables[kind].slots.empty()) {
+            const auto& src=shader->precomputed_tables[kind];
+            auto& total=kind==2 ? built->samplers : built->resources;
+            auto& table=built->tables[built->table_count];
+            table={stage,kind,total,&src};
+            total+=UINT(src.slots.size());
+            parameters[built->table_count].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            parameters[built->table_count].DescriptorTable={UINT(src.ranges.size()),src.ranges.data()};
+            parameters[built->table_count].ShaderVisibility=stage==2 ? D3D12_SHADER_VISIBILITY_GEOMETRY : stage==1 ? D3D12_SHADER_VISIBILITY_VERTEX : D3D12_SHADER_VISIBILITY_PIXEL;
+            ++built->table_count;
+        }
+    }
+    const D3D12_ROOT_SIGNATURE_DESC root_desc{built->table_count,parameters.data(),0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+    std::vector<UINT> root_layout;
+    for(UINT i=0;i<built->table_count;++i) {
+        const auto& ranges=built->tables[i].source->ranges;
+        root_layout.insert(root_layout.end(),{built->tables[i].stage,built->tables[i].kind,UINT(ranges.size())});
+        for(const auto& range:ranges)root_layout.insert(root_layout.end(),{range.BaseShaderRegister,range.NumDescriptors,range.OffsetInDescriptorsFromTableStart});
+    }
+    HRESULT hr=S_OK;
+    auto& serialized=device->graphics_root_layouts[root_layout];
+    if(!serialized)hr=D3D12SerializeRootSignature(&root_desc,D3D_ROOT_SIGNATURE_VERSION_1,&serialized,nullptr);
+    if(FAILED(hr)){serialized.Reset();return hr;}
+    hr=device->d3d12->CreateRootSignature(0,serialized->GetBufferPointer(),serialized->GetBufferSize(),IID_PPV_ARGS(&built->root));
+    if(FAILED(hr))return hr;
+    out=device->graphics_roots.emplace(root_key,std::move(built)).first->second;
+    return S_OK;
+}
+struct PipelineTargets {
+    DXGI_SAMPLE_DESC samples{};
+    UINT num_rtvs=0,dsv_flags=0;
+    std::array<DXGI_FORMAT,8> rtv_formats{};
+    DXGI_FORMAT dsv_format=DXGI_FORMAT_UNKNOWN;
+};
+// execute_draw's target validation without registering resource use; false leaves the decision to the draw.
+bool pipeline_targets(const Context& s,PipelineTargets& t) {
+    const auto same_samples=[&](const Texture* texture) {
+        if(!texture->gpu.resource)return false;
+        const auto current=texture->gpu.resource->GetDesc().SampleDesc;
+        if(!t.samples.Count)t.samples=current;
+        return t.samples.Count==current.Count && t.samples.Quality==current.Quality;
+    };
+    for(UINT i=0;i<s.render_targets.size();++i) if(const auto* view=s.render_targets[i]) {
+        if(i!=t.num_rtvs || view->resource->vtable!=texture_vtable().data())return false;
+        const auto* texture=static_cast<const Texture*>(view->resource);
+        if(texture->volume || !same_samples(texture) || (!s.device->legacy && texture->desc.standard.ArraySize!=1))return false;
+        t.rtv_formats[i]=view->rtv_desc.Format;++t.num_rtvs;
+    }
+    if(const auto* depth=s.depth_target) {
+        const auto format=depth->dsv_desc.Format;
+        t.dsv_flags=depth->dsv_desc.Flags;
+        if(!same_samples(static_cast<const Texture*>(depth->resource)) ||
+            (format!=DXGI_FORMAT_D32_FLOAT && format!=DXGI_FORMAT_D16_UNORM && format!=DXGI_FORMAT_D32_FLOAT_S8X24_UINT) ||
+            (t.dsv_flags&~(D3D11_DSV_READ_ONLY_DEPTH|D3D11_DSV_READ_ONLY_STENCIL)))return false;
+        t.dsv_format=format;
+    }
+    if(!t.samples.Count)t.samples={1,0};
+    return true;
+}
+GraphicsPipelineKey graphics_pipeline_key(const Context& s,const PipelineTargets& t,bool indexed,D3D_PRIMITIVE_TOPOLOGY primitive) {
+    GraphicsPipelineKey key;std::memset(&key,0,sizeof key); // The hash reads every byte, padding included.
+    for(UINT stage=0;stage<3;++stage)key.shaders[stage]=s.shaders[stage] ? s.shaders[stage]->identity:0;
+    key.input_layout=s.input_layout ? s.input_layout->identity:0;
+    key.blend=s.blend_state ? s.blend_state->identity:0;
+    key.raster=s.raster_state ? s.raster_state->identity:0;
+    key.depth=s.depth_state ? s.depth_state->identity:0;
+    key.sample_mask=s.sample_mask;key.sample_count=t.samples.Count;key.sample_quality=t.samples.Quality;
+    key.primitive=primitive==D3D_PRIMITIVE_TOPOLOGY_POINTLIST ? 1:0;
+    key.strip_cut=(indexed && primitive==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) ? (s.index_format==DXGI_FORMAT_R16_UINT ? 1:2) : 0;
+    key.num_rtvs=UINT8(t.num_rtvs);key.dsv_flags=UINT8(t.dsv_flags);key.dsv_format=t.dsv_format;key.rtv_formats=t.rtv_formats;
+    return key;
+}
+// The key carries every target/sample field; unbound state objects take the D3D11 defaults.
+void graphics_pipeline_desc(const Context& s,const GraphicsPipelineKey& key,ID3D12RootSignature* root,D3D12_GRAPHICS_PIPELINE_STATE_DESC& pipeline) {
+    const bool depth_target=key.dsv_format!=DXGI_FORMAT_UNKNOWN,stencil_target=key.dsv_format==DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    pipeline={};
+    pipeline.pRootSignature=root;
+    pipeline.VS={s.shaders[1]->code.data(),s.shaders[1]->code.size()};
+    if(s.shaders[0]) pipeline.PS={s.shaders[0]->code.data(),s.shaders[0]->code.size()};
+    if(s.shaders[2]) pipeline.GS={s.shaders[2]->code.data(),s.shaders[2]->code.size()};
+    if(s.input_layout) pipeline.InputLayout={s.input_layout->elements.data(),UINT(s.input_layout->elements.size())};
+    pipeline.SampleMask=key.sample_mask;pipeline.SampleDesc={key.sample_count,key.sample_quality};
+    pipeline.PrimitiveTopologyType=key.primitive ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    if(key.strip_cut)
+        pipeline.IBStripCutValue=key.strip_cut==1 ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF : D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
+    for(auto& target : pipeline.BlendState.RenderTarget) target={FALSE,FALSE,D3D12_BLEND_ONE,D3D12_BLEND_ZERO,D3D12_BLEND_OP_ADD,
+        D3D12_BLEND_ONE,D3D12_BLEND_ZERO,D3D12_BLEND_OP_ADD,D3D12_LOGIC_OP_NOOP,D3D12_COLOR_WRITE_ENABLE_ALL};
+    if(s.blend_state) pipeline.BlendState=s.blend_state->host;
+    pipeline.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;pipeline.RasterizerState.CullMode=D3D12_CULL_MODE_BACK;
+    pipeline.RasterizerState.DepthClipEnable=TRUE;
+    if(s.raster_state) pipeline.RasterizerState=s.raster_state->host;
+    pipeline.DepthStencilState.DepthEnable=depth_target;
+    pipeline.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ALL;pipeline.DepthStencilState.DepthFunc=D3D12_COMPARISON_FUNC_LESS;
+    pipeline.DepthStencilState.StencilReadMask=pipeline.DepthStencilState.StencilWriteMask=0xff;
+    pipeline.DepthStencilState.FrontFace=pipeline.DepthStencilState.BackFace={D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_COMPARISON_FUNC_ALWAYS};
+    if(s.depth_state) pipeline.DepthStencilState=s.depth_state->desc;
+    if(!depth_target) pipeline.DepthStencilState.DepthEnable=FALSE;
+    if(!stencil_target) pipeline.DepthStencilState.StencilEnable=FALSE;
+    if(key.dsv_flags&D3D11_DSV_READ_ONLY_DEPTH) pipeline.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ZERO;
+    if(key.dsv_flags&D3D11_DSV_READ_ONLY_STENCIL) pipeline.DepthStencilState.StencilWriteMask=0;
+    pipeline.NumRenderTargets=key.num_rtvs;
+    for(UINT i=0;i<key.num_rtvs;++i) pipeline.RTVFormats[i]=key.rtv_formats[i];
+    pipeline.DSVFormat=key.dsv_format;
+}
+// Starts the missing pipelines of a list's draws on the compiler pool before the serial replay reaches them.
+// Draws still execute in order; each waits in execute_draw only for its own pipeline.
+void prefetch_graphics_pipelines(Device* device,const CommandList& list) try {
+    for(const auto& command:list.commands) {
+        if(command->kind!=RecordedCommand::draw && command->kind!=RecordedCommand::draw_indexed)continue;
+        const auto& s=*command->state;
+        const auto primitive=draw_primitive(s);
+        if((!command->indirect_buffer && (!command->count || !command->instances)) || !s.viewport_count || !s.shaders[1] ||
+            primitive==D3D_PRIMITIVE_TOPOLOGY_UNDEFINED || std::any_of(s.shaders.begin(),s.shaders.end(),[](const Shader* shader) {return shader && !shader->bindings_valid;}))
+            continue;
+        PipelineTargets targets;if(!pipeline_targets(s,targets))continue;
+        const auto key=graphics_pipeline_key(s,targets,command->kind==RecordedCommand::draw_indexed,primitive);
+        if(device->graphics_pipelines.contains(key) || device->pending_pipelines.contains(key))continue;
+        std::shared_ptr<GraphicsRootEntry> root;if(FAILED(graphics_root(device,s,root)))continue;
+        // The pool may outlive this list and its shaders: the description owns copies of what it points to.
+        struct Owned {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};std::array<std::vector<std::uint8_t>,3> code;
+            std::vector<D3D12_INPUT_ELEMENT_DESC> elements;std::vector<std::string> semantics;
+            Microsoft::WRL::ComPtr<ID3D12RootSignature> root;Microsoft::WRL::ComPtr<ID3D12Device> device;
+        };
+        auto owned=std::make_shared<Owned>();
+        graphics_pipeline_desc(s,key,root->root.Get(),owned->desc);
+        owned->root=root->root;owned->device=device->d3d12;
+        std::array<D3D12_SHADER_BYTECODE*,3> stages{&owned->desc.PS,&owned->desc.VS,&owned->desc.GS};
+        for(UINT stage=0;stage<3;++stage)if(s.shaders[stage]) {owned->code[stage]=s.shaders[stage]->code;*stages[stage]={owned->code[stage].data(),owned->code[stage].size()};}
+        if(s.input_layout) {
+            owned->elements=s.input_layout->elements;owned->semantics.reserve(owned->elements.size());
+            for(auto& element:owned->elements) {owned->semantics.emplace_back(element.SemanticName);element.SemanticName=owned->semantics.back().c_str();}
+            owned->desc.InputLayout={owned->elements.data(),UINT(owned->elements.size())};
+        }
+        auto entry=std::make_shared<Device::PrefetchedPipeline>();
+        entry->build=std::packaged_task<Device::GraphicsPipeline()>([owned] {
+            Device::GraphicsPipeline built{owned->root,nullptr};
+            if(FAILED(owned->device->CreateGraphicsPipelineState(&owned->desc,IID_PPV_ARGS(&built.pipeline))))built.pipeline.Reset();
+            return built;
+        });
+        entry->ready=entry->build.get_future().share();
+        if(!device->pipeline_compiler)device->pipeline_compiler=std::make_unique<PipelineCompiler>();
+        device->pipeline_compiler->post([entry] {if(!entry->claimed.exchange(true))entry->build();});
+        device->pending_pipelines.emplace(key,std::move(entry));
+    }
+} catch(const std::exception&) {} // bad_alloc/system_error: those draws create their pipelines synchronously.
+// Keeps completed prefetches whose draw did not consume them (for example a failed or diverging draw).
+void adopt_prefetched_pipelines(Device* device) {
+    for(auto entry=device->pending_pipelines.begin();entry!=device->pending_pipelines.end();) {
+        if(entry->second->ready.wait_for(std::chrono::seconds(0))!=std::future_status::ready) {++entry;continue;}
+        try {if(auto built=entry->second->ready.get();built.pipeline)device->graphics_pipelines.emplace(entry->first,std::move(built));} catch(const std::exception&) {}
+        entry=device->pending_pipelines.erase(entry);
+    }
+}
 HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,UINT instances=1,UINT first_instance=0,Buffer* indirect=nullptr,UINT argument_offset=0) {
     if(indirect){const auto hr=validate_indirect(self,indirect,argument_offset,indexed ? 20:16);if(FAILED(hr))return hr;}
     if(!self->deferred && !graphics_worker(self->device)) {
@@ -5957,9 +6160,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     if(timed && (instances!=1 || first_instance))std::fprintf(stderr,"xone-era: timing instanced indexed=%u count=%u first=%u base=%d instances=%u first_instance=%u replay=%u mask=0x%X\n",UINT(indexed),count,first,base,instances,first_instance,UINT(self->replaying),self->sample_mask);
     const auto started=measure ? timing_tick() : 0;
     UINT64 topology=0;std::memcpy(&topology,self->inline_state.data()+0x170-32,sizeof topology);
-    const auto primitive = topology == 0x000009ffc0009e00ull ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST :
-        topology == 0x00000dffc0009e00ull ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP :
-        topology == 0x000003ffc0009e00ull ? D3D_PRIMITIVE_TOPOLOGY_POINTLIST : D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    const auto primitive=draw_primitive(*self);
     // An empty D3D11 draw has no effect; without a viewport nothing is rasterized, so no
     // pixel or UAV output exists (FL11 vertex stages have no side effects, no SO is bound).
     if((!indirect && (!count || !instances)) || !self->viewport_count) {
@@ -5982,42 +6183,9 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         std::fprintf(stderr,"xone-era: draw unsupported shader binding stage=%u type=%u slot=%u count=%u dimension=%u\n",stage,b.Type,b.BindPoint,b.BindCount,b.Dimension);
         return unsupported(__LINE__);
     }
-    HRESULT hr=S_OK;
-    const GraphicsRootKey root_key{{self->shaders[0] ? self->shaders[0]->identity:0,self->shaders[1] ? self->shaders[1]->identity:0,self->shaders[2] ? self->shaders[2]->identity:0}};
-    auto root_it=self->device->graphics_roots.find(root_key);
     std::shared_ptr<GraphicsRootEntry> root_entry;
-    if(root_it!=self->device->graphics_roots.end()) {
-        root_entry=root_it->second;
-    } else {
-        auto built=std::make_shared<GraphicsRootEntry>();
-        std::array<D3D12_ROOT_PARAMETER,12> parameters{};
-        for(UINT stage=0;stage<3;++stage) if(auto* shader=self->shaders[stage]) {
-            for(UINT kind=0;kind<4;++kind) if(!shader->precomputed_tables[kind].slots.empty()) {
-                const auto& src=shader->precomputed_tables[kind];
-                auto& total=kind==2 ? built->samplers : built->resources;
-                auto& table=built->tables[built->table_count];
-                table={stage,kind,total,&src};
-                total+=UINT(src.slots.size());
-                parameters[built->table_count].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-                parameters[built->table_count].DescriptorTable={UINT(src.ranges.size()),src.ranges.data()};
-                parameters[built->table_count].ShaderVisibility=stage==2 ? D3D12_SHADER_VISIBILITY_GEOMETRY : stage==1 ? D3D12_SHADER_VISIBILITY_VERTEX : D3D12_SHADER_VISIBILITY_PIXEL;
-                ++built->table_count;
-            }
-        }
-        const D3D12_ROOT_SIGNATURE_DESC root_desc{built->table_count,parameters.data(),0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
-        std::vector<UINT> root_layout;
-        for(UINT i=0;i<built->table_count;++i) {
-            const auto& ranges=built->tables[i].source->ranges;
-            root_layout.insert(root_layout.end(),{built->tables[i].stage,built->tables[i].kind,UINT(ranges.size())});
-            for(const auto& range:ranges)root_layout.insert(root_layout.end(),{range.BaseShaderRegister,range.NumDescriptors,range.OffsetInDescriptorsFromTableStart});
-        }
-        auto& serialized=self->device->graphics_root_layouts[root_layout];
-        if(!serialized)hr=D3D12SerializeRootSignature(&root_desc,D3D_ROOT_SIGNATURE_VERSION_1,&serialized,nullptr);
-        if(FAILED(hr)){serialized.Reset();return failed(hr,__LINE__);}
-        hr=self->device->d3d12->CreateRootSignature(0,serialized->GetBufferPointer(),serialized->GetBufferSize(),IID_PPV_ARGS(&built->root));
-        if(FAILED(hr))return failed(hr,__LINE__);
-        root_entry=self->device->graphics_roots.emplace(root_key,std::move(built)).first->second;
-    }
+    HRESULT hr=graphics_root(self->device,*self,root_entry);
+    if(FAILED(hr))return failed(hr,__LINE__);
     const UINT table_count=root_entry->table_count,resources=root_entry->resources,samplers=root_entry->samplers;
     const auto& tables=root_entry->tables;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root=root_entry->root;
@@ -6088,54 +6256,22 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     if(!samples.Count) samples={1,0};
     const auto prepared=measure ? timing_tick() : 0;
     // Reference 140205790: cache successful immutable pipelines by complete state, within the device.
-    GraphicsPipelineKey pso_key{};
-    pso_key.shaders=root_key.shaders;
-    pso_key.input_layout=self->input_layout ? self->input_layout->identity:0;
-    pso_key.blend=self->blend_state ? self->blend_state->identity:0;
-    pso_key.raster=self->raster_state ? self->raster_state->identity:0;
-    pso_key.depth=self->depth_state ? self->depth_state->identity:0;
-    pso_key.sample_mask=self->sample_mask;
-    pso_key.sample_count=samples.Count;
-    pso_key.sample_quality=samples.Quality;
-    pso_key.primitive=primitive==D3D_PRIMITIVE_TOPOLOGY_POINTLIST ? 1:0;
-    pso_key.strip_cut=(indexed && primitive==D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) ? (self->index_format==DXGI_FORMAT_R16_UINT ? 1:2) : 0;
-    pso_key.num_rtvs=UINT8(num_rtvs);
-    pso_key.dsv_flags=UINT8(dsv_flags);
-    pso_key.dsv_format=dsv_format;
-    pso_key.rtv_formats=rtv_formats;
+    const auto pso_key=graphics_pipeline_key(*self,{samples,num_rtvs,dsv_flags,rtv_formats,dsv_format},indexed,primitive);
     Microsoft::WRL::ComPtr<ID3D12PipelineState> compiled;
-    const auto cached=self->device->graphics_pipelines.find(pso_key);
+    auto cached=self->device->graphics_pipelines.find(pso_key);
+    if(cached==self->device->graphics_pipelines.end())
+        if(const auto pending=self->device->pending_pipelines.find(pso_key);pending!=self->device->pending_pipelines.end()) {
+            Device::GraphicsPipeline prefetched;
+            try {prefetched=pending->second->take();} catch(const std::future_error&) {}
+            self->device->pending_pipelines.erase(pending);
+            // A refused prefetch falls through to the synchronous creation and its diagnostics.
+            if(prefetched.pipeline)cached=self->device->graphics_pipelines.emplace(pso_key,std::move(prefetched)).first;
+        }
     const bool pipeline_cached=cached!=self->device->graphics_pipelines.end();
     if(pipeline_cached){root=cached->second.root;compiled=cached->second.pipeline;}
     else {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{};
-        pipeline.pRootSignature=root.Get();
-        pipeline.VS={self->shaders[1]->code.data(),self->shaders[1]->code.size()};
-        if(self->shaders[0]) pipeline.PS={self->shaders[0]->code.data(),self->shaders[0]->code.size()};
-        if(self->shaders[2]) pipeline.GS={self->shaders[2]->code.data(),self->shaders[2]->code.size()};
-        if(self->input_layout) pipeline.InputLayout={self->input_layout->elements.data(),UINT(self->input_layout->elements.size())};
-        pipeline.SampleMask=self->sample_mask;pipeline.SampleDesc=samples;
-        pipeline.PrimitiveTopologyType=pso_key.primitive ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        if(pso_key.strip_cut)
-            pipeline.IBStripCutValue=pso_key.strip_cut==1 ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF : D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
-        for(auto& target : pipeline.BlendState.RenderTarget) target={FALSE,FALSE,D3D12_BLEND_ONE,D3D12_BLEND_ZERO,D3D12_BLEND_OP_ADD,
-            D3D12_BLEND_ONE,D3D12_BLEND_ZERO,D3D12_BLEND_OP_ADD,D3D12_LOGIC_OP_NOOP,D3D12_COLOR_WRITE_ENABLE_ALL};
-        if(self->blend_state) pipeline.BlendState=self->blend_state->host;
-        pipeline.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;pipeline.RasterizerState.CullMode=D3D12_CULL_MODE_BACK;
-        pipeline.RasterizerState.DepthClipEnable=TRUE;
-        if(self->raster_state) pipeline.RasterizerState=self->raster_state->host;
-        pipeline.DepthStencilState.DepthEnable=self->depth_target!=nullptr;
-        pipeline.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ALL;pipeline.DepthStencilState.DepthFunc=D3D12_COMPARISON_FUNC_LESS;
-        pipeline.DepthStencilState.StencilReadMask=pipeline.DepthStencilState.StencilWriteMask=0xff;
-        pipeline.DepthStencilState.FrontFace=pipeline.DepthStencilState.BackFace={D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_COMPARISON_FUNC_ALWAYS};
-        if(self->depth_state) pipeline.DepthStencilState=self->depth_state->desc;
-        if(!self->depth_target) pipeline.DepthStencilState.DepthEnable=FALSE;
-        if(!stencil_target) pipeline.DepthStencilState.StencilEnable=FALSE;
-        if(dsv_flags&D3D11_DSV_READ_ONLY_DEPTH) pipeline.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ZERO;
-        if(dsv_flags&D3D11_DSV_READ_ONLY_STENCIL) pipeline.DepthStencilState.StencilWriteMask=0;
-        pipeline.NumRenderTargets=num_rtvs;
-        for(UINT i=0;i<num_rtvs;++i) pipeline.RTVFormats[i]=rtv_formats[i];
-        pipeline.DSVFormat=dsv_format;
+        graphics_pipeline_desc(*self,pso_key,root.Get(),pipeline);
         hr=self->device->d3d12->CreateGraphicsPipelineState(&pipeline,IID_PPV_ARGS(&compiled));
         if(SUCCEEDED(hr))self->device->graphics_pipelines.emplace(pso_key,Device::GraphicsPipeline{root,compiled});
         else {
@@ -7772,6 +7908,12 @@ HRESULT execute_command_list(Context* self,CommandList* list,const Context& inhe
             finish_draw_batch(context);context->draw_batch->enabled=false;set_title_gpu_batch_drain(nullptr,nullptr);
         }
     } batch_scope(self);
+    // inherited is this execution's immutable snapshot: resolving every command first lets the pipeline
+    // prefetch see the execution-time bindings each draw will use.
+    if(!list->queued_snapshot)for(const auto& command:list->commands)
+        if(command->kind==RecordedCommand::draw || command->kind==RecordedCommand::draw_indexed || command->kind==RecordedCommand::dispatch || command->kind==RecordedCommand::execute_list)
+            resolve_command_bindings(*command->state,inherited);
+    prefetch_graphics_pipelines(self->device,*list);
     for(SIZE_T i=0;i<list->commands.size();++i) {
         auto& command=*list->commands[i];
         if(graphics_frame_capture_requested.load(std::memory_order_relaxed))capture_frame_operation(UINT(command.kind),i);
@@ -7779,7 +7921,6 @@ HRESULT execute_command_list(Context* self,CommandList* list,const Context& inhe
         HRESULT hr=E_OUTOFMEMORY;
         try {
             if(command.kind==RecordedCommand::draw || command.kind==RecordedCommand::draw_indexed || command.kind==RecordedCommand::dispatch || command.kind==RecordedCommand::execute_list) {
-                if(!list->queued_snapshot)resolve_command_bindings(*command.state,inherited);
                 if(command.kind==RecordedCommand::execute_list)
                     hr=execute_command_list(self,reinterpret_cast<CommandList*>(command.update_resource.Get()),*command.state,versions);
                 else {
@@ -7830,6 +7971,7 @@ HRESULT execute_command_list(Context* self,CommandList* list,const Context& inhe
         }
     }
     if(!self->device->legacy)finish_draw_batch(self);
+    adopt_prefetched_pipelines(self->device);
     if(graphics_diagnostics.load()) {
         if(!list->commands.empty()) ++self->device->diagnostic_list_sequence;
         static std::atomic<UINT> observations{0};

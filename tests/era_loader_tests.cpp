@@ -3436,6 +3436,45 @@ int main(int argc, char** argv) {
                                                 "BUFFEREX reads the selected twenty-eight-byte record on the GPU and refreshes changed bytes after producer/resource release on list reuse");
                                         }
                                         reinterpret_cast<Count>(vt(structured_list)[2])(structured_list);
+                                        {
+                                            // Replay builds a list's missing pipelines on the compiler pool before its draws, which still
+                                            // run in order with their own pipeline: 32 raster states give 32 distinct PSOs.
+                                            using MakeRaster=HRESULT(STDMETHODCALLTYPE*)(void*,const D3D11_RASTERIZER_DESC*,void**);
+                                            using SetViewports=void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*);
+                                            std::array<void*,32> rasters{};void* producer=nullptr;void* list=nullptr;
+                                            bool ready=reinterpret_cast<Deferred>(vt(device)[27])(device,0,&producer)==S_OK && producer;
+                                            for(UINT i=0;ready && i<rasters.size();++i) {
+                                                const D3D11_RASTERIZER_DESC desc{D3D11_FILL_SOLID,D3D11_CULL_NONE,FALSE,INT(i),0,0,TRUE,FALSE,FALSE,FALSE};
+                                                ready=reinterpret_cast<MakeRaster>(vt(device)[22])(device,&desc,&rasters[i])==S_OK && rasters[i];
+                                            }
+                                            if(ready) {
+                                                bind_targets(producer,1,&queued_view,nullptr);
+                                                auto* state=static_cast<BYTE*>(producer);state[0x390]=1;
+                                                std::memcpy(state+0x170,&topology,sizeof topology);std::memcpy(state+0x178,&empty_layout,sizeof empty_layout);
+                                                std::memcpy(state+0x180,&shaders[0],sizeof(void*));
+                                                for(UINT i=0;i<=rasters.size();++i) {
+                                                    const bool last=i==rasters.size(); // Overwrites the left half after every column draw.
+                                                    const D3D11_VIEWPORT area{last ? 0.f:FLOAT(i),0,last ? 16.f:1.f,16,0,1};
+                                                    reinterpret_cast<SetViewports>(vt(producer)[44])(producer,1,&area);
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(producer)[43])(producer,rasters[last ? 0:i]);
+                                                    std::memcpy(state+0x188,&shaders[last || (i&1) ? 2:1],sizeof(void*));
+                                                    draw(producer,3,0);
+                                                }
+                                                ready=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**)>(vt(producer)[114])(producer,FALSE,&list)==S_OK && list;
+                                            }
+                                            check(ready,"pipeline prefetch fixture records 33 draws over 32 distinct pipelines");
+                                            for(UINT pass=0;ready && pass<2;++pass) {
+                                                const FLOAT black[]{0,0,0,0};
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,queued_view,black);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,list,FALSE);
+                                                check(pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr)==S_OK &&
+                                                    [&]{for(SIZE_T at=0;at<linear.size();++at)if(linear[at]!=((at%32<16 || at%2) ? 191:64))return false;return true;}(),
+                                                    pass ? "list replay reuses its prefetched pipelines in draw order" : "cold list replay prefetches 32 distinct pipelines and keeps draw order");
+                                            }
+                                            if(list)reinterpret_cast<Count>(vt(list)[2])(list);
+                                            if(producer)reinterpret_cast<Count>(vt(producer)[2])(producer);
+                                            for(auto* raster:rasters)if(raster)reinterpret_cast<Count>(vt(raster)[2])(raster);
+                                        }
                                         bind_targets(context,1,&queued_view,nullptr);
                                         reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(context)[44])(context,1,&viewport);
                                         static_cast<BYTE*>(context)[0x390]=1;

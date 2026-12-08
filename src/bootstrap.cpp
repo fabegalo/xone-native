@@ -550,7 +550,9 @@ bool Session::prepare(const Profile& profile) {
         const auto diagnostic = compatibility::service_blocker(compatibility::Domain::systemos, s);
         block(report_, diagnostic.code, s.id, diagnostic.detail);
     }
-    if (!native_host())
+    // A desktop GUI audit is static preparation only; run() refuses it on every host. Host-bound
+    // providers above still report native_backend_unavailable where this host cannot verify them.
+    if (!native_host() && profile.desktop_gui_audit.empty())
         block(report_, "native_backend_unavailable", profile.id, "execution implemented only for native Windows AMD64");
     std::sort(report_.nodes.begin(), report_.nodes.end(), [](const auto& a, const auto& b) {
         return std::tie(a.artifact.id, a.artifact.version, a.artifact.sha256, a.artifact.path, a.artifact.provenance, a.artifact.role, a.status) <

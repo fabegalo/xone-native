@@ -52,6 +52,7 @@ private:
 };
 void set_graphics_diagnostics(bool enabled, bool warp = false);
 UINT64 graphics_queued_snapshot_recycles(); // Process total of pooled private queued-input versions reused.
+UINT64 graphics_queued_placement_inputs(); // Process total of DDR placement inputs read under the queued lease.
 // Xbox display transfer inside the native GPU backend. The caller owns resource
 // states, descriptor lifetime and submission fences, as for other GPU commands.
 class DisplayTransfer {

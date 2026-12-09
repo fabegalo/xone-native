@@ -137,6 +137,8 @@ enum class TitleGpuQueuedFallback { none, source_unavailable, cpu_owner, texture
 // S_FALSE requires synchronous execution; writable buffers use guarded canonical mirrors.
 HRESULT reserve_title_gpu_access(std::span<const TitleGpuQueuedAccess> access,std::shared_ptr<void> owner,
                                 void(*notify)(void*),void* context,std::shared_ptr<void>& lease,TitleGpuQueuedFallback* fallback=nullptr);
+// True when every byte is currently committed DDR (no ESRAM page, no gap).
+bool title_gpu_resource_ddr(const TitleGpuResource& resource);
 // Recorder-only immutable copy, with existing CPU ownership when the source is idle,
 // or current canonical input of this thread's read-only batch. S_FALSE requires
 // normal drain/map synchronization; this never grants a guest CPU map.

@@ -1110,7 +1110,7 @@ std::atomic<UINT64> graphics_queued_calls{0},graphics_guarded_sync{0};
 std::atomic<UINT64> graphics_queued_lists{0},graphics_large_lists{0},graphics_complex_lists{0},graphics_large_commands{0};
 std::atomic<UINT64> queued_prepare_ticks{0},queued_constant_ticks{0},queued_buffer_ticks{0},queued_reserve_ticks{0};
 std::atomic<UINT64> queued_prepare_sync{0},queued_buffer_sync{0},queued_reserve_sync{0},queued_buffer_copies{0},queued_buffer_bytes{0};
-std::atomic<UINT64> queued_buffer_reuses{0},queued_buffer_recycles{0},queued_snapshot_recycles{0};
+std::atomic<UINT64> queued_buffer_reuses{0},queued_buffer_recycles{0},queued_snapshot_recycles{0},queued_placement_inputs{0},queued_placement_reads{0};
 std::array<std::atomic<UINT64>,SIZE_T(TitleGpuQueuedFallback::count)> queued_reserve_fallbacks{};
 std::atomic<UINT64> queued_budget_sync{0},queued_layout_sync{0},queued_alias_sync{0},queued_busy_sync{0};
 // Budget refusals by first cause: packet state, constant windows, then the first oversized buffer kind.
@@ -4016,10 +4016,10 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
                 graphics_large_lists.exchange(0),graphics_complex_lists.exchange(0),graphics_large_commands.exchange(0));
             std::fprintf(stderr,"xone-era: timing-fast-bind packets=%llu aggregate_ms=%.3f\n",fast_binding_calls.exchange(0),timing_ms(LONGLONG(fast_binding_ticks.exchange(0))));
             std::fprintf(stderr,"xone-era: timing-host snapshots=%llu capture=%.3f release=%.3f dma=%.3f ms context_bytes=%zu\n",snapshot_calls.exchange(0),timing_ms(LONGLONG(snapshot_ticks.exchange(0))),timing_ms(LONGLONG(state_release_ticks.exchange(0))),timing_ms(LONGLONG(dma_ticks.exchange(0))),sizeof(Context));
-            std::fprintf(stderr,"xone-era: timing-queued-input prepare=%.3f constants=%.3f buffers=%.3f reserve=%.3f ms (inclusive) copies=%llu bytes=%llu sync_prepare=%llu sync_buffers=%llu sync_reserve=%llu reused=%llu recycled=%llu\n",
+            std::fprintf(stderr,"xone-era: timing-queued-input prepare=%.3f constants=%.3f buffers=%.3f reserve=%.3f ms (inclusive) copies=%llu bytes=%llu sync_prepare=%llu sync_buffers=%llu sync_reserve=%llu reused=%llu recycled=%llu placement=%llu\n",
                 timing_ms(LONGLONG(queued_prepare_ticks.exchange(0))),timing_ms(LONGLONG(queued_constant_ticks.exchange(0))),
                 timing_ms(LONGLONG(queued_buffer_ticks.exchange(0))),timing_ms(LONGLONG(queued_reserve_ticks.exchange(0))),
-                queued_buffer_copies.exchange(0),queued_buffer_bytes.exchange(0),queued_prepare_sync.exchange(0),queued_buffer_sync.exchange(0),queued_reserve_sync.exchange(0),queued_buffer_reuses.exchange(0),queued_buffer_recycles.exchange(0));
+                queued_buffer_copies.exchange(0),queued_buffer_bytes.exchange(0),queued_prepare_sync.exchange(0),queued_buffer_sync.exchange(0),queued_reserve_sync.exchange(0),queued_buffer_reuses.exchange(0),queued_buffer_recycles.exchange(0),queued_placement_reads.exchange(0));
             std::fprintf(stderr,"xone-era: timing-queued-fallback budget=%llu layout=%llu buffer_alias=%llu buffer_busy=%llu\n",
                 queued_budget_sync.exchange(0),queued_layout_sync.exchange(0),queued_alias_sync.exchange(0),queued_busy_sync.exchange(0));
             std::fprintf(stderr,"xone-era: timing-queued-budget state=%llu constants=%llu placement=%llu dynamic=%llu writable=%llu other=%llu\n",
@@ -5647,9 +5647,15 @@ bool reserve_static_buffer_input(const Buffer& buffer) {
     const auto& d=buffer.desc.standard;
     constexpr UINT bindings=D3D11_BIND_VERTEX_BUFFER|D3D11_BIND_INDEX_BUFFER|D3D11_BIND_SHADER_RESOURCE;
     // Small suballocations keep snapshots: sealing a shared 4-KiB allocator page costs more than their copy.
-    // The queued page lease freezes larger owned DDR inputs; dynamic/constant/placement inputs keep snapshots.
-    return d.ByteWidth>=4096 && !buffer.borrowed && !buffer.gpu.deferred_native && !d.CPUAccessFlags && d.BindFlags && !(d.BindFlags&~bindings) &&
-        (d.Usage==D3D11_USAGE_DEFAULT || d.Usage==D3D11_USAGE_IMMUTABLE) && !(d.MiscFlags&0x20000u);
+    // The queued page lease freezes larger DDR inputs; dynamic/constant/ESRAM-placed inputs keep snapshots.
+    if(!(d.ByteWidth>=4096 && !buffer.gpu.deferred_native && !d.CPUAccessFlags && d.BindFlags && !(d.BindFlags&~bindings) &&
+        (d.Usage==D3D11_USAGE_DEFAULT || d.Usage==D3D11_USAGE_IMMUTABLE) && !(d.MiscFlags&0x20000u)))return false;
+    if(!buffer.borrowed)return true;
+    // Maintainer decision 2026-12-09: title placement storage joins the same lease when it is entirely DDR.
+    // A later remap or decommit is refused by the queued guard until the worker hands it off.
+    if(!title_gpu_resource_ddr(buffer.gpu))return false;
+    queued_placement_inputs.fetch_add(1,std::memory_order_relaxed);if(frame_timing())++queued_placement_reads;
+    return true;
 }
 UINT vertex_input_slots(const Context* state) {
     UINT slots=0;if(state->input_layout)for(const auto& element:state->input_layout->elements)slots|=1u<<element.InputSlot;
@@ -8953,6 +8959,7 @@ HRESULT WINAPI D3D11XCreateDeviceX(const CreateParameters* parameters, void** de
 
 void set_d3d11x_trap_handler(D3D11XTrapHandler handler) { trap_handler.store(handler); }
 UINT64 graphics_queued_snapshot_recycles() {return queued_snapshot_recycles.load(std::memory_order_relaxed);}
+UINT64 graphics_queued_placement_inputs() {return queued_placement_inputs.load(std::memory_order_relaxed);}
 void set_graphics_diagnostics(bool enabled, bool warp) {
     graphics_diagnostics.store(enabled);
     diagnostic_warp.store(warp);

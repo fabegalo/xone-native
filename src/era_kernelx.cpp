@@ -2610,6 +2610,20 @@ HRESULT reserve_title_gpu_access(std::span<const TitleGpuQueuedAccess> access,st
                                 void(*notify)(void*),void* context,std::shared_ptr<void>& lease,TitleGpuQueuedFallback* fallback) {
     return reserve_title_gpu_access_impl(access,std::move(owner),notify,context,lease,fallback);
 }
+bool title_gpu_resource_ddr(const TitleGpuResource& resource) {
+    std::lock_guard lock(memory_mutex);
+    const auto start=reinterpret_cast<std::uintptr_t>(resource.allocation)+resource.canonical_offset,end=start+resource.size;
+    auto region=title_regions.upper_bound(start);if(region==title_regions.begin() || !resource.size)return false;--region;
+    if(start-region->first>=region->second.size || resource.size>region->second.size-(start-region->first))return false;
+    if(region->second.commits.empty())return !region->second.graphics && region->second.esram_page==UINT_MAX; // Reserved-only graphics spans have no storage.
+    // Every byte must sit in a committed DDR span; gaps and ESRAM pages keep the private snapshot.
+    for(auto cursor=start;cursor<end;) {
+        auto commit=region->second.commits.upper_bound(cursor);if(commit==region->second.commits.begin())return false;--commit;
+        if(cursor-commit->first>=commit->second.size || commit->second.esram_page!=UINT_MAX)return false;
+        cursor=commit->first+commit->second.size;
+    }
+    return true;
+}
 namespace {
 SIZE_T capture_watch_pages=0;
 struct CaptureObservation {

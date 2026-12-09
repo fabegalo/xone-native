@@ -3427,6 +3427,49 @@ int main(int argc, char** argv) {
                                             void* null_srv=nullptr;
                                             reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(context)[9])(context,0,1,&null_srv);
                                         }
+                                        for(UINT esram_case=0;esram_case<2;++esram_case) {
+                                            // Maintainer decision 2026-12-09: DDR placement inputs are read under the queued lease; ESRAM keeps its private copy.
+                                            auto* placed_base=static_cast<BYTE*>(reserve(nullptr,65536,0x30002000,PAGE_READWRITE));
+                                            UINT placed_page=96;
+                                            if(!placed_base || (esram_case ? FAILED(map_title_esram(1,placed_base,1,&placed_page)) :
+                                                reserve(placed_base,65536,0x30001000,0x10004)!=placed_base))return 1;
+                                            std::memset(placed_base,0,65536);
+                                            const BatchBufferDesc placed_desc{{28*147,D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE,0,D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,28},0};
+                                            using PlaceBuffer=HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,void*,void**);
+                                            void* placed=nullptr;void* placed_view=nullptr;
+                                            check(reinterpret_cast<PlaceBuffer>(vt(device)[62])(device,&placed_desc,placed_base,&placed)==S_OK && placed &&
+                                                reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**)>(vt(device)[7])(device,placed,&structured_srv,&placed_view)==S_OK && placed_view,
+                                                "a structured SRV of at least one page binds title placement storage");
+                                            if(!placed_view)return 1;
+                                            bind_targets(context,1,&queued_view,nullptr);
+                                            static_cast<BYTE*>(context)[0x390]=1;
+                                            std::memcpy(static_cast<char*>(context)+0x170,&topology,sizeof topology);
+                                            std::memcpy(static_cast<char*>(context)+0x178,&empty_layout,sizeof empty_layout);
+                                            std::memcpy(static_cast<char*>(context)+0x180,&shaders[0],sizeof(void*));
+                                            std::memcpy(static_cast<char*>(context)+0x188,&structured_shader,sizeof structured_shader);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(context)[9])(context,0,1,&placed_view);
+                                            const auto placed_before=graphics_queued_placement_inputs();
+                                            const D3D11_VIEWPORT left{0,0,16,16,0,1},right{16,0,16,16,0,1};
+                                            const FLOAT first_v=.25f,second_v=.75f;
+                                            std::memcpy(placed_base+28,&first_v,4);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(context)[44])(context,1,&left);
+                                            draw(context,3,0);
+                                            // The title writes its own storage right after the earlier draw was accepted.
+                                            std::memcpy(placed_base+28,&second_v,4);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(context)[44])(context,1,&right);
+                                            draw(context,3,0);
+                                            const auto placed_reads=graphics_queued_placement_inputs()-placed_before;
+                                            check(pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr)==S_OK &&
+                                                [&]{for(SIZE_T i=0;i<linear.size();++i)if(linear[i]!=((i%32)<16 ? 64:191))return false;return true;}() &&
+                                                (esram_case ? placed_reads==0 : placed_reads>=2),
+                                                esram_case ? "ESRAM placement inputs keep private snapshots and preserve pixels around a CPU write" :
+                                                    "DDR placement inputs are read under the queued lease and a CPU write between draws preserves both halves");
+                                            if(esram_case ? placed_reads!=0 : placed_reads<2)std::fprintf(stderr,"placement case=%u direct reads=%llu\n",esram_case,placed_reads);
+                                            void* null_srv=nullptr;
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(context)[9])(context,0,1,&null_srv);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);
+                                            reinterpret_cast<Count>(vt(placed_view)[2])(placed_view);reinterpret_cast<Count>(vt(placed)[2])(placed);
+                                        }
                                         for(auto* object:{structured_producer,structured_view,structured_buffer,structured_shader})reinterpret_cast<Count>(vt(object)[2])(object);
                                         for(UINT pass=0;pass<2;++pass) {
                                             const FLOAT value=pass ? .75f:.25f;std::memcpy(structured_canonical+28,&value,4);

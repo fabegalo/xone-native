@@ -1509,9 +1509,10 @@ Microsoft::WRL::ComPtr<ID3D12Resource> take_pooled(auto& pool,UINT64& pool_bytes
 }
 static HRESULT ensure_native_buffer(GpuWindow& window,ID3D12Device* device,SIZE_T size) {
     if(window.resource)return S_OK;
-    if(!size || size>UINT64_MAX-255)return E_INVALIDARG;
+    if(!size || size>UINT64_MAX-0xffff)return E_INVALIDARG;
     D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width=(size+255)&~UINT64(255);desc.Height=1;desc.DepthOrArraySize=desc.MipLevels=1;
+    // Committed buffers occupy 64 KiB anyway; views, IA and copies use the logical size, so one pool class per 64 KiB.
+    desc.Width=(size+0xffff)&~UINT64(0xffff);desc.Height=1;desc.DepthOrArraySize=desc.MipLevels=1;
     desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;desc.Flags=window.native_flags;
     const auto key=std::make_pair(desc.Width,UINT(desc.Flags));
     window.resource=take_pooled(buffer_pool,buffer_pool_bytes,key,device);

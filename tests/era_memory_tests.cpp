@@ -1194,6 +1194,7 @@ int main(int argc, char** argv) {
         forget_title_gpu_pools(device.Get());
         auto* canonical=static_cast<BYTE*>(allocate(count*128,attributes));if(!canonical)return 1;
         std::vector<TitleGpuResource> resources(count);std::vector<ComPtr<ID3D12Resource>> original(count);
+        const auto cold_started=std::chrono::steady_clock::now();
         for(SIZE_T i=0;i<count;++i) {
             if(acquire_title_gpu_buffer(canonical+i*128,128,device.Get(),resources[i],D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
             original[i]=resources[i].resource;
@@ -1206,12 +1207,48 @@ int main(int argc, char** argv) {
             if(i<capacity)newest_first&=resources[i].resource==original[i ? capacity-1-i : count-1].Get();
             reused+=std::any_of(original.begin(),original.end(),[&](const auto& previous){return previous.Get()==resources[i].resource;});
         }
-        std::cerr << "native buffer pool: " << count << " acquisitions, "
+        std::cerr << "native buffer pool: " << count << " acquisitions, cold "
+                  << std::chrono::duration<double,std::milli>(reuse_started-cold_started).count() << " ms, reused "
                   << std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-reuse_started).count() << " ms\n";
         check(reused==capacity,"the 64-MiB native buffer cache charges committed allocation bytes instead of tiny logical widths");
         check(newest_first,"equal-size native buffers are reused in most-recently-retired order");
         for(auto& resource:resources)if(release_title_gpu_resource(resource,fence.Get(),fence->GetCompletedValue())!=S_OK)return 1;
         original.clear();forget_title_gpu_pools(device.Get());release(canonical,attributes);
+    }
+    {
+        // Queued-input snapshot lifecycle: private storage of varied widths, retired one frame later by a real fence.
+        constexpr UINT64 input_attributes=0x64804000ull;constexpr SIZE_T frames=16,per_frame=128;
+        struct Snapshot {void* storage=nullptr;TitleGpuResource gpu;};
+        std::vector<Snapshot> previous;std::vector<BYTE> bytes(160u<<10,0x2c);
+        ComPtr<ID3D12Fence> frame_fence;if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&frame_fence))))return 1;
+        UINT64 value=0;double acquire_ms=0;bool copied=true;
+        const auto retire=[&](std::vector<Snapshot>& retired,UINT64 at) {
+            for(auto& snapshot:retired){if(release_title_gpu_resource(snapshot.gpu,frame_fence.Get(),at)!=S_OK)return false;release(snapshot.storage,input_attributes);}
+            retired.clear();return true;
+        };
+        for(SIZE_T frame=0;frame<frames;++frame) {
+            std::vector<Snapshot> current(per_frame);
+            const auto started=std::chrono::steady_clock::now();
+            for(SIZE_T i=0;i<per_frame;++i) {
+                const SIZE_T width=256+((frame*per_frame+i)*7919%160)*1024;void* mapped=nullptr;
+                current[i].storage=allocate_title_gpu_input_storage(width,input_attributes);if(!current[i].storage)return 1;
+                if(acquire_title_gpu_buffer(current[i].storage,width,device.Get(),current[i].gpu,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK ||
+                    map_title_gpu_resource(current[i].gpu,&mapped,false,true)!=S_OK)return 1;
+                copied&=SUCCEEDED(copy_title_cpu_memory(mapped,bytes.data(),width));
+                if(unmap_title_gpu_resource(current[i].gpu)!=S_OK)return 1;
+            }
+            acquire_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+            // The previous frame's packets complete while this frame is recorded.
+            if(FAILED(queue->Signal(frame_fence.Get(),++value)) || !retire(previous,value))return 1;
+            previous=std::move(current);
+        }
+        HANDLE idle=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        if(!idle || FAILED(frame_fence->SetEventOnCompletion(value,idle)) || WaitForSingleObject(idle,3000)!=WAIT_OBJECT_0)return 1;
+        CloseHandle(idle);if(!retire(previous,value))return 1;
+        std::cerr << "queued snapshot lifecycle: " << frames*per_frame << " snapshots, "
+                  << acquire_ms*1000/double(frames*per_frame) << " us each\n";
+        check(copied,"queued snapshot lifecycle copies each private input");
+        forget_title_gpu_pools(device.Get());
     }
     {
         // One real command list reads 43 changing canonical snapshots before its single fence.
@@ -3220,7 +3257,16 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         check(std::all_of(static_cast<BYTE*>(mapped),static_cast<BYTE*>(mapped)+64,[](BYTE b){return b==0xd4;}),
             "a recycled native buffer is refreshed with the new window's canonical bytes");
         readback->Unmap(0,nullptr);
-        if(release_title_gpu_resource(second,fence.Get(),value-1)!=S_OK)return 1;
+        // Queued input snapshots vary in width; any width in the same 64-KiB committed class reuses it.
+        TitleGpuResource third;std::memset(first_bytes,0x6e,65536);
+        if(release_title_gpu_resource(second,fence.Get(),value-1)!=S_OK ||
+            acquire_title_gpu_buffer(first_bytes,40000,device.Get(),third,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK || !read(third))return 1;
+        if(FAILED(readback->Map(0,nullptr,&mapped)))return 1;
+        check(third.resource==retired,"a retired native buffer is recycled for a different width in its 64-KiB class");
+        check(std::all_of(static_cast<BYTE*>(mapped),static_cast<BYTE*>(mapped)+64,[](BYTE b){return b==0x6e;}),
+            "a native buffer recycled across widths is refreshed with the new window's canonical bytes");
+        readback->Unmap(0,nullptr);
+        if(release_title_gpu_resource(third,fence.Get(),value-1)!=S_OK)return 1;
         release(first_bytes,attributes);release(second_bytes,attributes);
     }
     {

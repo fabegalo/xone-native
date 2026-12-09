@@ -6090,6 +6090,7 @@ int main(int argc, char** argv) {
                     if (texture) reinterpret_cast<Count>(vt(texture)[2])(texture);
                 }
                 }
+            if(graphics)check(graphics_queued_snapshot_recycles()>0,"retired private queued inputs are recycled while every pixel check above still passes");
             reinterpret_cast<Count>(vt(context)[2])(context);
             reinterpret_cast<Count>(vt(device)[2])(device);
             std::cout << "original XG graphics metadata " << (failures ? "FAILED" : "passed") << '\n';

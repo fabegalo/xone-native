@@ -130,6 +130,7 @@ struct Buffer;
 struct QueuedBufferInput {
     Microsoft::WRL::ComPtr<IUnknown> version;
     TitleGpuBufferToken proof;
+    ~QueuedBufferInput(); // Offers the retired private version to its device's snapshot pool.
 };
 struct Shader;
 struct InputLayout;
@@ -428,6 +429,9 @@ struct Device : GraphicsObject {
     std::map<std::vector<std::uint8_t>,ComputePipeline> compute_pipelines;
     std::array<Microsoft::WRL::ComPtr<ID3D12CommandSignature>,3> indirect_signatures;
     std::multimap<std::pair<std::uintptr_t,UINT>,Buffer*> constant_buffers; // Weak live aliases, protected by ownership.
+    // Retired private queued-input versions keyed by ByteWidth; closed once the public device count reaches zero.
+    std::mutex snapshot_pool_lock;std::multimap<UINT,Microsoft::WRL::ComPtr<IUnknown>> snapshot_pool;
+    SIZE_T snapshot_pool_bytes=0;bool snapshot_pool_closed=false;
     struct TimingWindow {
         UINT64 draws=0;
         UINT64 replay_draws=0,batch_draws=0,batch_submissions=0,batch_single=0,constant_copies=0,constant_recording_copies=0,TMPCB_aligned=0,TMPCB_bytes=0;LONGLONG TMPCB_time=0;
@@ -1106,9 +1110,11 @@ std::atomic<UINT64> graphics_queued_calls{0},graphics_guarded_sync{0};
 std::atomic<UINT64> graphics_queued_lists{0},graphics_large_lists{0},graphics_complex_lists{0},graphics_large_commands{0};
 std::atomic<UINT64> queued_prepare_ticks{0},queued_constant_ticks{0},queued_buffer_ticks{0},queued_reserve_ticks{0};
 std::atomic<UINT64> queued_prepare_sync{0},queued_buffer_sync{0},queued_reserve_sync{0},queued_buffer_copies{0},queued_buffer_bytes{0};
-std::atomic<UINT64> queued_buffer_reuses{0};
+std::atomic<UINT64> queued_buffer_reuses{0},queued_buffer_recycles{0},queued_snapshot_recycles{0};
 std::array<std::atomic<UINT64>,SIZE_T(TitleGpuQueuedFallback::count)> queued_reserve_fallbacks{};
 std::atomic<UINT64> queued_budget_sync{0},queued_layout_sync{0},queued_alias_sync{0},queued_busy_sync{0};
+// Budget refusals by first cause: packet state, constant windows, then the first oversized buffer kind.
+std::array<std::atomic<UINT64>,6> queued_budget_causes{};
 template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_batch=false) -> std::invoke_result_t<F> {
     using Result=std::invoke_result_t<F>;
     HRESULT failure=E_OUTOFMEMORY;
@@ -1253,6 +1259,12 @@ ULONG STDMETHODCALLTYPE device_release(Device* self) {
     const ULONG left = InterlockedDecrement(counter(self));
     const bool destroy = left == 0 && self->legacy_dependents == 0;
     lock.unlock();
+    if(!left && !destroy) {
+        // Pooled snapshots are legacy dependents; releasing them may destroy this device, so touch nothing after.
+        decltype(self->snapshot_pool) pooled;
+        {std::lock_guard pool(self->snapshot_pool_lock);self->snapshot_pool_closed=true;pooled.swap(self->snapshot_pool);self->snapshot_pool_bytes=0;}
+        return 0;
+    }
     if (destroy) {
         self->call_stream.reset(); // Drain calls before native fences, contexts or devices are destroyed.
         self->published_call_stream.store(nullptr,std::memory_order_release);
@@ -4004,12 +4016,15 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
                 graphics_large_lists.exchange(0),graphics_complex_lists.exchange(0),graphics_large_commands.exchange(0));
             std::fprintf(stderr,"xone-era: timing-fast-bind packets=%llu aggregate_ms=%.3f\n",fast_binding_calls.exchange(0),timing_ms(LONGLONG(fast_binding_ticks.exchange(0))));
             std::fprintf(stderr,"xone-era: timing-host snapshots=%llu capture=%.3f release=%.3f dma=%.3f ms context_bytes=%zu\n",snapshot_calls.exchange(0),timing_ms(LONGLONG(snapshot_ticks.exchange(0))),timing_ms(LONGLONG(state_release_ticks.exchange(0))),timing_ms(LONGLONG(dma_ticks.exchange(0))),sizeof(Context));
-            std::fprintf(stderr,"xone-era: timing-queued-input prepare=%.3f constants=%.3f buffers=%.3f reserve=%.3f ms (inclusive) copies=%llu bytes=%llu sync_prepare=%llu sync_buffers=%llu sync_reserve=%llu reused=%llu\n",
+            std::fprintf(stderr,"xone-era: timing-queued-input prepare=%.3f constants=%.3f buffers=%.3f reserve=%.3f ms (inclusive) copies=%llu bytes=%llu sync_prepare=%llu sync_buffers=%llu sync_reserve=%llu reused=%llu recycled=%llu\n",
                 timing_ms(LONGLONG(queued_prepare_ticks.exchange(0))),timing_ms(LONGLONG(queued_constant_ticks.exchange(0))),
                 timing_ms(LONGLONG(queued_buffer_ticks.exchange(0))),timing_ms(LONGLONG(queued_reserve_ticks.exchange(0))),
-                queued_buffer_copies.exchange(0),queued_buffer_bytes.exchange(0),queued_prepare_sync.exchange(0),queued_buffer_sync.exchange(0),queued_reserve_sync.exchange(0),queued_buffer_reuses.exchange(0));
+                queued_buffer_copies.exchange(0),queued_buffer_bytes.exchange(0),queued_prepare_sync.exchange(0),queued_buffer_sync.exchange(0),queued_reserve_sync.exchange(0),queued_buffer_reuses.exchange(0),queued_buffer_recycles.exchange(0));
             std::fprintf(stderr,"xone-era: timing-queued-fallback budget=%llu layout=%llu buffer_alias=%llu buffer_busy=%llu\n",
                 queued_budget_sync.exchange(0),queued_layout_sync.exchange(0),queued_alias_sync.exchange(0),queued_busy_sync.exchange(0));
+            std::fprintf(stderr,"xone-era: timing-queued-budget state=%llu constants=%llu placement=%llu dynamic=%llu writable=%llu other=%llu\n",
+                queued_budget_causes[0].exchange(0),queued_budget_causes[1].exchange(0),queued_budget_causes[2].exchange(0),
+                queued_budget_causes[3].exchange(0),queued_budget_causes[4].exchange(0),queued_budget_causes[5].exchange(0));
             std::fputs("xone-era: timing-queued-reserve",stderr);
             constexpr const char* reasons[]{"none","source_unavailable","cpu_owner","texture_coherence","allocator_callback",
                 "active_buffer","streaming","page_budget","worker_mismatch","tracking_busy","mixed_alias"};
@@ -5645,7 +5660,8 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
                              std::unordered_set<ConstantCacheKey,ConstantCacheKeyHash>& constant_images) {
     OperationTiming timing(frame_timing() ? &queued_prepare_ticks:nullptr);
     const auto synchronous=[](std::atomic<UINT64>& reason) {if(frame_timing())++reason;return S_FALSE;};
-    if(bytes>queued_graphics_packet_bytes)return synchronous(queued_budget_sync);
+    const auto over_budget=[&](UINT cause) {if(frame_timing())++queued_budget_causes[cause];return synchronous(queued_budget_sync);};
+    if(bytes>queued_graphics_packet_bytes)return over_budget(0);
     state->immediate_snapshot=true;
     const UINT vertex_slots=preserve_batch ? vertex_input_slots(state):0;
     for(UINT32 slots=vertex_slots&state->vb_bound_mask;slots;slots&=slots-1) {
@@ -5670,7 +5686,7 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
         const UINT64 window=first>=width ? 0:(std::min)(width-first,range.count ? UINT64(range.count)*16:UINT64(65536));
         // Charge the same unique images that capture_queued_constants actually stores.
         if(window && constant_images.insert({buffer,first,window}).second)bytes+=(window+255)&~SIZE_T(255);
-        if(bytes>queued_graphics_packet_bytes)return synchronous(queued_budget_sync);
+        if(bytes>queued_graphics_packet_bytes)return over_budget(1);
     }
     for(UINT stage=0;stage<state->constants.size();++stage)for(UINT slot=0;slot<state->constants[stage].size();++slot)if((constant_slots[stage]&(1u<<slot)) && state->constants[stage][slot])
         constants.push_back({state,state->constants[stage][slot],stage,slot});
@@ -5679,7 +5695,7 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
         for(auto& entry:access)if(entry.resource==resource) {entry.write|=write;entry.first_mip=(std::min)(entry.first_mip,first_mip);return;}
         access.push_back({resource,write,first_mip});
     };
-    bool eligible=true,streaming=false;
+    bool eligible=true,streaming=false;UINT budget_cause=5;
     const auto buffer=[&](Buffer* source,bool write=false) {
         if(!source)return;
         add(&source->gpu,write);
@@ -5688,7 +5704,11 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
         if(std::find(buffers.begin(),buffers.end(),source)!=buffers.end())return;
         // Private canonical storage uses the existing 64-KiB allocation granularity.
         const SIZE_T charge=(SIZE_T(source->desc.standard.ByteWidth)+65535)&~SIZE_T(65535);
-        if(bytes>queued_graphics_packet_bytes || charge>queued_graphics_packet_bytes-bytes){eligible=false;return;}
+        if(bytes>queued_graphics_packet_bytes || charge>queued_graphics_packet_bytes-bytes) {
+            const auto& d=source->desc.standard;
+            if(eligible)budget_cause=source->borrowed ? 2:d.Usage==D3D11_USAGE_DYNAMIC || d.CPUAccessFlags ? 3:d.BindFlags&D3D11_BIND_UNORDERED_ACCESS ? 4:5;
+            eligible=false;return;
+        }
         bytes+=charge;buffers.push_back(source);
     };
     const auto view=[&](BufferView* binding,bool write) {
@@ -5748,7 +5768,30 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
         if(frame_timing())++queued_reserve_fallbacks[SIZE_T(TitleGpuQueuedFallback::streaming)];
         return S_FALSE;
     }
-    return eligible ? S_OK:synchronous(queued_budget_sync);
+    return eligible ? S_OK:over_budget(budget_cause);
+}
+// shortcut: the pool keeps at most 64 MiB of 64-KiB-charged versions and drops newcomers when full; deeper sets allocate.
+constexpr SIZE_T snapshot_pool_limit=64u<<20;
+SIZE_T snapshot_charge(const Buffer& buffer) {return (SIZE_T(buffer.desc.standard.ByteWidth)+65535)&~SIZE_T(65535);}
+QueuedBufferInput::~QueuedBufferInput() {
+    auto* buffer=reinterpret_cast<Buffer*>(version.Get());if(!buffer)return;
+    auto* device=buffer->device;const auto charge=snapshot_charge(*buffer);
+    std::lock_guard lock(device->snapshot_pool_lock); // version, if kept here, is released after this lock.
+    if(device->snapshot_pool_closed || device->snapshot_pool_bytes+charge>snapshot_pool_limit)return;
+    try {device->snapshot_pool.emplace(buffer->desc.standard.ByteWidth,std::move(version));device->snapshot_pool_bytes+=charge;}
+    catch(const std::bad_alloc&) {}
+}
+// A pooled version is reused only when no binding, view or packet still references it.
+Microsoft::WRL::ComPtr<IUnknown> take_queued_snapshot(Device* device,const LegacyBufferDesc& desc) {
+    Microsoft::WRL::ComPtr<IUnknown> taken;
+    std::lock_guard lock(device->snapshot_pool_lock);
+    auto [at,end]=device->snapshot_pool.equal_range(desc.standard.ByteWidth);
+    for(;at!=end;++at) {
+        auto* buffer=reinterpret_cast<Buffer*>(at->second.Get());
+        if(std::memcmp(&buffer->desc,&desc,sizeof desc) || InterlockedCompareExchange(counter(buffer),0,0)!=1)continue;
+        device->snapshot_pool_bytes-=snapshot_charge(*buffer);taken=std::move(at->second);device->snapshot_pool.erase(at);break;
+    }
+    return taken;
 }
 HRESULT capture_queued_buffers(std::span<Buffer* const> buffers,std::span<const QueuedBindings> bindings,std::vector<TitleGpuQueuedAccess>& access) {
     const bool measure=frame_timing();OperationTiming timing(measure ? &queued_buffer_ticks:nullptr);
@@ -5778,12 +5821,18 @@ HRESULT capture_queued_buffers(std::span<Buffer* const> buffers,std::span<const 
         }
         auto desc=source->desc;desc.standard.Usage=D3D11_USAGE_DEFAULT;desc.standard.CPUAccessFlags=0;
         desc.standard.MiscFlags&=~0x20000u;desc.extension=0;
-        void* raw=nullptr;auto hr=create_buffer(source->device,&desc,nullptr,&raw,nullptr,true);if(FAILED(hr))return hr;
-        Microsoft::WRL::ComPtr<IUnknown> owner;owner.Attach(reinterpret_cast<IUnknown*>(raw));
-        auto* copy=static_cast<Buffer*>(raw);
-        void* destination=nullptr;
-        hr=map_title_gpu_resource(copy->gpu,&destination,false,true);
-        if(FAILED(hr))return hr;
+        void* destination=nullptr;HRESULT hr=S_OK;
+        // The non-waiting write map is the same CPU/GPU ownership gate a fresh version passes.
+        auto owner=take_queued_snapshot(source->device,desc);
+        if(owner && FAILED(map_title_gpu_resource(reinterpret_cast<Buffer*>(owner.Get())->gpu,&destination,false,true)))owner.Reset();
+        else if(owner){queued_snapshot_recycles.fetch_add(1,std::memory_order_relaxed);if(measure)++queued_buffer_recycles;}
+        if(!owner) {
+            void* raw=nullptr;hr=create_buffer(source->device,&desc,nullptr,&raw,nullptr,true);if(FAILED(hr))return hr;
+            owner.Attach(reinterpret_cast<IUnknown*>(raw));
+            hr=map_title_gpu_resource(reinterpret_cast<Buffer*>(raw)->gpu,&destination,false,true);
+            if(FAILED(hr))return hr;
+        }
+        auto* copy=reinterpret_cast<Buffer*>(owner.Get());
         // The private version is already registered: publish its CPU write through the same
         // map contract as renamed buffers, including recycled native-input invalidation.
         TitleGpuBufferToken proof;
@@ -8903,6 +8952,7 @@ HRESULT WINAPI D3D11XCreateDeviceX(const CreateParameters* parameters, void** de
 } // namespace
 
 void set_d3d11x_trap_handler(D3D11XTrapHandler handler) { trap_handler.store(handler); }
+UINT64 graphics_queued_snapshot_recycles() {return queued_snapshot_recycles.load(std::memory_order_relaxed);}
 void set_graphics_diagnostics(bool enabled, bool warp) {
     graphics_diagnostics.store(enabled);
     diagnostic_warp.store(warp);

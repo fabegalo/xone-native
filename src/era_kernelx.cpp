@@ -239,6 +239,7 @@ struct GpuWindow {
     bool preparing = false, completing = false;
     bool queued = false; // Page guard for an operation not yet promoted to an active GPU interval.
     SIZE_T queued_readers=0,queued_writers=0;
+    SIZE_T queued_pages=0; // Charged once to the queued page budget while any reservation holds this guard.
     SIZE_T capture_observers=0;
     UINT64 capture_cpu_generation=0,capture_cpu_publications=0,capture_registration=0;
     TitleGpuCaptureWriter capture_writer;
@@ -2244,23 +2245,25 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
     const auto decline=[&](TitleGpuQueuedFallback reason){if(fallback)*fallback=reason;return S_FALSE;};
     if(!owner || !notify)return E_INVALIDARG;
     if(synchronous_capture && (access.size()!=1 || access.front().write))return E_INVALIDARG;
-    static SIZE_T pending_pages=0; // Guard metadata is bounded independently of the command count.
+    static SIZE_T pending_pages=0; // Distinct guarded pages, bounded independently of the command count.
     struct Reservation {
         std::shared_ptr<void> owner;
         struct Entry {std::shared_ptr<GpuWindow> window;bool write=false,active=false,buffer_access=false;};
         std::vector<Entry> guards;
-        SIZE_T pages=0;
         ~Reservation() {
             std::lock_guard lock(memory_mutex);
-            for(auto& entry:guards)if(entry.active) {
+            for(auto& entry:guards) {
                 auto& guard=*entry.window;
-                if(entry.write)--guard.queued_writers;else --guard.queued_readers;
-                if(entry.buffer_access)--queued_buffer_accesses;
-                guard.queued=guard.queued_readers || guard.queued_writers;guard.read_only=!guard.queued_writers;
-                // Weaken guards lazily through the existing CPU fault/map path; repeated GPU
-                // reservations can retain their verified protection without rescanning every page.
+                if(entry.active) {
+                    if(entry.write)--guard.queued_writers;else --guard.queued_readers;
+                    if(entry.buffer_access)--queued_buffer_accesses;
+                    guard.queued=guard.queued_readers || guard.queued_writers;guard.read_only=!guard.queued_writers;
+                    // Weaken guards lazily through the existing CPU fault/map path; repeated GPU
+                    // reservations can retain their verified protection without rescanning every page.
+                }
+                // The last holder (or an abandoned first reservation) returns the guard's pages.
+                if(!guard.queued_readers && !guard.queued_writers){pending_pages-=guard.queued_pages;guard.queued_pages=0;}
             }
-            pending_pages-=pages;
             memory_changed.notify_all();
         }
     };
@@ -2307,8 +2310,6 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
             if(FAILED(ranged))return ranged;
             SIZE_T pages=ranges.empty() ? (entry.resource->size+8190)/4096:0;
             for(const auto& range:ranges)pages+=(range.size+8190)/4096;
-            if(pages>65536 || pending_pages>65536-pages)return decline(TitleGpuQueuedFallback::page_budget);
-            pending_pages+=pages;reservation->pages+=pages;
             if(source->queued_guard && source->queued_guard->queued &&
                 (source->queued_guard->queued_notify!=notify || source->queued_guard->queued_context!=context))return decline(TitleGpuQueuedFallback::worker_mismatch);
             if(!source->queued_guard)source->queued_guard=std::make_shared<GpuWindow>();
@@ -2321,6 +2322,10 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
             if(!window->tracked)window->first_mip=first;
             guard->texture=source->texture;guard->queued_notify=notify;guard->queued_context=context;
             reservation->guards.push_back({std::move(guard),entry.write,false,!source->texture.context});
+            // Packets sharing a live guard share its pages; only a new or wider guard consumes budget.
+            const SIZE_T extra=pages>window->queued_pages ? pages-window->queued_pages:0;
+            if(pages>65536 || pending_pages>65536-extra)return decline(TitleGpuQueuedFallback::page_budget);
+            pending_pages+=extra;window->queued_pages+=extra;
             const auto hr=initialize_gpu_tracking(*entry.resource,*window,ranges,true);
             // The opaque reservation owner retains the actual handles. An idle cached registration
             // must not prolong an allocation callback after those handles have been released.

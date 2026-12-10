@@ -3816,6 +3816,35 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         if(release_title_gpu_resource(queued_image,fence.Get(),fence->GetCompletedValue())!=S_OK || !virtual_free(image_region,0,MEM_RELEASE))return 1;
     }
     if(!bgra_only) {
+        // Packets reading one large input share its guard pages; distinct live guards still share one 256-MiB page budget.
+        constexpr SIZE_T large_bytes=192u<<20,other_bytes=68u<<20;
+        auto* large_region=static_cast<BYTE*>(virtual_allocate(nullptr,large_bytes+other_bytes,0x30002000,PAGE_READWRITE));
+        if(!large_region || virtual_allocate(large_region,large_bytes+other_bytes,0x30001000,PAGE_READWRITE)!=large_region)return 1;
+        TitleGpuResource large_input,other_input;
+        if(acquire_title_gpu_buffer(large_region,large_bytes,device.Get(),large_input,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK ||
+            acquire_title_gpu_buffer(large_region+large_bytes,other_bytes,device.Get(),other_input,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+        auto budget_owner=std::make_shared<int>(2);std::vector<std::shared_ptr<void>> large_leases(8);std::shared_ptr<void> other_lease;
+        TitleGpuQueuedFallback reason{};
+        const TitleGpuQueuedAccess large_access[]{ {&large_input,false} },other_access[]{ {&other_input,false} };
+        const auto start=std::chrono::steady_clock::now();
+        bool shared=true;
+        for(auto& lease:large_leases)shared=shared && reserve_title_gpu_access(large_access,budget_owner,[](void*){},nullptr,lease,&reason)==S_OK && lease;
+        std::cout<<"queued-page-budget shared_reservations="<<large_leases.size()<<" wall_ms="<<
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<'\n';
+        check(shared,"eight packets reading one 192-MiB input share its guarded pages");
+        check(reserve_title_gpu_access(other_access,budget_owner,[](void*){},nullptr,other_lease,&reason)==S_FALSE && !other_lease &&
+              reason==TitleGpuQueuedFallback::page_budget,"a distinct guard beyond 256 MiB of live guarded pages is declined");
+        large_leases.resize(1);
+        check(reserve_title_gpu_access(other_access,budget_owner,[](void*){},nullptr,other_lease,&reason)==S_FALSE && !other_lease,
+              "a shared guard stays charged while any packet still holds it");
+        large_leases.clear();
+        check(reserve_title_gpu_access(other_access,budget_owner,[](void*){},nullptr,other_lease,&reason)==S_OK && other_lease,
+              "the last release returns the shared guard's pages");
+        other_lease.reset();
+        if(release_title_gpu_resource(large_input,fence.Get(),fence->GetCompletedValue())!=S_OK ||
+            release_title_gpu_resource(other_input,fence.Get(),fence->GetCompletedValue())!=S_OK || !virtual_free(large_region,0,MEM_RELEASE))return 1;
+    }
+    if(!bgra_only) {
         for(const bool physical : {false,true}) {
             auto* canonical=static_cast<BYTE*>(virtual_allocate(nullptr,physical ? 131072:65536,0x30002000,PAGE_READWRITE));
             auto* alias=physical ? static_cast<BYTE*>(virtual_allocate(nullptr,65536,0x30002000,PAGE_READWRITE)):canonical;

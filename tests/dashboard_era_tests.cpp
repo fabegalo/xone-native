@@ -431,7 +431,10 @@ int wmain(int argc, wchar_t** argv) {
         for (int i = 0; i < 30; ++i) renderer.draw(ui, canvas, surface, 0.05);
         check((surface.bits()[170 * 1920 + 1460] & 0xFFFFFF) == 0x262626, "My games & apps quick link rendered");
         std::size_t lit = 0;
-        for (int y = 150; y < 616; ++y) for (int x = 352; x < 1168; ++x) lit += (surface.bits()[y * 1920 + x] & 0xFFFFFF) > 0x202020;
+        // Per channel, not packed RGB: the hero colour comes from the exe hash, and shaded green/blue palette entries
+        // (e.g. 0x083E08) are far brighter than the <=0x1A1A1A backdrop yet compare below 0x202020 as integers.
+        const auto above_backdrop = [](std::uint32_t p) { return (p & 0xFF) > 0x20 || ((p >> 8) & 0xFF) > 0x20 || ((p >> 16) & 0xFF) > 0x20; };
+        for (int y = 150; y < 616; ++y) for (int x = 352; x < 1168; ++x) lit += above_backdrop(surface.bits()[y * 1920 + x]);
         check(lit > 100000, "hero tile rendered");
         if (!capture.empty()) {
             fs::create_directories(capture);

@@ -1175,14 +1175,17 @@ void log_memory_pressure(Device* device) {
         device->d3d12->GetDeviceRemovedReason(),UINT64(counters.PrivateUsage)>>20,handles,
         (status.ullTotalPageFile-status.ullAvailPageFile)>>20,status.ullTotalPageFile>>20);
 }
-void retire_graphics_submissions(Device* device,bool wait) {
+// Bound on queued immediate submissions (41f72e3); reaching it waits for the oldest, not a full drain.
+constexpr std::size_t graphics_submission_depth=64;
+// keep: stop waiting once at most this many submissions remain in flight (0 drains the queue).
+void retire_graphics_submissions(Device* device,bool wait,std::size_t keep=0) {
     OperationTiming timing(frame_timing() ? &device->timing.retirement:nullptr);
     while(!device->submissions.empty()) {
         const auto& first=device->submissions.front();
         const auto completed=first.fence->GetCompletedValue();
         if(completed==UINT64_MAX)default_trap("graphics stream device removal",0);
         if(completed<first.value) {
-            if(!wait)return;
+            if(!wait || device->submissions.size()<=keep)return;
             Microsoft::WRL::Wrappers::Event event(CreateEventW(nullptr,FALSE,FALSE,nullptr));
             if(!event.IsValid() || FAILED(first.fence->SetEventOnCompletion(first.value,event.Get())) ||
                 WaitForSingleObject(event.Get(),5000)!=WAIT_OBJECT_0)default_trap("graphics stream retirement",0);
@@ -5159,7 +5162,7 @@ HRESULT clear_view(Context* self,BufferView* view,const FLOAT* color,FLOAT depth
     if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return clear_view(self,view,color,depth,clear_flags,stencil);});
     std::unique_lock submission(self->device->list_execution,std::defer_lock);
     if(!self->deferred)submission.lock();
-    if(!self->deferred)retire_graphics_submissions(self->device,self->device->submissions.size()>=64);
+    if(!self->deferred)retire_graphics_submissions(self->device,true,graphics_submission_depth-1);
     if(!self->deferred)reuse_graphics_commands(self);
     OperationTiming timing(frame_timing() && !self->deferred ? &self->device->timing.clear:nullptr);
     if(!self->deferred && self->device->suspended) return DXGI_ERROR_INVALID_CALL;
@@ -5434,7 +5437,7 @@ HRESULT clear_uav(Context* self,BufferView* view,const std::array<UINT,4>* input
         if(recorded!=S_FALSE)return recorded;
     }
     std::lock_guard submission(self->device->list_execution);
-    retire_graphics_submissions(self->device,self->device->submissions.size()>=64);
+    retire_graphics_submissions(self->device,true,graphics_submission_depth-1);
     reuse_graphics_commands(self);
     auto& gpu=buffer ? static_cast<Buffer*>(view->resource)->gpu : static_cast<Texture*>(view->resource)->gpu;
     // Volumes have a separate public description; validate the common native sample descriptor.
@@ -6191,7 +6194,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     // Reference 1401c0de0 retires submitted blocks at their real completion boundary.
     // An open batch retains its allocator/resources; reap between batches or at the queue bound.
     if(!self->deferred && (!self->draw_batch || !self->draw_batch->draws || self->device->submissions.size()>=64))
-        retire_graphics_submissions(self->device,self->device->submissions.size()>=64);
+        retire_graphics_submissions(self->device,true,graphics_submission_depth-1);
     if(!self->deferred)reuse_graphics_commands(self);
     const bool measure=frame_timing() && !self->deferred;
     if(!self->deferred && graphics_capture_requested.load(std::memory_order_relaxed))++graphics_capture_draws;
@@ -6922,7 +6925,7 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
     }
     std::unique_lock submission(self->device->list_execution,std::defer_lock);
     if(!self->deferred)submission.lock();
-    if(!self->deferred)retire_graphics_submissions(self->device,self->device->submissions.size()>=64);
+    if(!self->deferred)retire_graphics_submissions(self->device,true,graphics_submission_depth-1);
     if(!self->deferred)reuse_graphics_commands(self);
     OperationTiming timing(frame_timing() && !self->deferred ? &self->device->timing.compute:nullptr);
     if(!self->deferred && self->device->suspended) return DXGI_ERROR_INVALID_CALL;

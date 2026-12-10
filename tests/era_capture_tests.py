@@ -97,7 +97,7 @@ def changed_frame_reference(source, mode):
     c = Cursor(data)
     c.blob()
     schema_at = c.offset
-    assert c.number() == 8
+    assert c.number() == 9
     c.number()
     for _ in range(4):
         c.blob()
@@ -180,6 +180,10 @@ def changed_frame_reference(source, mode):
     assert len(labels) == 4, 'frame must retain CPU and resource-alias labels, immediate and deferred'
     events = [at for at in operations if struct.unpack_from('<I', data, at)[0] == 5]
     assert [struct.unpack_from('<I', data, at + 4)[0] for at in events] == [0x407, 0x80000001] * 2, 'frame must retain both GPU events, immediate and deferred'
+    waits = [at for at in operations if struct.unpack_from('<I', data, at)[0] == 8]
+    assert len(waits) == 2, 'frame must retain immediate and deferred GPU waits'
+    flushes = [at for at in operations if struct.unpack_from('<I', data, at)[0] == 6]
+    assert [struct.unpack_from('<I', data, at + 4)[0] for at in flushes] == [0x400000, 0], 'frame must retain both deferred cache flush profiles'
     count_copies = [at for at in operations if struct.unpack_from('<I', data, at)[0] == 11]
     assert len(count_copies) == 1, 'frame must retain the GPU-observed counter value before reset'
     if mode in ('small_dynamic_input', 'unused_dynamic_input', 'small_index_input', 'counter_input'):
@@ -208,6 +212,10 @@ def changed_frame_reference(source, mode):
         struct.pack_into('<I', data, counter_view + 28, 0)
     elif mode == 'counter_schema':
         struct.pack_into('<I', data, schema_at, 7)
+    elif mode == 'wait_schema':
+        struct.pack_into('<I', data, schema_at, 8)
+    elif mode == 'cache_flags':
+        struct.pack_into('<I', data, flushes[0] + 4, 0x1)
     elif mode == 'gpu_event':
         struct.pack_into('<I', data, events[0] + 4, 0xffffffff)
     elif mode == 'label_schema':
@@ -285,7 +293,7 @@ def main():
                 assert data['scope'] == 'era_frame_stream' and data['frame_count'] == 1
                 assert data['equivalent'] and data['repeatable'] and data['rendering_replay_fps'] > 0
                 assert not data['title_sha256'] and len(data['frame_output_sha256']) == 64
-            for mode in ('boundary', 'terminal', 'operation', 'cpu_write', 'presented_pixels', 'mip_reference', 'lod', 'update_range', 'update_payload', 'label_address', 'label_alignment', 'label_value', 'label_schema', 'cpu_mapping', 'cpu_region_overflow', 'small_dynamic_input', 'small_index_input', 'gpu_event', 'counter_input', 'counter_reference', 'counter_resource', 'counter_flags', 'counter_schema', 'count_source', 'count_range'):
+            for mode in ('boundary', 'terminal', 'operation', 'cpu_write', 'presented_pixels', 'mip_reference', 'lod', 'update_range', 'update_payload', 'label_address', 'label_alignment', 'label_value', 'label_schema', 'cpu_mapping', 'cpu_region_overflow', 'small_dynamic_input', 'small_index_input', 'gpu_event', 'wait_schema', 'cache_flags', 'counter_input', 'counter_reference', 'counter_resource', 'counter_flags', 'counter_schema', 'count_source', 'count_range'):
                 bad, report = work / f'frame-bad-{mode}.capture', work / f'frame-bad-{mode}.json'
                 bad.write_bytes(changed_frame_reference(frame.read_bytes(), mode))
                 run([runtime, 'replay', bad, '--system-modules', modules, '--report', report, '--passes', '2'], False)
@@ -298,7 +306,7 @@ def main():
                 data = json.loads(report.read_text())
                 assert data['equivalent'] and data['repeatable'], 'unused binding changed GPU output'
         assert log_path.stat().st_size < 2 * 1024 * 1024
-    print('Capture replay: adjacent-Present frames, canonical UAV counters/count copies, GPU events, immutable ingress, CPU/resource-alias labels, exact GPU/WARP pixels; 31 invalid references refused')
+    print('Capture replay: adjacent-Present frames, canonical UAV counters/count copies, GPU events, GPU waits/cache flushes, immutable ingress, CPU/resource-alias labels, exact GPU/WARP pixels; 33 invalid references refused')
 
 
 if __name__ == '__main__':

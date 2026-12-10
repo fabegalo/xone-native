@@ -22,7 +22,8 @@ bool capture_draw_operation(UINT kind) {return kind==RecordedCommand::draw || ki
 bool capture_supported_operation(UINT kind) {
     return capture_draw_operation(kind) || kind==RecordedCommand::clear_color || kind==RecordedCommand::clear_depth ||
         kind==RecordedCommand::clear_uav || kind==RecordedCommand::generate_mips || kind==RecordedCommand::min_lod ||
-        kind==RecordedCommand::update || kind==RecordedCommand::copy_resource || kind==RecordedCommand::resolve || kind==RecordedCommand::write_value || kind==RecordedCommand::gpu_event || kind==RecordedCommand::copy_structure_count;
+        kind==RecordedCommand::update || kind==RecordedCommand::copy_resource || kind==RecordedCommand::resolve || kind==RecordedCommand::write_value || kind==RecordedCommand::gpu_event || kind==RecordedCommand::copy_structure_count ||
+        kind==RecordedCommand::gpu_wait || kind==RecordedCommand::cache_flush;
 }
 
 struct CaptureLabelMemory {
@@ -190,6 +191,13 @@ struct CaptureBuilder {
                 } else if(original->kind==RecordedCommand::gpu_event) {
                     if(original->count!=0x407 && original->count!=0x80000001u)throw capture::Error("unsupported captured GPU event");
                     command.pod(original->count);
+                } else if(original->kind==RecordedCommand::gpu_wait || original->kind==RecordedCommand::cache_flush) {
+                    // Each captured operation is already its own ordered submission; replay keeps the same idle retirement/barrier call.
+                    if(!graphics_frame_capture_requested.load())throw capture::Error("GPU waits and cache flushes require whole-frame capture");
+                    if(original->kind==RecordedCommand::cache_flush) {
+                        if(original->count && original->count!=0x400000 && original->count!=0x80c00000u)throw capture::Error("unsupported captured cache flush");
+                        command.pod(original->count);
+                    }
                 } else if(original->kind==RecordedCommand::write_value) {
                     if(!graphics_frame_capture_requested.load())throw capture::Error("labels require whole-frame capture");
                     const auto address=UINT64(reinterpret_cast<std::uintptr_t>(original->destination));
@@ -277,7 +285,7 @@ struct CaptureBuilder {
         return commands;
     }
     CaptureBytes file(UINT flags,const std::vector<CaptureBytes>& commands,const CaptureConfig& provenance,const CaptureFrameInfo* frame=nullptr,const std::string& output_hash={}) {
-        capture::Writer out;out.string(frame ? "era_frame_stream":"era_command_stream");out.pod(UINT(frame ? 8:5));out.pod(flags);
+        capture::Writer out;out.string(frame ? "era_frame_stream":"era_command_stream");out.pod(UINT(frame ? 9:5));out.pod(flags);
         out.string(provenance.title_hash);out.string(provenance.abi_hash);out.string(xg_identity);out.string(provenance.runtime_hash);
         if(frame){out.pod(*frame);out.string(output_hash);}
         out.pod(UINT(regions.size()));for(const auto& [key,region]:regions)out.pod(region);
@@ -735,7 +743,7 @@ struct CaptureDocument {
     std::vector<std::span<const std::uint8_t>> objects,commands;
     struct Packet {UINT kind,flags;std::vector<CaptureRead> reads;std::vector<Patch> patches;std::vector<std::span<const std::uint8_t>> commands;};
     std::vector<Packet> packets;
-    bool whole_frame() const {return schema>=6 && schema<=8;}
+    bool whole_frame() const {return schema>=6 && schema<=9;}
     void range(UINT64 identity,UINT64 offset,UINT64 bytes) const {
         const auto& parent=region(identity);
         if(!bytes || offset>parent.size || bytes>parent.size-offset)throw capture::Error("invalid capture memory range");
@@ -1044,6 +1052,12 @@ struct CaptureObjects {
             } else if(kind==RecordedCommand::gpu_event) {
                 command->count=in.pod<UINT>();
                 if(command->count!=0x407 && command->count!=0x80000001u)throw capture::Error("unsupported captured GPU event");
+            } else if(kind==RecordedCommand::gpu_wait || kind==RecordedCommand::cache_flush) {
+                if(document.schema<9)throw capture::Error("GPU waits and cache flushes require frame schema 9 or later");
+                if(kind==RecordedCommand::cache_flush) {
+                    command->count=in.pod<UINT>();
+                    if(command->count && command->count!=0x400000 && command->count!=0x80c00000u)throw capture::Error("unsupported captured cache flush");
+                }
             } else if(kind==RecordedCommand::write_value) {
                 if(document.schema<7)throw capture::Error("labels require frame schema 7 or later");
                 const auto address=in.pod<UINT64>();if(address&3)throw capture::Error("unaligned captured label");
@@ -1209,6 +1223,7 @@ HRESULT replay_immediate(Context* context,const RecordedCommand& command) {
     if(command.kind==RecordedCommand::generate_mips)return generate_mips(context,command.view);
     if(command.kind==RecordedCommand::min_lod)return set_srv_min_lod(context,command.view,command.depth);
     if(command.kind==RecordedCommand::gpu_event)return execute_gpu_event(context,command.count);
+    if(command.kind==RecordedCommand::gpu_wait)return execute_gpu_wait(context);
     if(command.kind==RecordedCommand::copy_structure_count)return copy_structure_count(context,reinterpret_cast<Buffer*>(command.update_resource.Get()),command.update_offset,command.view);
     if(command.kind==RecordedCommand::update)return execute_update(command);
     if(command.kind==RecordedCommand::write_value)return execute_write_value(context,command.destination,command.count,command.destination_owner);

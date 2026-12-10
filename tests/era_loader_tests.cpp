@@ -3098,6 +3098,9 @@ int main(int argc, char** argv) {
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(handles[11])[54])(handles[11],handles[9]);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT)>(vt(handles[11])[197])(handles[11],0x407);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT)>(vt(handles[11])[197])(handles[11],0x80000001u);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT)>(vt(handles[11])[153])(handles[11],0);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,void*,SIZE_T)>(vt(handles[11])[152])(handles[11],0x400000,nullptr,0);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(handles[11])[151])(handles[11]);
                                                 const UINT32 mip_white=0xffffffff;
                                                 reinterpret_cast<WriteLabel>(vt(handles[11])[214])(handles[11],cpu_label,0x12345678);
                                                 reinterpret_cast<WriteLabel>(vt(handles[11])[214])(handles[11],alias_label,0x87654321);
@@ -3115,6 +3118,7 @@ int main(int argc, char** argv) {
                                                 generate(context,handles[9]);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT)>(vt(context)[197])(context,0x407);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT)>(vt(context)[197])(context,0x80000001u);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT)>(vt(context)[153])(context,0);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,handles[10],mip_blue);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,handles[12],FALSE);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT,void*)>(vt(context)[49])(context,handles[20],4,handles[18]);

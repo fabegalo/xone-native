@@ -5716,6 +5716,17 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
         if(bytes>queued_graphics_packet_bytes || charge>queued_graphics_packet_bytes-bytes) {
             const auto& d=source->desc.standard;
             if(eligible)budget_cause=source->borrowed ? 2:d.Usage==D3D11_USAGE_DYNAMIC || d.CPUAccessFlags ? 3:d.BindFlags&D3D11_BIND_UNORDERED_ACCESS ? 4:5;
+            if(frame_timing() && charge>queued_graphics_packet_bytes) {
+                // Names the buffers that alone exceed a packet (the unattributed ~62 MB SRV of the heavy FH2 window).
+                static std::mutex seen_lock;static std::array<const Buffer*,8> seen{};static SIZE_T count=0;
+                std::lock_guard lock(seen_lock);
+                if(count<seen.size() && std::find(seen.begin(),seen.begin()+count,source)==seen.begin()+count) {
+                    seen[count++]=source;
+                    std::fprintf(stderr,"xone-era: timing-queued-oversize bytes=%u usage=%u bind=0x%X cpu=0x%X misc=0x%X stride=%u borrowed=%u ddr=%u deferred=%u address=%p\n",
+                        d.ByteWidth,d.Usage,d.BindFlags,d.CPUAccessFlags,d.MiscFlags,d.StructureByteStride,UINT(source->borrowed),
+                        UINT(title_gpu_resource_ddr(source->gpu)),UINT(source->gpu.deferred_native),source->allocation_start);
+                }
+            }
             eligible=false;return;
         }
         bytes+=charge;buffers.push_back(source);
@@ -8107,13 +8118,17 @@ HRESULT execute_gpu_event(Context* self,UINT event) {
 }
 HRESULT execute_gpu_wait(Context* self,UINT flags) {
     if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_gpu_wait(self,flags);});
-    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && graphics_worker(self->device) && !self->deferred)capture_frame_unrepresented(self->device,"execute_gpu_wait");
     // Reference 1401ffbf0/1401ed0c0 validates the same zero-flags contract before queueing or recording.
     if(flags) return DXGI_ERROR_UNSUPPORTED;
     // 11295 slot 153 -> 1800071d0: emit the current engine fence and WAIT_REG_MEM.
     if(self->deferred) {
         auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::gpu_wait;
         self->recording.push_back(std::move(command));return S_OK;
+    }
+    if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && !inside_graphics_capture) {
+        auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::gpu_wait;
+        const auto recorded=capture_frame_immediate(self,command,[self]{return submit_global_gpu_barrier(self,true);},false);
+        if(recorded!=S_FALSE)return recorded;
     }
     return submit_global_gpu_barrier(self,true);
 }

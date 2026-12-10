@@ -100,7 +100,8 @@ void drain_title_gpu_batch();
 void release_title_gpu_allocation(void* address,UINT64 attributes,bool worker);
 void drain_title_gpu_allocation_callbacks();
 HRESULT set_title_gpu_batch_request(TitleGpuResource& resource,std::atomic<bool>* request,void(*notify)(void*)=nullptr,void* context=nullptr);
-struct TitleGpuQueuedAccess {TitleGpuResource* resource=nullptr;bool write=false;UINT first_mip=0;};
+// ddr: read in place without a private snapshot; the reservation declines unless every byte is committed DDR.
+struct TitleGpuQueuedAccess {TitleGpuResource* resource=nullptr;bool write=false;UINT first_mip=0;bool ddr=false;};
 // Opt-in capture: current canonical bytes and the actual DDR/ESRAM mappings, after retirement.
 // Region is an opaque identity; replay allocates fresh addresses and retains shared physical aliases.
 struct TitleGpuCaptureSpan {
@@ -131,7 +132,7 @@ HRESULT snapshot_title_gpu_buffer_input(const TitleGpuResource& resource,std::ve
 HRESULT snapshot_title_gpu_capture_image(TitleGpuResource& resource,std::string& sha256,UINT64& bytes,bool linear_pixels=false);
 void* allocate_title_gpu_capture_region(const TitleGpuCaptureSpan& region);
 enum class TitleGpuQueuedFallback { none, source_unavailable, cpu_owner, texture_coherence, allocator_callback,
-    active_buffer, streaming, page_budget, worker_mismatch, tracking_busy, mixed_alias, count };
+    active_buffer, streaming, page_budget, worker_mismatch, tracking_busy, mixed_alias, placement_remapped, count };
 // Reserve canonical pages before enqueue. owner retains the actual resource handles; releasing
 // the lease hands CPU exclusion back to the existing active/fenced GPU intervals, without a gap.
 // S_FALSE requires synchronous execution; writable buffers use guarded canonical mirrors.

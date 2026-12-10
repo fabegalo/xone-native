@@ -2224,6 +2224,19 @@ GpuWindow::~GpuWindow() {
     if(tracked)detach_gpu_tracking(*this);
 }
 const std::vector<GpuWindow*>& coherent_aliases(GpuWindow& window);
+bool resource_ddr_locked(const TitleGpuResource& resource) {
+    const auto start=reinterpret_cast<std::uintptr_t>(resource.allocation)+resource.canonical_offset,end=start+resource.size;
+    auto region=title_regions.upper_bound(start);if(region==title_regions.begin() || !resource.size)return false;--region;
+    if(start-region->first>=region->second.size || resource.size>region->second.size-(start-region->first))return false;
+    if(region->second.commits.empty())return !region->second.graphics && region->second.esram_page==UINT_MAX; // Reserved-only graphics spans have no storage.
+    // Every byte must sit in a committed DDR span; gaps and ESRAM pages keep the private snapshot.
+    for(auto cursor=start;cursor<end;) {
+        auto commit=region->second.commits.upper_bound(cursor);if(commit==region->second.commits.begin())return false;--commit;
+        if(cursor-commit->first>=commit->second.size || commit->second.esram_page!=UINT_MAX)return false;
+        cursor=commit->first+commit->second.size;
+    }
+    return true;
+}
 HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> access,std::shared_ptr<void> owner,
                                 void(*notify)(void*),void* context,std::shared_ptr<void>& lease,TitleGpuQueuedFallback* fallback,bool synchronous_capture=false) {
     lease.reset();
@@ -2260,6 +2273,8 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
             auto* source=gpu_window(*entry.resource,backing);
             if(!source)return decline(TitleGpuQueuedFallback::source_unavailable);
             if(source->cpu)return decline(TitleGpuQueuedFallback::cpu_owner);
+            // The producer's DDR proof may be stale; under this lock a later remap or decommit waits for the lease.
+            if(entry.ddr && !resource_ddr_locked(*entry.resource))return decline(TitleGpuQueuedFallback::placement_remapped);
             for(const auto& [range,alias]:backing->engaged_windows())if(alias->cpu) {
                 const auto first=entry.resource->canonical_offset,last=first+entry.resource->size;
                 const bool overlap=source->texture.context ? first/4096<=(range.first+range.second-1)/4096 && range.first/4096<=(last-1)/4096 :
@@ -2610,20 +2625,7 @@ HRESULT reserve_title_gpu_access(std::span<const TitleGpuQueuedAccess> access,st
                                 void(*notify)(void*),void* context,std::shared_ptr<void>& lease,TitleGpuQueuedFallback* fallback) {
     return reserve_title_gpu_access_impl(access,std::move(owner),notify,context,lease,fallback);
 }
-bool title_gpu_resource_ddr(const TitleGpuResource& resource) {
-    std::lock_guard lock(memory_mutex);
-    const auto start=reinterpret_cast<std::uintptr_t>(resource.allocation)+resource.canonical_offset,end=start+resource.size;
-    auto region=title_regions.upper_bound(start);if(region==title_regions.begin() || !resource.size)return false;--region;
-    if(start-region->first>=region->second.size || resource.size>region->second.size-(start-region->first))return false;
-    if(region->second.commits.empty())return !region->second.graphics && region->second.esram_page==UINT_MAX; // Reserved-only graphics spans have no storage.
-    // Every byte must sit in a committed DDR span; gaps and ESRAM pages keep the private snapshot.
-    for(auto cursor=start;cursor<end;) {
-        auto commit=region->second.commits.upper_bound(cursor);if(commit==region->second.commits.begin())return false;--commit;
-        if(cursor-commit->first>=commit->second.size || commit->second.esram_page!=UINT_MAX)return false;
-        cursor=commit->first+commit->second.size;
-    }
-    return true;
-}
+bool title_gpu_resource_ddr(const TitleGpuResource& resource) {std::lock_guard lock(memory_mutex);return resource_ddr_locked(resource);}
 namespace {
 SIZE_T capture_watch_pages=0;
 struct CaptureObservation {

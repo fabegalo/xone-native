@@ -4027,7 +4027,7 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
                 queued_budget_causes[3].exchange(0),queued_budget_causes[4].exchange(0),queued_budget_causes[5].exchange(0));
             std::fputs("xone-era: timing-queued-reserve",stderr);
             constexpr const char* reasons[]{"none","source_unavailable","cpu_owner","texture_coherence","allocator_callback",
-                "active_buffer","streaming","page_budget","worker_mismatch","tracking_busy","mixed_alias"};
+                "active_buffer","streaming","page_budget","worker_mismatch","tracking_busy","mixed_alias","placement_remapped"};
             static_assert(std::size(reasons)==queued_reserve_fallbacks.size());
             for(SIZE_T i=0;i<std::size(reasons);++i)std::fprintf(stderr," %s=%llu",reasons[i],queued_reserve_fallbacks[i].exchange(0));
             std::fputc('\n',stderr);
@@ -5706,7 +5706,10 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
         if(!source)return;
         add(&source->gpu,write);
         if(write)return; // Guarded writers use native staging, not a private canonical image in this packet.
-        if(reserve_static_buffer_input(*source))return;
+        if(reserve_static_buffer_input(*source)) {
+            if(source->borrowed)for(auto& entry:access)if(entry.resource==&source->gpu)entry.ddr=true;
+            return;
+        }
         if(std::find(buffers.begin(),buffers.end(),source)!=buffers.end())return;
         // Private canonical storage uses the existing 64-KiB allocation granularity.
         const SIZE_T charge=(SIZE_T(source->desc.standard.ByteWidth)+65535)&~SIZE_T(65535);

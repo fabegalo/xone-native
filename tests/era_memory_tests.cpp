@@ -2625,6 +2625,23 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
               "raw SRV representations retire only after their real GPU work");
         release(ddr_output,attributes);
     }
+    {
+        // In-place placement inputs: the reservation re-proves committed DDR under the lock that blocks remapping.
+        TitleGpuResource esram_input,ddr_input;
+        if (FAILED(acquire_title_gpu_buffer(pool_alias+4096,4096,device.Get(),esram_input,D3D12_RESOURCE_FLAG_NONE,true)) ||
+            FAILED(acquire_title_gpu_buffer(pool_memory+3*65536,4096,device.Get(),ddr_input,D3D12_RESOURCE_FLAG_NONE,true))) return 1;
+        auto owner=std::make_shared<int>(0);std::shared_ptr<void> lease;TitleGpuQueuedFallback reason{};
+        const TitleGpuQueuedAccess in_place[]{ {&esram_input,false,0,true} },snapshot[]{ {&esram_input,false,0,false} },ddr[]{ {&ddr_input,false,0,true} };
+        check(!title_gpu_resource_ddr(esram_input) && title_gpu_resource_ddr(ddr_input),"placement DDR proof distinguishes ESRAM pages from committed DDR");
+        check(reserve_title_gpu_access(in_place,owner,[](void*){},nullptr,lease,&reason)==S_FALSE && !lease &&
+              reason==TitleGpuQueuedFallback::placement_remapped,"an in-place input remapped to ESRAM is declined under the reservation lock");
+        check(reserve_title_gpu_access(snapshot,owner,[](void*){},nullptr,lease,&reason)==S_OK && lease,"the same ESRAM input still reserves for a private snapshot");
+        lease.reset();
+        check(reserve_title_gpu_access(ddr,owner,[](void*){},nullptr,lease,&reason)==S_OK && lease,"a committed DDR placement input reserves in place");
+        lease.reset();
+        check(release_title_gpu_resource(esram_input,fence.Get(),204)==S_OK && release_title_gpu_resource(ddr_input,fence.Get(),204)==S_OK,
+              "in-place placement probes release without GPU work");
+    }
     if (FAILED(map_title_esram(1, pool_alias, 1, &remapped_page))) return 1;
     TitleTextureLayout pool_texture;
     pool_texture.bytes = 8192; pool_texture.alignment = 16; pool_texture.context = std::make_shared<int>(0); pool_texture.copy = &linear_sample_copy;

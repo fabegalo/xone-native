@@ -1,5 +1,11 @@
 # STATUS — xone-native
 
+## Estado atual — 2026-12-10
+
+- ERA leva o FH2 até gameplay em Windows x64/D3D12, a 0,7–1,6 FPS nas janelas pesadas da captura 19; nenhuma captura de frame completo existe, e novas execuções reais aguardam autorização (critério do mantenedor: 10 FPS no replay).
+- `32615c4` reutiliza entradas protegidas por reserva sem comparação completa enquanto a geração da guarda não muda; fixtures, replay real e CTest completo (39/39) passaram em RTX/WARP. Ganho no jogo não medido.
+- Medições, decisões pendentes (entradas graváveis por UAV) e a proposta de validação real: R0 de [NEXT-TASK.md](docs/NEXT-TASK.md). As seções abaixo são histórico de 2026-11.
+
 ## 2026-11-07 — AppModel e ponte gráfica: contratos independentes de originais
 
 - AppModel observa saída normal sem handshake obrigatório; `appmodel_lifecycle owned_fixture` mantém o protocolo de teste explícito. Preservadas as verificações de registro, pacote/AUMID, caminho e hash, sem fallback Win32. JSON distingue identidade de ativação e lifecycle da fixture; timeout normal não encerra o processo do broker.

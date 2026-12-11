@@ -4,23 +4,25 @@ Single policy for Claude, Codex and other agents. `CLAUDE.md` is only a pointer 
 
 ## 1. Shared architecture — mandatory
 
-**x360-native is the reference architecture for x360-native, ps2-native, xone-native and ps3-native. All four share the same seven logical boundaries, contracts and original-system -> game -> original-system lifecycle, not identical CPU or platform implementations.**
+**x360-native is the reference architecture for eight projects: x360-native, ps2-native, ps3-native, xone-native, psp-native, psvita-native, megadrive-native and snes-native. All eight share the same seven logical boundaries and contracts, not identical CPU, video, firmware or platform implementations.**
 
 | Module | Common responsibility |
 | --- | --- |
 | Management launcher | Import, configure, prepare and start content; separate management UI from the approved local dashboard front-end. |
 | Content/catalog | Identify originals, revisions, hashes, modules and dependencies without needless copies. |
-| Preparation and native execution | Generic AOT/native execution backend; verified reusable outputs, module loading and explicit unsupported cases. |
-| Compatibility runtime + HLE | Explicit service/API compatibility boundary: kernel/system services, users, storage, audio and input; shared ownership of memory, threads, timing and devices. |
-| Original GPU / Native GPU | Fidelity path and PC-enhanced path, sharing guest contracts; neither may drop effects or change game logic. |
-| System UI and games | Approved interim Xbox One-style local dashboard; original retail SystemOS remains a separate future backend. Generic games and one persistent console state, not individual ports. |
-| Session supervisor / host adapters | Active system UI (local or original) <-> game lifecycle with launch, Guide/Home, shutdown and return; OS-specific adapters behind shared interfaces. |
+| Preparation and native execution | Generic AOT/native execution backend for the console's real CPUs; verified reusable outputs, module loading and explicit unsupported cases. |
+| Compatibility runtime + HLE | Explicit compatibility boundary: memory map, devices, timing, storage, audio and input, plus kernel/system services, users and APIs where the original has a system layer; shared ownership of memory, threads, timing and devices. |
+| Original GPU / Native GPU | Fidelity path and PC-enhanced path of the console's real video hardware, sharing guest contracts; neither may drop effects or change game logic. |
+| Original system and games | Authentic system software where the console has it, local state and generic game support, not individual game ports or a mock shell. xone: the approved interim local dashboard below; original retail SystemOS remains a separate future backend. |
+| Session supervisor / host adapters | The console's real lifecycle (system UI -> game -> system UI, local or original), Guide/Home and return behavior, shutdown and recovery; OS-specific implementation behind shared interfaces. |
+
+**Real differences stay real.** Each project keeps its console's actual CPUs and co-processors, video and audio hardware, firmware or its absence, storage media and lifecycle. ReXGlue, PowerPC/XEX and Xenos are x360-native implementations: never ERA dependencies. xone keeps original x86-64 execution, distinct HostOS/SystemOS/GameOS-ERA/GameCore contracts and D3D11.X on D3D12; never add a service, entitlement or connectivity the original lacks. Share code across projects only where a contract is truly common.
 
 **Universal compatibility rule:** A newly tested title is evidence about shared CPU/AOT, GPU, kernel/HLE, devices and session behavior, not a separate game port. Fix the demonstrated root cause in the shared component and add a reusable regression; use title/revision-specific metadata or behavior only where an original difference is verified. Never treat an imported or compiled title as playable without end-to-end evidence.
 
 **Maintainer-approved xone exception (2026-11-15):** While authentic SystemOS retail remains unreadable, implement a functional **locally recreated Xbox One-style dashboard** as the system UI, rather than block the product on original shell extraction. It is a separate UI/front-end within the existing system/session boundary, **not** a second console runtime or a replacement for kernel/HLE/GameOS/ERA. Home, My Games & Apps, local profiles, settings, Guide, input, title launch and return must operate on shared real state. Explicitly label its output `local_recreation` (or an equivalent distinct provenance), never `systemos_component` or authentic retail; no fake Xbox Live, entitlements, achievements, friends or gameplay. Use original-inspired styling with independently created/licensed assets and no claim of Microsoft affiliation. Original SystemOS remains an optional, version-verified future UI backend sharing catalog, saves and session contracts. This decision is approved; do not ask for renewed permission or apply the old mock-shell prohibition to this scoped local UI.
 
-Instruction sets, firmware and API implementations differ inside these boundaries; that is not permission to omit HLE, invent another architecture or duplicate runtimes. One logical console state serves both GPU paths. Windows x64/ARM64, Linux x64/ARM64 and macOS Intel/Apple Silicon are targets; Steam Deck uses Linux. Builds/packages are not runtime certification. Missing modules remain explicit implementation gaps, not claims of existing functionality.
+Instruction sets, firmware and API implementations differ inside these boundaries; that is not permission to omit needed HLE, invent another architecture or duplicate runtimes within a project. One logical console state serves both GPU paths. Windows x64/ARM64, Linux x64/ARM64 and macOS Intel/Apple Silicon are targets; Steam Deck uses Linux. Builds/packages are not runtime certification. Missing modules remain explicit implementation gaps, not claims of existing functionality.
 
 ## 2. Architecture requires maintainer validation
 

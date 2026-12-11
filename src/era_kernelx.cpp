@@ -168,6 +168,7 @@ struct BufferInputProof {
     std::vector<BYTE> bytes;
     ID3D12Device* device=nullptr; // Identity only; the cache never retains a device.
     bool published=false;
+    UINT64 guard_writes=UINT64_MAX; // The window guard's generation when these bytes were proved under sealed pages.
     std::list<std::shared_ptr<BufferInputProof>>::iterator lru{}; // Valid while cached.
     bool cached=false;
 };
@@ -242,6 +243,9 @@ struct GpuWindow {
     SIZE_T queued_pages=0; // Charged once to the queued page budget while any reservation holds this guard.
     SIZE_T capture_observers=0;
     UINT64 capture_cpu_generation=0,capture_cpu_publications=0,capture_registration=0;
+    // Counts every event that can change registered pages without a fault: a represented write, a writable
+    // protection, a pending alias image or a dropped registration. Unchanged, the pages kept their bytes.
+    UINT64 guard_writes=0;
     TitleGpuCaptureWriter capture_writer;
     std::shared_ptr<GpuWindow> queued_guard; // Reuse this representation's physical-page registration.
     void(*queued_notify)(void*)=nullptr;
@@ -1877,12 +1881,14 @@ void gpu_transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D
 std::uint64_t watched_protect_calls=0;
 HRESULT protect_watched(WatchedPage& page,DWORD protection) {
     if(page.protection==protection)return S_OK;
-    for(auto* window:page.windows)window->sealed=false;
+    for(auto* window:page.windows){window->sealed=false;window->guard_writes+=protection!=PAGE_READONLY && protection!=PAGE_NOACCESS;}
     for(auto address:page.aliases) {
         DWORD before=0;
         ++watched_protect_calls;
         if(!VirtualProtect(reinterpret_cast<void*>(address),4096,protection,&before)) {
-            const DWORD error=GetLastError();page.protection=0;return HRESULT_FROM_WIN32(error);
+            const DWORD error=GetLastError();page.protection=0;
+            for(auto* window:page.windows)++window->guard_writes;
+            return HRESULT_FROM_WIN32(error);
         }
     }
     page.protection=protection;
@@ -1955,7 +1961,9 @@ HRESULT seal_tracked_window(GpuWindow& window) {
     // Publish cached state only after every virtual alias has been protected.
     for(auto* page:window.watch_pages) {
         const auto protection=SUCCEEDED(hr) ? sealed_protection(*page) : 0;
-        if(page->protection!=protection)for(auto* alias:page->windows)alias->sealed=false;
+        if(page->protection!=protection)for(auto* alias:page->windows) {
+            alias->sealed=false;alias->guard_writes+=protection!=PAGE_READONLY && protection!=PAGE_NOACCESS;
+        }
         page->protection=protection;
     }
     window.sealed=SUCCEEDED(hr);window.sealed_access=required;
@@ -1994,7 +2002,7 @@ HRESULT access_watched(WatchedPage& page,bool write,bool wait=true,const void* i
                 if(!instruction)(void)CaptureStackBackTrace(1,UINT(writer.stack.size()),writer.stack.data(),nullptr);
             }
             for(auto* window:invalidated) {
-                window->resident=false;
+                window->resident=false;++window->guard_writes;
                 // One fault unseals the whole registered window, including writes on later pages.
                 if(window->capture_observers && guest_write) {
                     ++window->capture_cpu_generation;window->capture_writer=writer;
@@ -2192,7 +2200,7 @@ HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,std
     return S_OK;
 } catch(const std::bad_alloc&) {detach_gpu_tracking(window);return E_OUTOFMEMORY;}
 void detach_gpu_tracking(GpuWindow& window,int TMPWHY) {
-    ++window.capture_registration;
+    ++window.capture_registration;++window.guard_writes;
     {static std::atomic<UINT> n{0};if(window.tracked && (window.capture_observers || window.tracked_resource.size>=(16u<<20)) && n.fetch_add(1)<60)
         std::fprintf(stderr,"xone-era: TMPDETACH why=%d size=%zu at=%p resident=%u capture_observers=%zu first_mip=%u\n",TMPWHY,window.tracked_resource.size,
             static_cast<unsigned char*>(window.tracked_resource.allocation)+window.tracked_resource.canonical_offset,UINT(window.resident),window.capture_observers,window.first_mip);}
@@ -2547,7 +2555,7 @@ const std::vector<GpuWindow*>& coherent_aliases(GpuWindow& window) {
 void publish_pending_gpu_window(GpuWindow& window) {
     static UINT64 sequence=0;
     window.pending_cpu=true;window.pending_sequence=++sequence;window.imported_sequence=0;window.superseded.clear();window.htile_neutral=true;
-    for(auto* alias:coherent_aliases(window))alias->resident=false;
+    for(auto* alias:coherent_aliases(window)){alias->resident=false;++alias->guard_writes;} // Bytes change before CPU publication.
 }
 HRESULT import_gpu_alias(GpuWindow& window,ID3D12CommandQueue* queue);
 HRESULT prepare_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,const TitleGpuClearState& clear,bool discard,std::span<const TitleTextureRange> access,ID3D12CommandQueue* queue,bool read_only) {
@@ -3261,6 +3269,18 @@ static HRESULT upload_dirty_pages(GpuWindow& window,TitleGpuResource& buffer,ID3
     if(uploaded_bytes)*uploaded_bytes=total;
     return S_OK;
 } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
+// Since the proof, the queued guard kept every page non-writable: user writes fault, host writes,
+// publications, pending alias images and lost registrations bump guard_writes.
+bool guarded_input_current(const GpuWindow& window,const BufferInputProof& proof) {
+    const auto* guard=window.queued_guard.get();
+    return guard && guard->tracked && proof.guard_writes==guard->guard_writes;
+}
+// Called after the bytes were read: records the generation only while the guard's pages are sealed.
+void prove_guarded_input(const GpuWindow& window,BufferInputProof& proof) {
+    const auto* guard=window.queued_guard.get();
+    proof.guard_writes=guard && guard->tracked && guard->watch_complete && guard->sealed &&
+        guard->sealed_access!=PAGE_READWRITE ? guard->guard_writes:UINT64_MAX;
+}
 } // namespace
 HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state,bool read_only,ID3D12CommandQueue* ordered_queue,bool cache_input,UINT64* uploaded_bytes,TitleGpuBufferToken* open_token) {
     if(uploaded_bytes)*uploaded_bytes=0;
@@ -3335,11 +3355,15 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
     const auto proof=window->input_proof.lock();
     struct TMPCmp{UINT64 t;~TMPCmp(){if(t)TMPING[11]+=TMPNS()-t;}};
     if(TMP2 && cache_input && ordered_queue && read_only)++TMPING[proof ? 0:1];
-    if(TMP2 && cache_input && ordered_queue && read_only && proof && proof->bytes.size()==buffer.size){TMPING[2]+=buffer.size;}
     if(cache_input && ordered_queue && read_only && window->read_only && window->upload_snapshot && proof &&
         (proof->published || hr==S_FALSE) && proof->bytes.size()==buffer.size &&
         // Reference 140570490: an ESRAM-resident buffer does not get CPU writes, so its published image stays current.
-        (esram_resident(buffer) || [&]{TMPCmp c{TMP2};return !std::memcmp(proof->bytes.data(),static_cast<BYTE*>(buffer.allocation)+buffer.canonical_offset,buffer.size);}())) {
+        (esram_resident(buffer) || guarded_input_current(*window,*proof) || [&] {
+            TMPCmp c{TMP2};if(TMP2)TMPING[2]+=buffer.size;
+            const bool same=!std::memcmp(proof->bytes.data(),static_cast<BYTE*>(buffer.allocation)+buffer.canonical_offset,buffer.size);
+            if(same)prove_guarded_input(*window,*proof);
+            return same;
+        }())) {
         if(TMP2)++TMPING[3];touch_input_proof(proof);gpu_transition(list,buffer.resource,D3D12_RESOURCE_STATE_COMMON,state);
         if(buffer.size<4096 && window->queued_guard && window->queued_guard->capture_observers)window->capture_input=proof->bytes;
         fill_token();
@@ -3366,6 +3390,7 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
             release_physical(*window, &buffer, false); window->active = nullptr; window->list.Reset();
             return prepared;
         }
+        if(const auto fresh=window->input_proof.lock())prove_guarded_input(*window,*fresh);
         gpu_transition(list, buffer.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
         list->CopyBufferRegion(buffer.resource, 0, window->upload.Get(), 0, buffer.size);
         if(TMP3){++TMPING[4];TMPING[5]+=buffer.size;}

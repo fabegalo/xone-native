@@ -432,7 +432,58 @@ int large_buffer_ingress(ID3D12Device* device) {
     check(std::all_of(allocation,allocation+16,[](BYTE b){return b==0x5a;}) &&
         std::all_of(canonical+bytes,canonical+bytes+16,[](BYTE b){return b==0x5a;}),"large input preserves placement guards");
     if(release_title_gpu_resource(input,fence.Get(),9)!=S_OK)return 1;
-    forget_title_gpu_pools(device);release(allocation,attributes);return failures ? 1:0;
+    release(allocation,attributes);
+    {
+        // Capture 19 places this SRV in graphics XMem, read through queued leases. The retained guard's page
+        // generation proves an unchanged native image; represented writes still pay one comparison or upload.
+        constexpr UINT64 graphics_attributes=0x64804000;
+        auto* storage=static_cast<BYTE*>(allocate(bytes+32,graphics_attributes));if(!storage)return 1;
+        std::memset(storage,0x5a,bytes+32);auto* guarded=storage+16;
+        for(SIZE_T i=0;i<bytes;++i)guarded[i]=BYTE(i*13+i/4096);
+        TitleGpuResource srv;
+        if(acquire_title_gpu_buffer(guarded,bytes,device,srv,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+        check(srv.composite,"graphics XMem input exercises queued guard proofs");
+        const auto owner=std::make_shared<int>(19);const TitleGpuQueuedAccess access[]{ {&srv,false} };
+        double compare_ms=0,guarded_ms=0;UINT guarded_passes=0;
+        for(UINT pass=0;pass<8;++pass) {
+            if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)))return 1;
+            if(pass==3)guarded[bytes/2]^=0x3f; // A title write faults on the guard kept after the last lease.
+            if(pass==5)storage[8]=0x77; // Allocator metadata on the shared first page: compare once, no upload.
+            if(pass==7) { // Host I/O preparation, then a write the guard no longer faults on.
+                if(prepare_title_cpu_access(guarded+12288,64,true)!=S_OK)return 1;
+                guarded[12300]^=0x55;
+            }
+            std::shared_ptr<void> reservation;
+            if(reserve_title_gpu_access(access,owner,[](void*){},nullptr,reservation)!=S_OK)return 1;
+            UINT64 uploaded=UINT64_MAX,cycles=0,cycle_end=0;const auto started=std::chrono::steady_clock::now();
+            if(!QueryThreadCycleTime(GetCurrentThread(),&cycles))return 1;
+            if(begin_title_gpu_buffer(srv,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true,queue.Get(),true,&uploaded)!=S_OK)return 1;
+            const double begin_ms=ms(started);if(!QueryThreadCycleTime(GetCurrentThread(),&cycle_end))return 1;
+            list->CopyBufferRegion(output.Get(),0,srv.resource,0,bytes);
+            if(end_title_gpu_buffer(srv,list.Get())!=S_OK)return 1;
+            std::shared_ptr<void> lease;TitleGpuResource* resources[]{&srv};const UINT64 value=10+pass;
+            if(FAILED(list->Close()) || prepare_title_gpu_submission(resources,lease)!=S_OK)return 1;
+            ID3D12CommandList* commands[]{list.Get()};queue->ExecuteCommandLists(1,commands);
+            if(FAILED(queue->Signal(fence.Get(),value)) || publish_title_gpu_submission(lease,queue.Get(),fence.Get(),value)!=S_OK)return 1;
+            reservation.reset(); // The packet hands CPU exclusion to its fenced interval, as the worker does.
+            HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!event || FAILED(fence->SetEventOnCompletion(value,event)))return 1;
+            const auto done=WaitForSingleObject(event,5000);CloseHandle(event);if(done!=WAIT_OBJECT_0)return 1;
+            void* mapped=nullptr;const D3D12_RANGE range{0,bytes};if(FAILED(output->Map(0,&range,&mapped)))return 1;
+            const bool exact=!std::memcmp(mapped,guarded,bytes);const D3D12_RANGE no_write{0,0};output->Unmap(0,&no_write);lease.reset();
+            const bool upload=pass==0 || pass==3 || pass==7;
+            check(exact,"guarded large input preserves every native GPU byte across title, neighbour and host writes");
+            check(uploaded==(upload ? bytes:0),"the guard proof reuses unchanged input; writes inside it upload exact bytes");
+            if(pass==5)compare_ms=begin_ms;else if(!upload){guarded_ms+=begin_ms;++guarded_passes;}
+            // Thread cycles exclude preemption by concurrent work; a 62 MB comparison costs tens of millions.
+            std::cout<<"guarded-buffer pass="<<pass<<" uploaded="<<uploaded<<" begin_ms="<<begin_ms<<" cpu_cycles="<<cycle_end-cycles<<" exact="<<exact<<'\n';
+        }
+        std::cout<<"guarded-buffer compare_ms="<<compare_ms<<" guarded_mean_ms="<<guarded_ms/guarded_passes<<'\n';
+        check(std::all_of(storage,storage+8,[](BYTE b){return b==0x5a;}) && storage[8]==0x77 &&
+            std::all_of(guarded+bytes,guarded+bytes+16,[](BYTE b){return b==0x5a;}),"guarded input preserves neighbouring bytes");
+        if(release_title_gpu_resource(srv,fence.Get(),17)!=S_OK)return 1;
+        release(storage,graphics_attributes);
+    }
+    forget_title_gpu_pools(device);return failures ? 1:0;
 }
 int main(int argc, char** argv) {
     std::cout<<std::unitbuf;

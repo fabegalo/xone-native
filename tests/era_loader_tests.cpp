@@ -3474,6 +3474,136 @@ int main(int argc, char** argv) {
                                             reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);
                                             reinterpret_cast<Count>(vt(placed_view)[2])(placed_view);reinterpret_cast<Count>(vt(placed)[2])(placed);
                                         }
+                                        for(UINT esram_case=0;esram_case<2;++esram_case) {
+                                            // Maintainer decision 2026-12-10: UAV-bindable DDR reads join the queued lease; ESRAM keeps its private copy.
+                                            using Uav=HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_UNORDERED_ACCESS_VIEW_DESC*,void**);
+                                            using SetSrv=void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*);
+                                            using SetUavs=void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*);
+                                            const auto shader=[&](std::string_view source) {
+                                                Microsoft::WRL::ComPtr<ID3DBlob> code;void* created=nullptr;
+                                                if(SUCCEEDED(compile(source.data(),source.size(),nullptr,nullptr,nullptr,"main","cs_5_0",0,0,&code,nullptr)))
+                                                    reinterpret_cast<CreateShader>(vt(device)[18])(device,code->GetBufferPointer(),code->GetBufferSize(),nullptr,&created);
+                                                return created;
+                                            };
+                                            const std::string record="struct R{float value;float p0;float p1;float p2;float p3;float p4;float p5;};RWStructuredBuffer<R> data:register(u0);[numthreads(1,1,1)]void main(){data[1].value=";
+                                            void* writers[]{shader(record+".25;}"),shader(record+".75;}"),
+                                                shader("RWByteAddressBuffer args:register(u0);[numthreads(1,1,1)]void main(){args.Store4(16,uint4(3,1,0,0));}")};
+                                            void* writable=nullptr;void* writable_srv=nullptr;void* writable_uav=nullptr;void* args=nullptr;void* args_uav=nullptr;
+                                            const BatchBufferDesc writable_desc{{28*147,D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS,0,
+                                                D3D11_RESOURCE_MISC_BUFFER_STRUCTURED|(esram_case ? 0x20000u:0u),28},esram_case ? 0x1800000ull:0ull};
+                                            const BatchBufferDesc args_desc{{8192,D3D11_USAGE_DEFAULT,D3D11_BIND_UNORDERED_ACCESS,0,
+                                                D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS|D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS,0},0};
+                                            std::vector<BYTE> zeros(8192);const D3D11_SUBRESOURCE_DATA args_initial{zeros.data(),0,0};
+                                            D3D11_UNORDERED_ACCESS_VIEW_DESC whole{};whole.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;whole.Buffer.NumElements=147;
+                                            D3D11_UNORDERED_ACCESS_VIEW_DESC raw{};raw.Format=DXGI_FORMAT_R32_TYPELESS;raw.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;
+                                            raw.Buffer.NumElements=2048;raw.Buffer.Flags=D3D11_BUFFER_UAV_FLAG_RAW;
+                                            using CreateBuffer=HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,const D3D11_SUBRESOURCE_DATA*,void**);
+                                            check(writers[0] && writers[1] && writers[2] &&
+                                                reinterpret_cast<CreateBuffer>(vt(device)[3])(device,&writable_desc,nullptr,&writable)==S_OK &&
+                                                reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**)>(vt(device)[7])(device,writable,&structured_srv,&writable_srv)==S_OK &&
+                                                reinterpret_cast<Uav>(vt(device)[8])(device,writable,&whole,&writable_uav)==S_OK &&
+                                                reinterpret_cast<CreateBuffer>(vt(device)[3])(device,&args_desc,&args_initial,&args)==S_OK &&
+                                                reinterpret_cast<Uav>(vt(device)[8])(device,args,&raw,&args_uav)==S_OK,
+                                                "UAV-bindable structured and indirect-argument buffers of at least one page have read and write views");
+                                            if(!writable_uav || !args_uav)return 1;
+                                            const auto prepare=[&](void* target,void* pixel_shader) {
+                                                bind_targets(target,1,&queued_view,nullptr);
+                                                auto* state=static_cast<BYTE*>(target);state[0x390]=1;
+                                                std::memcpy(state+0x170,&topology,sizeof topology);std::memcpy(state+0x178,&empty_layout,sizeof empty_layout);
+                                                std::memcpy(state+0x180,&shaders[0],sizeof(void*));std::memcpy(state+0x188,&pixel_shader,sizeof pixel_shader);
+                                            };
+                                            void* none=nullptr;
+                                            // A dispatch writes the buffer; the draw rebinds it as a shader input once the UAV is unbound.
+                                            const auto write=[&](void* target,void* writer,void* view) {
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(target)[69])(target,writer);
+                                                reinterpret_cast<SetUavs>(vt(target)[68])(target,0,1,&view,nullptr);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT)>(vt(target)[41])(target,1,1,1);
+                                                reinterpret_cast<SetUavs>(vt(target)[68])(target,0,1,&none,nullptr);
+                                            };
+                                            const auto read=[&](void* target,const D3D11_VIEWPORT& half,void* view=nullptr) {
+                                                if(!view)view=writable_srv;
+                                                reinterpret_cast<SetSrv>(vt(target)[9])(target,0,1,&view);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(target)[44])(target,1,&half);
+                                                draw(target,3,0);
+                                            };
+                                            const auto halves=[&](BYTE left,BYTE right) {
+                                                return pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr)==S_OK &&
+                                                    std::all_of(linear.begin(),linear.end(),[&,i=SIZE_T(0)](BYTE value) mutable {return value==((i++%32)<16 ? left:right);});
+                                            };
+                                            const D3D11_VIEWPORT left{0,0,16,16,0,1},right{16,0,16,16,0,1};
+                                            const FLOAT cleared[4]{};const FLOAT low=.25f;
+                                            prepare(context,structured_shader);
+                                            const auto writable_before=graphics_queued_writable_inputs();
+                                            write(context,writers[0],writable_uav);read(context,left);
+                                            write(context,writers[1],writable_uav);read(context,right);
+                                            const auto writable_reads=graphics_queued_writable_inputs()-writable_before;
+                                            check(halves(64,191) && (esram_case ? writable_reads==0 : writable_reads>=2),
+                                                esram_case ? "ESRAM UAV-bindable inputs keep private snapshots and read each earlier GPU write" :
+                                                    "a later packet reads each earlier GPU write of a UAV-bindable buffer under the queued lease");
+                                            if(esram_case ? writable_reads!=0 : writable_reads<2)std::fprintf(stderr,"writable case=%u direct reads=%llu\n",esram_case,writable_reads);
+                                            if(!esram_case) {
+                                                BYTE* canonical=nullptr;std::memcpy(&canonical,static_cast<BYTE*>(writable)+48,sizeof canonical);
+                                                // The CPU read retires the GPU write; only the read lease then orders the title's write after the queued draw.
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,queued_view,cleared);
+                                                write(context,writers[1],writable_uav);
+                                                FLOAT seen=0;std::memcpy(&seen,canonical+28,4);
+                                                check(seen==.75f,"a CPU read observes the earlier GPU write of a UAV-bindable buffer");
+                                                read(context,right);std::memcpy(canonical+28,&low,4);read(context,left);
+                                                check(halves(64,191),"a CPU write waits for a queued read of GPU-written data and reaches only the later draw");
+                                                // One packet reads the CPU value, writes the buffer on the GPU, then reads that write.
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,queued_view,cleared);
+                                                void* producer=nullptr;void* list=nullptr;
+                                                if(reinterpret_cast<Deferred>(vt(device)[27])(device,0,&producer)!=S_OK || !producer)return 1;
+                                                prepare(producer,structured_shader);read(producer,left);write(producer,writers[1],writable_uav);read(producer,right);
+                                                check(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**)>(vt(producer)[114])(producer,FALSE,&list)==S_OK && list,
+                                                    "a deferred list records a read, a GPU write and a read of one UAV-bindable buffer");
+                                                if(!list)return 1;
+                                                write(context,writers[0],writable_uav);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,list,FALSE);
+                                                check(halves(64,191),"one packet orders a UAV-bindable read before and after its own GPU write");
+                                                for(auto* object:{list,producer})reinterpret_cast<Count>(vt(object)[2])(object);
+                                                // GPU-written indirect arguments, then a CPU write to the same page while that draw is queued.
+                                                prepare(context,shaders[1]);reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,queued_view,cleared);
+                                                const auto indirect_before=graphics_queued_writable_inputs();
+                                                write(context,writers[2],args_uav);
+                                                using Indirect=void(STDMETHODCALLTYPE*)(void*,void*,UINT);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(context)[44])(context,1,&left);
+                                                reinterpret_cast<Indirect>(vt(context)[40])(context,args,16);
+                                                BYTE* arguments=nullptr;std::memcpy(&arguments,static_cast<BYTE*>(args)+48,sizeof arguments);
+                                                const UINT neighbour[4]{3,1,0,0};std::memcpy(arguments+2048,neighbour,sizeof neighbour);
+                                                std::memcpy(static_cast<BYTE*>(context)+0x188,&shaders[2],sizeof(void*));
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(context)[44])(context,1,&right);
+                                                reinterpret_cast<Indirect>(vt(context)[40])(context,args,2048);
+                                                const auto indirect_reads=graphics_queued_writable_inputs()-indirect_before;
+                                                check(halves(64,191) && indirect_reads>=2,
+                                                    "queued indirect draws consume GPU-written arguments and a CPU write to the same page made while queued");
+                                                if(indirect_reads<2)std::fprintf(stderr,"writable indirect direct reads=%llu\n",indirect_reads);
+                                                // A UAV-bindable input larger than one packet's private copies used to refuse the queue (cause writable).
+                                                void* big=nullptr;void* big_srv=nullptr;void* big_uav=nullptr;
+                                                const BatchBufferDesc big_desc{{28*320000,D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS,0,D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,28},0};
+                                                D3D11_UNORDERED_ACCESS_VIEW_DESC big_whole=whole;big_whole.Buffer.NumElements=320000;
+                                                check(reinterpret_cast<CreateBuffer>(vt(device)[3])(device,&big_desc,nullptr,&big)==S_OK &&
+                                                    reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**)>(vt(device)[7])(device,big,&structured_srv,&big_srv)==S_OK &&
+                                                    reinterpret_cast<Uav>(vt(device)[8])(device,big,&big_whole,&big_uav)==S_OK,"a UAV-bindable structured buffer above the packet budget has both views");
+                                                if(!big_uav)return 1;
+                                                prepare(context,structured_shader);reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,queued_view,cleared);
+                                                write(context,writers[1],big_uav);
+                                                const auto big_before=graphics_queued_writable_inputs();const auto started=std::chrono::steady_clock::now();
+                                                for(UINT i=0;i<64;++i)read(context,right,big_srv);
+                                                const double producer_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+                                                const bool drawn=halves(0,191);
+                                                const double total_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+                                                const auto big_reads=graphics_queued_writable_inputs()-big_before;
+                                                check(drawn && big_reads>=64,"draws reading a UAV-bindable input above the packet budget stay queued under the lease");
+                                                std::fprintf(stderr,"writable-budget draws=64 bytes=%u producer_ms=%.3f total_ms=%.3f direct_reads=%llu\n",28u*320000u,producer_ms,total_ms,big_reads);
+                                                reinterpret_cast<SetSrv>(vt(context)[9])(context,0,1,&none);
+                                                for(auto* object:{big_uav,big_srv,big})reinterpret_cast<Count>(vt(object)[2])(object);
+                                            }
+                                            reinterpret_cast<SetSrv>(vt(context)[9])(context,0,1,&none);
+                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);
+                                            for(auto* object:{args_uav,args,writable_uav,writable_srv,writable,writers[0],writers[1],writers[2]})
+                                                if(object)reinterpret_cast<Count>(vt(object)[2])(object);
+                                        }
                                         for(auto* object:{structured_producer,structured_view,structured_buffer,structured_shader})reinterpret_cast<Count>(vt(object)[2])(object);
                                         for(UINT pass=0;pass<2;++pass) {
                                             const FLOAT value=pass ? .75f:.25f;std::memcpy(structured_canonical+28,&value,4);

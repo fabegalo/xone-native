@@ -1,11 +1,11 @@
 # STATUS — xone-native
 
-## Estado atual — 2026-12-10
+## Estado atual — 2026-12-11
 
 - ERA leva o FH2 até gameplay em Windows x64/D3D12, a 0,7–1,6 FPS nas janelas pesadas da captura 19; nenhuma captura de frame completo existe, e novas execuções reais aguardam autorização (critério do mantenedor: 10 FPS no replay).
-- `32615c4` reutiliza entradas protegidas por reserva sem comparação completa enquanto a geração da guarda não muda; fixtures, replay real e CTest completo (39/39) passaram em RTX/WARP. Ganho no jogo não medido.
-- Leituras de buffers graváveis por UAV agora usam a reserva aprovada em 2026-12-10, sem snapshot nem fallback síncrono por orçamento; regressões XG e controles negativos passaram em RTX/WARP. Ganho no jogo não medido.
-- Medições, decisões e a proposta de validação real (aguarda autorização): R0 de [NEXT-TASK.md](docs/NEXT-TASK.md). As seções abaixo são histórico de 2026-11.
+- `32615c4` reutiliza entradas protegidas por reserva sem comparação completa enquanto a geração da guarda não muda; fixtures, replay real e CTest completo (39/39) passaram em RTX/WARP. No FH2 de 2026-12-11 a comparação caiu de 2,85 para 0,12 GB por janela.
+- Leituras de buffers graváveis por UAV agora usam a reserva aprovada em 2026-12-10, sem snapshot nem fallback síncrono por orçamento; regressões XG e controles negativos passaram em RTX/WARP. No FH2 de 2026-12-11 (medição contaminada por build concorrente e cache de shaders frio) as sincronizações caíram 79%, mas o preparo extra no produtor anulou o ganho: nenhum ganho de FPS comprovado.
+- Medições, decisões, a validação real de 2026-12-11 e a proposta de A/B pareado (aguarda autorização): R0 de [NEXT-TASK.md](docs/NEXT-TASK.md). As seções abaixo são histórico de 2026-11.
 
 ## 2026-11-07 — AppModel e ponte gráfica: contratos independentes de originais
 

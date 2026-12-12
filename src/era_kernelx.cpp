@@ -3311,11 +3311,13 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
     if(!read_only)window->capture_input.clear();
     const auto* guard=window->queued_guard.get();
     const bool leased=guard && guard->queued && guard->tracked && guard->watch_complete;
+    // The claim fixes the physical page set until this window is released.
+    const bool ddr_read=read_only && ordered_queue && (cache_input || open_token) &&
+        std::none_of(window->physical_pages.begin(),window->physical_pages.end(),[](bool present){return present;});
     const auto guarded_token=[&] {
         // The next draw may keep the native state only while the same protected DDR bytes are current.
-        if(!open_token || !read_only || !ordered_queue || !leased || !guard->sealed ||
-           guard->sealed_access==PAGE_READWRITE || !guard->guard_writes ||
-           std::any_of(window->physical_pages.begin(),window->physical_pages.end(),[](bool present){return present;}))return;
+        if(!open_token || !ddr_read || !leased || !guard->sealed ||
+           guard->sealed_access==PAGE_READWRITE || !guard->guard_writes)return;
         open_token->owner=guard->guard_writes;
         open_token->fault_seq=guard->guard_writes.get();
         open_token->clean_seq=open_token->fault_seq->load(std::memory_order_relaxed);
@@ -3345,13 +3347,12 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
             open_token->fault_seq=&window->dirty->fault_seq;
             open_token->clean_seq=window->dirty->clean_seq;
             open_token->can_stay_open=true;
-        } else if(esram_resident(buffer)) {
+        } else if(!ddr_read && esram_resident(buffer)) {
             open_token->can_stay_open=true;
         } else guarded_token();
     };
     // DDR has one guest virtual address; physical ESRAM aliases retain the existing transport.
-    const bool tracked_input=cache_input && ordered_queue && read_only && buffer.composite &&
-        std::none_of(window->physical_pages.begin(),window->physical_pages.end(),[](bool present){return present;});
+    const bool tracked_input=cache_input && buffer.composite && ddr_read;
     if(!read_only){invalidate_constant_snapshots(buffer);window->gpu_input_current=false;disarm_dirty_pages(*window);} // A GPU writer replaces the tracked image.
     if(tracked_input && window->dirty && window->dirty->armed &&
         ((window->read_only && window->upload_snapshot) || window->gpu_input_current) &&
@@ -3380,7 +3381,7 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
     if(cache_input && ordered_queue && read_only && window->read_only && window->upload_snapshot && proof &&
         (proof->published || hr==S_FALSE) && proof->bytes.size()==buffer.size &&
         // Reference 140570490: an ESRAM-resident buffer does not get CPU writes, so its published image stays current.
-        (guarded_input_current(*window,*proof) || esram_resident(buffer) || [&] {
+        (guarded_input_current(*window,*proof) || (!ddr_read && esram_resident(buffer)) || [&] {
             TMPCmp c{TMP2};if(TMP2)TMPING[2]+=buffer.size;
             const bool same=!std::memcmp(proof->bytes.data(),static_cast<BYTE*>(buffer.allocation)+buffer.canonical_offset,buffer.size);
             if(same)prove_guarded_input(*window,*proof);

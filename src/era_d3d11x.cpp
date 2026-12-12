@@ -127,7 +127,11 @@ struct BlendState;
 struct RasterState;
 struct BufferView;
 struct Buffer;
+struct ConstantPage;
 struct QueuedBufferInput {
+    Buffer* ia_source=nullptr; // Identity only, retained by the captured IA binding.
+    std::shared_ptr<ConstantPage> ia_page;
+    UINT64 ia_address=0;
     Microsoft::WRL::ComPtr<IUnknown> version;
     TitleGpuBufferToken proof;
     ~QueuedBufferInput(); // Offers the retired private version to its device's snapshot pool.
@@ -1110,6 +1114,7 @@ std::atomic<UINT64> graphics_queued_calls{0},graphics_guarded_sync{0};
 std::atomic<UINT64> graphics_queued_lists{0},graphics_large_lists{0},graphics_complex_lists{0},graphics_large_commands{0};
 std::atomic<UINT64> queued_prepare_ticks{0},queued_constant_ticks{0},queued_buffer_ticks{0},queued_reserve_ticks{0};
 std::atomic<UINT64> queued_prepare_sync{0},queued_buffer_sync{0},queued_reserve_sync{0},queued_buffer_copies{0},queued_buffer_bytes{0};
+std::atomic<UINT64> queued_ia_uploads{0},queued_ia_bytes{0};
 std::atomic<UINT64> queued_buffer_reuses{0},queued_buffer_recycles{0},queued_snapshot_recycles{0},queued_placement_inputs{0},queued_placement_reads{0},queued_writable_inputs{0},queued_writable_reads{0};
 std::array<std::atomic<UINT64>,SIZE_T(TitleGpuQueuedFallback::count)> queued_reserve_fallbacks{};
 std::atomic<UINT64> queued_budget_sync{0},queued_layout_sync{0},queued_alias_sync{0},queued_busy_sync{0};
@@ -4024,10 +4029,10 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
                 graphics_large_lists.exchange(0),graphics_complex_lists.exchange(0),graphics_large_commands.exchange(0));
             std::fprintf(stderr,"xone-era: timing-fast-bind packets=%llu aggregate_ms=%.3f\n",fast_binding_calls.exchange(0),timing_ms(LONGLONG(fast_binding_ticks.exchange(0))));
             std::fprintf(stderr,"xone-era: timing-host snapshots=%llu capture=%.3f release=%.3f dma=%.3f ms context_bytes=%zu\n",snapshot_calls.exchange(0),timing_ms(LONGLONG(snapshot_ticks.exchange(0))),timing_ms(LONGLONG(state_release_ticks.exchange(0))),timing_ms(LONGLONG(dma_ticks.exchange(0))),sizeof(Context));
-            std::fprintf(stderr,"xone-era: timing-queued-input prepare=%.3f constants=%.3f buffers=%.3f reserve=%.3f ms (inclusive) copies=%llu bytes=%llu sync_prepare=%llu sync_buffers=%llu sync_reserve=%llu reused=%llu recycled=%llu placement=%llu writable=%llu\n",
+            std::fprintf(stderr,"xone-era: timing-queued-input prepare=%.3f constants=%.3f buffers=%.3f reserve=%.3f ms (inclusive) copies=%llu bytes=%llu sync_prepare=%llu sync_buffers=%llu sync_reserve=%llu reused=%llu recycled=%llu placement=%llu writable=%llu ia_bytes=%llu\n",
                 timing_ms(LONGLONG(queued_prepare_ticks.exchange(0))),timing_ms(LONGLONG(queued_constant_ticks.exchange(0))),
                 timing_ms(LONGLONG(queued_buffer_ticks.exchange(0))),timing_ms(LONGLONG(queued_reserve_ticks.exchange(0))),
-                queued_buffer_copies.exchange(0),queued_buffer_bytes.exchange(0),queued_prepare_sync.exchange(0),queued_buffer_sync.exchange(0),queued_reserve_sync.exchange(0),queued_buffer_reuses.exchange(0),queued_buffer_recycles.exchange(0),queued_placement_reads.exchange(0),queued_writable_reads.exchange(0));
+                queued_buffer_copies.exchange(0),queued_buffer_bytes.exchange(0),queued_prepare_sync.exchange(0),queued_buffer_sync.exchange(0),queued_reserve_sync.exchange(0),queued_buffer_reuses.exchange(0),queued_buffer_recycles.exchange(0),queued_placement_reads.exchange(0),queued_writable_reads.exchange(0),queued_ia_bytes.exchange(0));
             std::fprintf(stderr,"xone-era: timing-queued-fallback budget=%llu layout=%llu buffer_alias=%llu buffer_busy=%llu\n",
                 queued_budget_sync.exchange(0),queued_layout_sync.exchange(0),queued_alias_sync.exchange(0),queued_busy_sync.exchange(0));
             std::fprintf(stderr,"xone-era: timing-queued-budget state=%llu constants=%llu placement=%llu dynamic=%llu writable=%llu other=%llu\n",
@@ -4671,6 +4676,32 @@ template<UINT Stage,UINT Slot> void STDMETHODCALLTYPE context_constants1(Context
     if(!valid){(void)trap_slot<kind_context,Slot>(self,start,count,offsets[0],lengths[0]);return;}
     for(UINT i=0;i<count;++i)self->constant_ranges[Stage][start+i]={offsets[i],lengths[i]};
 }
+constexpr UINT64 upload_page_bytes=4u<<20;
+HRESULT allocate_upload_window(Device* device,UINT64 aligned,std::shared_ptr<ConstantPage>& retained,UINT64& offset) {
+    if(!aligned || aligned>upload_page_bytes)return E_INVALIDARG;
+    // shortcut: pages are never released while the device lives; upgrade if peak window use grows unbounded.
+    std::lock_guard page_lock(device->constant_pages_mutex);
+    auto& pages=device->constant_pages;
+    if(pages.empty() || pages.back()->used+aligned>upload_page_bytes) {
+        // Reuse a page no retained submission references; else map a new one.
+        auto idle=std::find_if(pages.begin(),pages.end(),[](const auto& page){return page.use_count()==1;});
+        if(idle!=pages.end()) {(*idle)->used=0;std::rotate(idle,idle+1,pages.end());}
+        else {
+            auto page=std::make_shared<ConstantPage>();
+            D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_UPLOAD;heap.CreationNodeMask=heap.VisibleNodeMask=1;
+            D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=upload_page_bytes;
+            desc.Height=1;desc.DepthOrArraySize=1;desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            HRESULT hr=device->d3d12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&page->resource));
+            const D3D12_RANGE empty{};void* mapped=nullptr;
+            if(SUCCEEDED(hr))hr=page->resource->Map(0,&empty,&mapped);
+            if(FAILED(hr))return hr;
+            page->mapped=static_cast<BYTE*>(mapped);page->address=page->resource->GetGPUVirtualAddress();
+            pages.push_back(std::move(page));
+        }
+    }
+    retained=pages.back();offset=retained->used;retained->used+=aligned;
+    return S_OK; // Never wait on the worker while holding the upload allocator.
+}
 HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_VIEW_DESC& out,
                       std::vector<ConstantWindow>& windows,
                       std::vector<std::pair<ConstantCacheKey,D3D12_CONSTANT_BUFFER_VIEW_DESC>>* draw_cache=nullptr,
@@ -4718,30 +4749,9 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
     // Snapshot placement constants and partial windows (e.g. 168/7), so tiny aliases
     // share upload pages instead of each materializing a 64-KiB native allocation.
     // Zero only native CBV tail padding and retire prior GPU writes before a canonical map.
-    // shortcut: pages are never released while the device lives; upgrade if peak window use grows unbounded.
-    constexpr UINT64 page_bytes=4u<<20;
-    std::unique_lock page_lock(self->device->constant_pages_mutex);
-    auto& pages=self->device->constant_pages;
-    if(pages.empty() || pages.back()->used+aligned>page_bytes) {
-        // Reuse a page no retained submission references; else map a new one.
-        auto idle=std::find_if(pages.begin(),pages.end(),[](const auto& page){return page.use_count()==1;});
-        if(idle!=pages.end()) {(*idle)->used=0;std::rotate(idle,idle+1,pages.end());}
-        else {
-            auto page=std::make_shared<ConstantPage>();
-            D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_UPLOAD;heap.CreationNodeMask=heap.VisibleNodeMask=1;
-            D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=page_bytes;
-            desc.Height=1;desc.DepthOrArraySize=1;desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            HRESULT hr=self->device->d3d12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&page->resource));
-            const D3D12_RANGE empty{};void* mapped=nullptr;
-            if(SUCCEEDED(hr))hr=page->resource->Map(0,&empty,&mapped);
-            if(FAILED(hr))return hr;
-            page->mapped=static_cast<BYTE*>(mapped);page->address=page->resource->GetGPUVirtualAddress();
-            pages.push_back(std::move(page));
-        }
-    }
-    auto page=pages.back();const UINT64 at=page->used;page->used+=aligned;
-    page_lock.unlock(); // Never wait on the graphics worker while holding the upload allocator.
-    void* destination=page->mapped+at;HRESULT hr=S_OK;
+    std::shared_ptr<ConstantPage> page;UINT64 at=0;
+    auto hr=allocate_upload_window(self->device,aligned,page,at);if(FAILED(hr))return hr;
+    void* destination=page->mapped+at;
     if(aligned>bytes)std::memset(static_cast<BYTE*>(destination)+bytes,0,SIZE_T(aligned-bytes));
     TitleGpuBufferToken proof;
     hr=copy_title_gpu_batch_input(buffer->gpu,SIZE_T(first),SIZE_T(bytes),destination,use_batch_cache && self->immediate_snapshot ? &proof:nullptr);
@@ -5841,7 +5851,17 @@ HRESULT capture_queued_buffers(std::span<Buffer* const> buffers,std::span<const 
     std::unordered_map<Buffer*,std::shared_ptr<QueuedBufferInput>> snapshots;
     std::unordered_map<BufferView*,Microsoft::WRL::ComPtr<IUnknown>> views;
     for(auto* source:buffers) {
-        if(auto cached=source->queued_input.load().lock();cached && cached->proof.unchanged()) {
+        const auto& d=source->desc.standard;
+        constexpr UINT ia_flags=D3D11_BIND_VERTEX_BUFFER|D3D11_BIND_INDEX_BUFFER;
+        // A single-use IA snapshot is already immutable. Its upload slice can be the native view itself.
+        const bool direct_ia=d.BindFlags && !(d.BindFlags&~ia_flags) && !d.MiscFlags && !source->borrowed &&
+            d.ByteWidth<=upload_page_bytes && !graphics_frame_capture_requested.load(std::memory_order_relaxed) &&
+            title_gpu_resource_ddr(source->gpu) &&
+            // The original ABI also accepts a plain IA buffer as an indirect argument resource.
+            std::none_of(bindings.begin(),bindings.end(),[&](const auto& binding) {
+                return binding.indirect && binding.indirect->Get()==reinterpret_cast<IUnknown*>(source);
+            });
+        if(auto cached=source->queued_input.load().lock();cached && (!cached->ia_page || direct_ia) && cached->proof.unchanged()) {
             // Page generations do not grant CPU ownership; preserve the canonical map contract.
             void* canonical=nullptr;const auto mapped=map_title_gpu_resource(source->gpu,&canonical,false,false);
             if(mapped==E_PENDING || mapped==HRESULT_FROM_WIN32(ERROR_BUSY)){if(measure)++queued_busy_sync;return S_FALSE;}
@@ -5853,21 +5873,27 @@ HRESULT capture_queued_buffers(std::span<Buffer* const> buffers,std::span<const 
         auto desc=source->desc;desc.standard.Usage=D3D11_USAGE_DEFAULT;desc.standard.CPUAccessFlags=0;
         desc.standard.MiscFlags&=~0x20000u;desc.extension=0;
         void* destination=nullptr;HRESULT hr=S_OK;
-        // The non-waiting write map is the same CPU/GPU ownership gate a fresh version passes.
-        auto owner=take_queued_snapshot(source->device,desc);
-        if(owner && FAILED(map_title_gpu_resource(reinterpret_cast<Buffer*>(owner.Get())->gpu,&destination,false,true)))owner.Reset();
-        else if(owner){queued_snapshot_recycles.fetch_add(1,std::memory_order_relaxed);if(measure)++queued_buffer_recycles;}
-        if(!owner) {
-            void* raw=nullptr;hr=create_buffer(source->device,&desc,nullptr,&raw,nullptr,true);if(FAILED(hr))return hr;
-            owner.Attach(reinterpret_cast<IUnknown*>(raw));
-            hr=map_title_gpu_resource(reinterpret_cast<Buffer*>(raw)->gpu,&destination,false,true);
+        auto captured=std::make_shared<QueuedBufferInput>();
+        Microsoft::WRL::ComPtr<IUnknown> owner;
+        if(direct_ia) {
+            UINT64 at=0;
+            hr=allocate_upload_window(source->device,(d.ByteWidth+255u)&~255u,captured->ia_page,at);
             if(FAILED(hr))return hr;
+            captured->ia_source=source;captured->ia_address=captured->ia_page->address+at;
+            destination=captured->ia_page->mapped+at;
+        } else {
+            // The non-waiting write map is the same CPU/GPU ownership gate a fresh version passes.
+            owner=take_queued_snapshot(source->device,desc);
+            if(owner && FAILED(map_title_gpu_resource(reinterpret_cast<Buffer*>(owner.Get())->gpu,&destination,false,true)))owner.Reset();
+            else if(owner){queued_snapshot_recycles.fetch_add(1,std::memory_order_relaxed);if(measure)++queued_buffer_recycles;}
+            if(!owner) {
+                void* raw=nullptr;hr=create_buffer(source->device,&desc,nullptr,&raw,nullptr,true);if(FAILED(hr))return hr;
+                owner.Attach(reinterpret_cast<IUnknown*>(raw));
+                hr=map_title_gpu_resource(reinterpret_cast<Buffer*>(raw)->gpu,&destination,false,true);
+                if(FAILED(hr))return hr;
+            }
         }
-        auto* copy=reinterpret_cast<Buffer*>(owner.Get());
-        // The private version is already registered: publish its CPU write through the same
-        // map contract as renamed buffers, including recycled native-input invalidation.
-        TitleGpuBufferToken proof;
-        auto copied=copy_title_gpu_batch_input(source->gpu,0,desc.standard.ByteWidth,destination,&proof);
+        auto copied=copy_title_gpu_batch_input(source->gpu,0,d.ByteWidth,destination,&captured->proof);
         if(copied==S_FALSE) {
             void* canonical=nullptr;copied=map_title_gpu_resource(source->gpu,&canonical,false,false);
             if(SUCCEEDED(copied)) {
@@ -5875,23 +5901,30 @@ HRESULT capture_queued_buffers(std::span<Buffer* const> buffers,std::span<const 
                 const auto unmapped=unmap_title_gpu_resource(source->gpu);if(SUCCEEDED(copied))copied=unmapped;
             }
         }
-        const auto written=unmap_title_gpu_resource(copy->gpu);
+        const auto written=owner ? unmap_title_gpu_resource(reinterpret_cast<Buffer*>(owner.Get())->gpu):S_OK;
         if(copied==E_PENDING || copied==HRESULT_FROM_WIN32(ERROR_BUSY)){if(measure)++queued_busy_sync;return S_FALSE;}
         if(FAILED(copied))return copied;if(FAILED(written))return written;
         if(measure){++queued_buffer_copies;queued_buffer_bytes+=desc.standard.ByteWidth;}
-        auto captured=std::make_shared<QueuedBufferInput>();captured->version=std::move(owner);captured->proof=std::move(proof);
+        if(measure && direct_ia)queued_ia_bytes+=d.ByteWidth;
+        captured->version=std::move(owner);
         source->queued_input.store(captured);snapshots.emplace(source,std::move(captured));
     }
     // Only live packets own versions. The original buffer's weak entry cannot grow an idle cache.
-    if(!bindings.empty())for(const auto& [source,captured]:snapshots)bindings.front().context->captured_buffer_inputs.push_back(captured);
-    const auto replace=[&](Buffer*& slot) {
+    if(!bindings.empty())for(const auto& [source,captured]:snapshots)if(captured->version)
+        bindings.front().context->captured_buffer_inputs.push_back(captured);
+    const auto replace=[&](Context* state,Buffer*& slot) {
         const auto found=snapshots.find(slot);if(found==snapshots.end())return;
+        if(found->second->ia_page) {
+            auto& inputs=state->captured_buffer_inputs;
+            if(std::find(inputs.begin(),inputs.end(),found->second)==inputs.end())inputs.push_back(found->second);
+            return;
+        }
         auto* copy=reinterpret_cast<Buffer*>(found->second->version.Get());add_ref(copy);buffer_release(slot);slot=copy;
     };
     for(const auto& binding:bindings) {
         auto* state=binding.context;
-        for(UINT32 mask=state->vb_bound_mask;mask;mask&=mask-1)replace(state->vertex_buffers[std::countr_zero(mask)]);
-        replace(state->index_buffer);
+        for(UINT32 mask=state->vb_bound_mask;mask;mask&=mask-1)replace(state,state->vertex_buffers[std::countr_zero(mask)]);
+        replace(state,state->index_buffer);
         for(UINT stage=0;stage<state->shader_resources.size();++stage)for(UINT half=0;half<2;++half)
         for(UINT64 mask=state->srv_bound_mask[stage][half];mask;mask&=mask-1) {
             auto*& view=state->shader_resources[stage][half*64+std::countr_zero(mask)];
@@ -6450,6 +6483,17 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         copies.flush();
     }
     std::array<D3D12_VERTEX_BUFFER_VIEW,D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertices{};
+    // One slice may supply multiple IA slots. Charge it once and keep it to the draw's fence.
+    for(const auto& input:self->captured_buffer_inputs)if(input->ia_page)
+        constant_windows.push_back({input->ia_page,(input->ia_source->desc.standard.ByteWidth+255u)&~255u});
+    const auto ia_address=[&](Buffer* buffer,D3D12_RESOURCE_STATES state,UINT64& address) {
+        for(const auto& input:self->captured_buffer_inputs)if(input->ia_source==buffer) {
+            queued_ia_uploads.fetch_add(1,std::memory_order_relaxed);
+            address=input->ia_address;return true;
+        }
+        if(!use(buffer,false,state))return false;
+        address=buffer->gpu.resource->GetGPUVirtualAddress()+buffer->gpu.offset;return true;
+    };
     // Reference 1401fca90 clears unused VBVs and prepares only the input layout's slot mask.
     const UINT vertex_slots=vertex_input_slots(self);
     if(measure)for(UINT32 m=self->vb_bound_mask&~vertex_slots;m;m&=m-1)
@@ -6457,9 +6501,10 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     for(UINT32 m=vertex_slots&self->vb_bound_mask;m;m&=m-1) {
         const UINT i=UINT(std::countr_zero(m));
         auto* buffer=self->vertex_buffers[i];
-        if(self->vertex_offsets[i]>buffer->desc.standard.ByteWidth || !use(buffer,false,D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)) return E_INVALIDARG;
+        UINT64 address=0;
+        if(self->vertex_offsets[i]>buffer->desc.standard.ByteWidth || !ia_address(buffer,D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,address))return E_INVALIDARG;
         // Native IA bounds use the logical buffer extent, including its original layout/stride.
-        vertices[i]={buffer->gpu.resource->GetGPUVirtualAddress()+buffer->gpu.offset+self->vertex_offsets[i],buffer->desc.standard.ByteWidth-self->vertex_offsets[i],self->vertex_strides[i]};
+        vertices[i]={address+self->vertex_offsets[i],buffer->desc.standard.ByteWidth-self->vertex_offsets[i],self->vertex_strides[i]};
     }
     const UINT vb_count=vertex_slots ? (32u-UINT(std::countl_zero(vertex_slots))) : 0u;
     // Zero-size VBVs preserve native null bindings (DirectX Resource Binding spec, transparent descriptors).
@@ -6544,9 +6589,9 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     }
     D3D12_INDEX_BUFFER_VIEW index{};
     if(indexed) {
-        if(!use(self->index_buffer,false,D3D12_RESOURCE_STATE_INDEX_BUFFER)) return unsupported(__LINE__);
-        const auto& indices=self->index_buffer->gpu;
-        index={indices.resource->GetGPUVirtualAddress()+indices.offset+self->index_offset,
+        UINT64 address=0;
+        if(!ia_address(self->index_buffer,D3D12_RESOURCE_STATE_INDEX_BUFFER,address))return unsupported(__LINE__);
+        index={address+self->index_offset,
             self->index_buffer->desc.standard.ByteWidth-self->index_offset,self->index_format};
     }
     const auto bound=measure ? timing_tick() : 0;
@@ -8986,6 +9031,7 @@ HRESULT WINAPI D3D11XCreateDeviceX(const CreateParameters* parameters, void** de
 } // namespace
 
 void set_d3d11x_trap_handler(D3D11XTrapHandler handler) { trap_handler.store(handler); }
+UINT64 graphics_queued_ia_uploads() {return queued_ia_uploads.load(std::memory_order_relaxed);}
 UINT64 graphics_queued_snapshot_recycles() {return queued_snapshot_recycles.load(std::memory_order_relaxed);}
 UINT64 graphics_queued_placement_inputs() {return queued_placement_inputs.load(std::memory_order_relaxed);}
 UINT64 graphics_queued_writable_inputs() {return queued_writable_inputs.load(std::memory_order_relaxed);}

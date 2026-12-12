@@ -3970,9 +3970,12 @@ int main(int argc, char** argv) {
                                             }
                                             for(UINT indexed=0;indexed<2;++indexed) {
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,view,black);
+                                                const auto ia_before=graphics_queued_ia_uploads();
                                                 if(indexed)reinterpret_cast<IndexedInstanced>(vt(context)[21])(context,(UINT64(3)<<32)|1,(UINT64(3)<<32)|UINT(-1),2);
                                                 else reinterpret_cast<Instanced>(vt(context)[22])(context,3,(UINT64(3)<<32)|5,2);
                                                 check(exact(multiple),"instanced draws preserve packed starts and input addressing across shader recreation and changed shader contents");
+                                                check(graphics_queued_ia_uploads()==ia_before+2+indexed,
+                                                    "the instanced draw consumes each private DDR vertex and index snapshot on the worker");
                                             }
                                             {
                                                 using Indirect=void(STDMETHODCALLTYPE*)(void*,void*,UINT);
@@ -4032,6 +4035,13 @@ int main(int argc, char** argv) {
                                                     reject(40,indirect_objects[0],UINT_MAX-3);
                                                     set_d3d11x_trap_handler(nullptr);
                                                     check(exact(multiple),"invalid indirect commands leave the rendered image unchanged");
+                                                    BufferDesc ia_args{{sizeof words,D3D11_USAGE_DEFAULT,D3D11_BIND_VERTEX_BUFFER,0,0,0},0};
+                                                    void* plain_args=nullptr;
+                                                    if(reinterpret_cast<BufferFactory>(vt(device)[3])(device,&ia_args,&args_data,&plain_args)!=S_OK)return 1;
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,view,black);
+                                                    draw_indirect(context,plain_args,16);
+                                                    check(exact(multiple),"a plain vertex buffer used as indirect arguments keeps the native argument resource");
+                                                    reinterpret_cast<Count>(vt(plain_args)[2])(plain_args);
                                                     void* arguments=nullptr;std::memcpy(&arguments,static_cast<BYTE*>(indirect_objects[0])+48,sizeof arguments);
                                                     using Placement=HRESULT(STDMETHODCALLTYPE*)(void*,const BufferDesc*,void*,void**);
                                                     BufferDesc placed=args_desc;placed.standard.BindFlags=D3D11_BIND_SHADER_RESOURCE;placed.standard.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;void* borrowed=nullptr;

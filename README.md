@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/assets/xone-native-banner.webp" alt="Concept art for xone-native showing a console-to-PC transition through compatibility layers; not a system screenshot" width="100%" />
+  <img src="docs/assets/xone-native-banner.png" alt="Concept art for xone-native showing a console-to-PC transition through compatibility layers; not a system screenshot" width="100%" />
 
   # xone-native
 

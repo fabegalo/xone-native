@@ -599,7 +599,7 @@ struct alignas(64) Context : GraphicsObject {
     UINT64 captured_constant_copies=0,captured_recording_copies=0;
     struct DrawBatch {
         bool enabled=false,flushing=false;
-        UINT draws=0;
+        UINT draws=0,clears=0;
         UINT64 input_bytes=0; // At most 32 MiB of immutable input snapshots per native batch.
         std::atomic<bool> requested{false};
         std::vector<TitleGpuResource*> resources;
@@ -1429,7 +1429,7 @@ void finish_draw_batch(Context* self) {
     static std::atomic<UINT> observations{0};
     if(frame_timing() && batch.draws>1 && observations.fetch_add(1)<16)
         std::fprintf(stderr,"xone-era: GPU batch draws=%u resources=%zu fence=%llu\n",batch.draws,batch.resources.size(),value);
-    batch.resources.clear();batch.resource_set.clear();batch.draws=0;batch.input_bytes=0;batch.requested=false;
+    batch.resources.clear();batch.resource_set.clear();batch.draws=0;batch.clears=0;batch.input_bytes=0;batch.requested=false;
     batch.owners.clear();batch.owner_set.clear();batch.constant_cache.clear();batch.cmd_state.valid=false;batch.flushing=false;
     set_title_gpu_batch_drain(nullptr,nullptr);
 }
@@ -5539,8 +5539,37 @@ void inherit_unset_bindings(Context& to,const Context& from) {
     }
     if(unset(&to.index_buffer)){take(to.index_buffer,from.index_buffer,buffer_release);to.index_format=from.index_format;to.index_offset=from.index_offset;}
 }
+std::atomic<UINT64> batched_color_clears{0};
+// Reference 140581750 opcode 0x1d records a clear in stream order. A target
+// already open for writing has its ownership, state and retirement covered
+// by that batch. Recording the clear changes no bindings or logical depth.
+bool clear_open_target(Context* self,BufferView* view,const FLOAT* color) {
+    auto* batch=self->draw_batch.get();
+    if(!batch || !batch->draws || batch->clears>=64 || batch->flushing || batch->requested.load() ||
+        !view || view->device!=self->device || !view->resource || view->resource->vtable!=texture_vtable().data() ||
+        view->view_type!=0 || !view->heap || self->device->suspended)return false;
+    auto* texture=static_cast<Texture*>(view->resource);
+    const auto open=batch->open_textures.find(&texture->gpu);
+    if(open==batch->open_textures.end() || open->second.state!=D3D12_RESOURCE_STATE_RENDER_TARGET ||
+        open->second.first_mip || texture->volume || texture->desc.standard.MipLevels!=1 || texture->desc.standard.ArraySize!=1)return false;
+    OperationTiming timing(frame_timing() ? &self->device->timing.clear:nullptr);
+    self->command_list->ClearRenderTargetView(view->host,color,0,nullptr);
+    ++batch->clears;
+    batched_color_clears.fetch_add(1,std::memory_order_relaxed);
+    return true;
+}
 HRESULT clear_view(Context* self,BufferView* view,const FLOAT* color,FLOAT depth,UINT clear_flags=D3D11_CLEAR_DEPTH,UINT8 stencil=0) {
-    if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return clear_view(self,view,color,depth,clear_flags,stencil);},false,GraphicsWait::clear);
+    if(!self->deferred && !graphics_worker(self->device)) {
+        const bool try_batch=color && self->device->legacy && !graphics_diagnostics.load() &&
+            !graphics_capture_requested.load(std::memory_order_relaxed) && !graphics_frame_capture_requested.load(std::memory_order_relaxed);
+        return graphics_call(self->device,[=] {
+            if(try_batch) {
+                if(clear_open_target(self,view,color))return S_OK;
+                drain_title_gpu_batch();
+            }
+            return clear_view(self,view,color,depth,clear_flags,stencil);
+        },try_batch,GraphicsWait::clear);
+    }
     std::unique_lock submission(self->device->list_execution,std::defer_lock);
     if(!self->deferred)submission.lock();
     if(!self->deferred)retire_graphics_submissions(self->device,true,graphics_submission_depth-1);
@@ -9520,6 +9549,7 @@ UINT64 graphics_dma_drain_signals(void* context) {
     return dma->engine->drained;
 }
 UINT64 graphics_queued_ia_uploads() {return queued_ia_uploads.load(std::memory_order_relaxed);}
+UINT64 graphics_batched_color_clears() {return batched_color_clears.load(std::memory_order_relaxed);}
 UINT64 graphics_queued_draw_reuses() {return queued_draw_reuses.load(std::memory_order_relaxed);}
 UINT64 graphics_queued_snapshot_recycles() {return queued_snapshot_recycles.load(std::memory_order_relaxed);}
 UINT64 graphics_queued_placement_inputs() {return queued_placement_inputs.load(std::memory_order_relaxed);}

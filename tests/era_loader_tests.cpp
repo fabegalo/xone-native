@@ -3335,6 +3335,7 @@ int main(int argc, char** argv) {
                                             // separately, including a real XG readback and every output pixel.
                                             if(workload_list) {
                                                 using Clock=std::chrono::steady_clock;
+                                                const auto initial_clears=graphics_batched_color_clears();
                                                 for(UINT pass=0;pass<7;++pass) {
                                                     const FLOAT bg[]{pass%2 ? .25f:.75f,0,0,1};
                                                     const auto start=Clock::now();
@@ -3355,6 +3356,9 @@ int main(int argc, char** argv) {
                                                         pass,std::chrono::duration<double,std::milli>(posted-start).count(),
                                                         std::chrono::duration<double,std::milli>(completed-start).count(),UINT(exact));
                                                 }
+                                                const auto shared_clears=graphics_batched_color_clears()-initial_clears;
+                                                check(shared_clears>0,"eligible clears reuse the open writer batch");
+                                                std::fprintf(stderr,"draw-workload batched=%llu\n",shared_clears);
                                                 reinterpret_cast<Count>(vt(workload_list)[2])(workload_list);
                                             }
                                             for(const FLOAT amount:{.25f,.75f,.375f}) {

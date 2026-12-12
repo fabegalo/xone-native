@@ -9260,18 +9260,36 @@ struct XgTextureContext {
 // Pure address metadata: the pinned XG revision and complete creator descriptor
 // determine the mapping. No texture bytes, GPU objects or ownership survive here.
 using XgOffsetsKey=std::tuple<bool,std::array<UINT,15>,UINT,SIZE_T>;
-struct XgOffsetsEntry { std::vector<UINT32> values; UINT64 used=0; };
+struct XgOffsetsEntry { std::vector<UINT32> values; UINT64 used=0; bool single_output=false; };
 std::mutex xg_offsets_cache_mutex;
 std::map<XgOffsetsKey,XgOffsetsEntry> xg_offsets_cache;
 SIZE_T xg_offsets_cache_bytes=0;
 UINT64 xg_offsets_cache_clock=0;
-bool restore_xg_offsets(XgTextureContext& context,UINT subresource) try {
+constexpr SIZE_T xg_offsets_budget=64u*1024*1024;
+// Transient render targets can retire after their only copy. A repeat is
+// just a hint to run the original verification, never a source of addresses.
+bool repeated_xg_output(const XgTextureContext& context,UINT subresource) {
+    if(context.samples!=1 || context.htile.bytes)return false;
+    std::lock_guard lock(xg_offsets_cache_mutex);
+    static std::array<XgOffsetsKey,64> recent{};
+    static SIZE_T next=0;
+    const XgOffsetsKey key{context.modern,context.descriptor,subresource,context.bytes};
+    if(std::find(recent.begin(),recent.end(),key)!=recent.end())return true;
+    recent[next]=key;
+    next=(next+1)%recent.size();
+    return false;
+}
+bool restore_xg_offsets(XgTextureContext& context,UINT subresource,bool for_transfer=false) try {
     if(context.volume || context.samples!=1 || context.block!=1 || context.htile.bytes)return false;
     std::vector<UINT32> values;
     {
         std::lock_guard lock(xg_offsets_cache_mutex);
         auto found=xg_offsets_cache.find({context.modern,context.descriptor,subresource,context.bytes});
         if(found==xg_offsets_cache.end())return false;
+        // A repeated descriptor with just one output per lifetime benefits
+        // from verified CPU scatter. Defer allocating a GPU transfer until
+        // this particular context actually uses its offsets.
+        if(for_transfer && found->second.single_output)return false;
         values=found->second.values;
         found->second.used=++xg_offsets_cache_clock;
     }
@@ -9285,8 +9303,8 @@ bool restore_xg_offsets(XgTextureContext& context,UINT subresource) try {
     }
     return true;
 } catch(const std::bad_alloc&) { return false; }
-void remember_xg_offsets(const XgTextureContext& context,UINT subresource) try {
-    constexpr SIZE_T budget=64u*1024*1024;
+void remember_xg_offsets(const XgTextureContext& context,UINT subresource,bool single_output) try {
+    constexpr SIZE_T budget=xg_offsets_budget;
     if(context.volume || context.samples!=1 || context.block!=1 || context.htile.bytes)return;
     const auto& values=context.offsets[subresource];
     const SIZE_T bytes=values.size()*sizeof(UINT32);
@@ -9294,7 +9312,7 @@ void remember_xg_offsets(const XgTextureContext& context,UINT subresource) try {
     const XgOffsetsKey key{context.modern,context.descriptor,subresource,context.bytes};
     std::lock_guard lock(xg_offsets_cache_mutex);
     if(xg_offsets_cache.contains(key))return;
-    XgOffsetsEntry entry{values,++xg_offsets_cache_clock};
+    XgOffsetsEntry entry{values,++xg_offsets_cache_clock,single_output};
     while(!xg_offsets_cache.empty() && (xg_offsets_cache_bytes+bytes>budget || xg_offsets_cache.size()>=4096)) {
         auto oldest=std::min_element(xg_offsets_cache.begin(),xg_offsets_cache.end(),
             [](const auto& a,const auto& b){return a.second.used<b.second.used;});
@@ -9609,7 +9627,9 @@ HRESULT copy_xg_texture(void* opaque, bool into_tiled, void* linear, void* tiled
             }
             auto& state = context->offsets_state[subresource];
             if(state<2)restore_xg_offsets(*context,subresource);
-            if (state == 1) {
+            const bool single_output=!state && into_tiled && context->bytes<=xg_offsets_budget &&
+                UINT64(width)*height<=xg_offsets_budget/sizeof(UINT32) && repeated_xg_output(*context,subresource);
+            if (state == 1 || single_output) {
                 // Second use: derive offsets, then prove them against the original copy.
                 using Address = UINT64 (*)(void*, UINT, UINT, UINT64, UINT, UINT, UINT);
                 const auto address = reinterpret_cast<Address>(functions[context->modern ? 6 : 4]);
@@ -9632,7 +9652,7 @@ HRESULT copy_xg_texture(void* opaque, bool into_tiled, void* linear, void* tiled
                 }
                 if (valid) context->offsets[subresource] = std::move(offsets);
                 state = valid ? 2 : 3;
-                if(valid)remember_xg_offsets(*context,subresource);
+                if(valid)remember_xg_offsets(*context,subresource,single_output);
                 if (!valid && graphics_diagnostics.load())
                     std::fprintf(stderr, "xone-era: XG offset table refused for subresource %u; using original copy\n", subresource);
             } else if (state == 0) state = 1;
@@ -9713,7 +9733,7 @@ HRESULT verified_xg_offsets(void* opaque,const UINT32** values,std::size_t* coun
     if(!context || context->volume || context->block!=1 || (context->bytes_per_block!=1 && context->bytes_per_block!=4) || context->samples!=1 ||
         context->mips!=1 || context->arrays!=1 || context->htile.bytes)return S_FALSE;
     std::lock_guard lock(context->offsets_mutex);
-    if(context->offsets_state.empty() || context->offsets_state[0]<2)restore_xg_offsets(*context,0);
+    if(context->offsets_state.empty() || context->offsets_state[0]<2)restore_xg_offsets(*context,0,true);
     if(context->offsets_state.empty() || context->offsets_state[0]!=2)return S_FALSE;
     *values=context->offsets[0].data();*count=context->offsets[0].size();return S_OK;
 }

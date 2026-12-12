@@ -1991,6 +1991,24 @@ int main(int argc, char** argv) {
             if(FAILED(create_xg_texture_layout(width,height,1,1,DXGI_FORMAT_R10G10B10A2_UNORM,UINT_MAX,different,binds)))return false;
             check(different.offsets(different.context.get(),&offsets,&count)==S_FALSE,
                 "equal byte counts with different formats do not share verified addresses");
+            // One output per lifetime never reaches a second copy on the same context.
+            const auto format=DXGI_FORMAT_R10G10B10A2_UNORM;
+            std::vector<BYTE> original(different.bytes,0xc3),recreated(original);
+            if(FAILED(different.copy(different.context.get(),true,pixels.data(),original.data(),0,pitch,UINT(pixels.size()),nullptr)))return false;
+            check(different.offsets(different.context.get(),&offsets,&count)==S_FALSE,
+                "the first transient output still uses the original XG copy");
+            different.context.reset();
+            for(int pass=0;pass<2;++pass) {
+                TitleTextureLayout output;
+                if(FAILED(create_xg_texture_layout(width,height,1,1,format,UINT_MAX,output,binds)) || output.bytes!=original.size())return false;
+                check(output.offsets(output.context.get(),&offsets,&count)==S_FALSE,
+                    "one output per lifetime defers native transfer allocation on fresh contexts");
+                std::fill(recreated.begin(),recreated.end(),0xc3);
+                if(FAILED(output.copy(output.context.get(),true,pixels.data(),recreated.data(),0,pitch,UINT(pixels.size()),nullptr)))return false;
+                check(recreated==original,"repeated transient output matches the original XG bytes and padding");
+                check(output.offsets(output.context.get(),&offsets,&count)==S_OK && count==width*height,
+                    "repeated single-use outputs verify their mapping across distinct contexts");
+            }
             return true;
         };
         check(recreated_layout(),"immutable XG mapping reuse preserves fresh pixels after the original context is destroyed");

@@ -3077,8 +3077,8 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             // Dropping an unrelated virtual view of the ESRAM prefix must not publish
             // a mixed image or invalidate its DDR tail.
             auto* mixed_base=pool_memory+3*65536-64;
-            auto* transient=static_cast<BYTE*>(virtual_allocate(nullptr,65536,0x30002000,PAGE_READWRITE));
-            if(!transient || map_title_esram(1,transient,1,&remapped_page)!=S_OK)return 1;
+            auto* transient=static_cast<BYTE*>(virtual_allocate(nullptr,3*65536,0x30002000,PAGE_READWRITE));
+            if(!transient || map_title_esram(1,transient+2*65536,1,&remapped_page)!=S_OK){std::fprintf(stderr,"mixed ESRAM step failed at %d error=%lu\n",__LINE__,GetLastError());return 1;}
             auto mixed_layout=tracked;auto mixed_context=std::make_shared<LinearTextureFixture>();
             mixed_layout.context=mixed_context;
             TitleGpuResource mixed_image;
@@ -3089,13 +3089,17 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
                 MEMORY_BASIC_INFORMATION info{};
                 return VirtualQuery(address,&info,sizeof info) && info.Protect==PAGE_NOACCESS;
             };
-            check(sealed(transient+65535) && sealed(mixed_base+64),"mixed texture seals its external ESRAM alias and DDR tail");
-            if(!virtual_free(transient,65536,MEM_DECOMMIT))return 1;
+            const UINT repeats[]{remapped_page,remapped_page};
+            if(map_title_esram(1,transient,2,repeats)!=S_OK){std::fprintf(stderr,"mixed ESRAM step failed at %d error=%lu\n",__LINE__,GetLastError());return 1;}
+            check(sealed(transient+65535) && sealed(transient+2*65536-1) && sealed(transient+3*65536-1) && sealed(mixed_base+64),
+                "mixed texture seals repeated ESRAM aliases inserted before an existing view and the DDR tail");
+            if(!virtual_free(transient,65536,MEM_DECOMMIT)){std::fprintf(stderr,"mixed ESRAM step failed at %d error=%lu\n",__LINE__,GetLastError());return 1;}
             check(!mixed_context->publications && sealed(pool_alias+65535) && sealed(mixed_base+64),
                 "decommitting an external ESRAM alias preserves the unpublished mixed texture");
-            if(map_title_esram(1,transient,1,&remapped_page)!=S_OK)return 1;
-            check(sealed(transient+65535),"a replacement virtual view inherits pending physical protection");
-            if(!virtual_free(transient,0,MEM_RELEASE))return 1;
+            if(map_title_esram(1,transient,1,&remapped_page)!=S_OK){std::fprintf(stderr,"mixed ESRAM step failed at %d error=%lu\n",__LINE__,GetLastError());return 1;}
+            check(sealed(transient+65535) && sealed(transient+2*65536-1) && sealed(transient+3*65536-1),
+                "a replacement virtual view inherits pending physical protection alongside its neighbours");
+            if(!virtual_free(transient,0,MEM_RELEASE)){std::fprintf(stderr,"mixed ESRAM step failed at %d error=%lu\n",__LINE__,GetLastError());return 1;}
             check(!mixed_context->publications && sealed(mixed_base),"releasing an alternate reservation preserves the pending image");
             if(!begin(mixed_image,true))return 1;
             from.pResource=mixed_image.resource;

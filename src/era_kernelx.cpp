@@ -1368,11 +1368,14 @@ HRESULT map_title_esram(UINT flags, void* address, UINT pages, const UINT* page_
                 if (!VirtualQuery(reinterpret_cast<void*>(change.address), &info, sizeof info) || info.State != MEM_RESERVE) {
                     failure = ERROR_INVALID_ADDRESS; break;
                 }
-                const auto start = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
-                if (change.address > start && !VirtualFree(info.BaseAddress, change.address - start, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+                // VirtualQuery describes the suffix starting at the requested page.
+                // Split the prefix at the actual start of this placeholder.
+                const auto start = reinterpret_cast<std::uintptr_t>(info.AllocationBase);
+                if(start<region->first || start>change.address){failure=ERROR_INVALID_ADDRESS;break;}
+                if (change.address > start && !VirtualFree(info.AllocationBase, change.address - start, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
                     failure = GetLastError(); break;
                 }
-                if (start + info.RegionSize - change.address > esram_page_bytes &&
+                if (reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize - change.address > esram_page_bytes &&
                     !VirtualFree(reinterpret_cast<void*>(change.address), esram_page_bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
                     failure = GetLastError(); break;
                 }

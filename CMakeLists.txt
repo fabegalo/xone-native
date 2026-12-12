@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(xone_native VERSION 0.1.0 LANGUAGES CXX)
+project(xone_native LANGUAGES CXX)
 
 option(XBOXONE_NATIVE_BUILD_TESTS "Build M0 regression tests" ON)
 

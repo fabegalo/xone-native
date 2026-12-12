@@ -507,7 +507,7 @@ struct alignas(64) Context : GraphicsObject {
     HRESULT recording_error = S_OK;
     bool replaying = false;
     bool immediate_snapshot = false;
-    struct CapturedConstant {D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};std::vector<ConstantWindow> windows;};
+    struct CapturedConstant {D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};ConstantWindow window;};
     std::map<std::pair<UINT,UINT>,CapturedConstant> captured_constants;
     std::vector<std::shared_ptr<QueuedBufferInput>> captured_buffer_inputs;
     std::unordered_map<BufferView*,UINT> captured_resident_mips;
@@ -4682,8 +4682,7 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
     } capture_input{self,stage,slot,out};
     if(const auto captured=self->captured_constants.find({stage,slot});captured!=self->captured_constants.end()) {
         out=captured->second.desc;
-        windows.insert(windows.end(),captured->second.windows.begin(),captured->second.windows.end());
-        if(captured->second.windows.empty())windows.push_back({nullptr,0});
+        windows.push_back(captured->second.window); // A zero-size marker also covers a range outside the buffer.
         return S_OK;
     }
     auto* buffer=self->constants[stage][slot];if(!buffer)return S_OK;
@@ -5648,7 +5647,8 @@ struct ReplaySubmission {
         set_title_gpu_batch_drain([](void* p){finish_draw_batch(static_cast<Context*>(p));},immediate);
     }
 };
-struct QueuedConstant {Context* context;Buffer* buffer;UINT stage,slot;};
+using ConstantImages=std::unordered_map<ConstantCacheKey,Context::CapturedConstant,ConstantCacheKeyHash>;
+struct QueuedConstant {Context* context;UINT stage,slot;Context::CapturedConstant* image;bool first;};
 struct QueuedBindings {Context* context;Microsoft::WRL::ComPtr<IUnknown>* indirect;};
 constexpr SIZE_T queued_graphics_packet_bytes=8u<<20;
 bool reserve_static_buffer_input(const Buffer& buffer) {
@@ -5675,7 +5675,7 @@ UINT vertex_input_slots(const Context* state) {
 }
 HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buffer* indirect,std::vector<TitleGpuQueuedAccess>& access,
                              std::vector<QueuedConstant>& constants,std::vector<Buffer*>& buffers,SIZE_T& bytes,
-                             std::unordered_set<ConstantCacheKey,ConstantCacheKeyHash>& constant_images) {
+                             ConstantImages& constant_images) {
     OperationTiming timing(frame_timing() ? &queued_prepare_ticks:nullptr);
     const auto synchronous=[](std::atomic<UINT64>& reason) {if(frame_timing())++reason;return S_FALSE;};
     const auto over_budget=[&](UINT cause) {if(frame_timing())++queued_budget_causes[cause];return synchronous(queued_budget_sync);};
@@ -5699,15 +5699,16 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
         constant_slots[3]=UINT16((1u<<count)-1);
     }
     for(UINT stage=0;stage<state->constants.size();++stage)for(UINT16 mask=constant_slots[stage];mask;mask&=mask-1)if(auto* buffer=state->constants[stage][std::countr_zero(mask)]) {
-        const auto range=state->constant_ranges[stage][std::countr_zero(mask)];
+        const UINT slot=std::countr_zero(mask);
+        const auto range=state->constant_ranges[stage][slot];
         const UINT64 first=UINT64(range.first)*16,width=buffer->desc.standard.ByteWidth;
         const UINT64 window=first>=width ? 0:(std::min)(width-first,range.count ? UINT64(range.count)*16:UINT64(65536));
-        // Charge the same unique images that capture_queued_constants actually stores.
-        if(window && constant_images.insert({buffer,first,window}).second)bytes+=(window+255)&~SIZE_T(255);
+        // Map elements stay at stable addresses across rehashes. Charge and populate each image once per packet.
+        const auto [image,inserted]=constant_images.try_emplace(ConstantCacheKey{buffer,first,window});
+        if(inserted)bytes+=(window+255)&~SIZE_T(255);
         if(bytes>queued_graphics_packet_bytes)return over_budget(1);
+        constants.push_back({state,stage,slot,&image->second,inserted});
     }
-    for(UINT stage=0;stage<state->constants.size();++stage)for(UINT slot=0;slot<state->constants[stage].size();++slot)if((constant_slots[stage]&(1u<<slot)) && state->constants[stage][slot])
-        constants.push_back({state,state->constants[stage][slot],stage,slot});
     const auto add=[&](TitleGpuResource* resource,bool write,UINT first_mip=0) {
         if(!resource)return;
         for(auto& entry:access)if(entry.resource==resource) {entry.write|=write;entry.first_mip=(std::min)(entry.first_mip,first_mip);return;}
@@ -5912,19 +5913,15 @@ HRESULT capture_queued_constants(std::span<const QueuedConstant> constants) {
     OperationTiming timing(frame_timing() ? &queued_constant_ticks:nullptr);
     // A prepared packet has no intervening constant writes. Share equal windows inside it,
     // while a later ExecuteCommandList always takes a fresh snapshot of its current input.
-    std::unordered_map<ConstantCacheKey,Context::CapturedConstant,ConstantCacheKeyHash> snapshots;
+    std::vector<ConstantWindow> windows;
     for(const auto& entry:constants) {
-        const auto range=entry.context->constant_ranges[entry.stage][entry.slot];
-        const UINT64 first=UINT64(range.first)*16,width=entry.buffer->desc.standard.ByteWidth;
-        const UINT64 bytes=first>=width ? 0:(std::min)(width-first,range.count ? UINT64(range.count)*16:UINT64(65536));
-        const ConstantCacheKey key{entry.buffer,first,bytes};
-        if(const auto found=snapshots.find(key);found!=snapshots.end()) {
-            entry.context->captured_constants.emplace(std::pair{entry.stage,entry.slot},found->second);continue;
+        if(entry.first) {
+            windows.clear();
+            const auto hr=constant_view(entry.context,entry.stage,entry.slot,entry.image->desc,windows);if(FAILED(hr))return hr;
+            if(windows.size()>1)return E_UNEXPECTED;
+            if(!windows.empty())entry.image->window=std::move(windows.front());
         }
-        Context::CapturedConstant captured;
-        const auto hr=constant_view(entry.context,entry.stage,entry.slot,captured.desc,captured.windows);if(FAILED(hr))return hr;
-        snapshots.emplace(key,captured);
-        entry.context->captured_constants.emplace(std::pair{entry.stage,entry.slot},std::move(captured));
+        entry.context->captured_constants.emplace(std::pair{entry.stage,entry.slot},*entry.image);
     }
     return S_OK;
 }
@@ -5992,7 +5989,7 @@ template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run r
         if(!stream) {graphics_call(self->device,[] {});stream=self->device->published_call_stream.load(std::memory_order_acquire);}
         if(!stream || !self->device->legacy)return graphics_call(self->device,std::move(operation),preserve_batch);
         std::vector<TitleGpuQueuedAccess> access;std::vector<QueuedConstant> constants;std::vector<Buffer*> buffers;
-        std::unordered_set<ConstantCacheKey,ConstantCacheKeyHash> constant_images;
+        ConstantImages constant_images;
         SIZE_T bytes=sizeof(Context);
         const auto prepared=prepare_queued_state(state.get(),preserve_batch,indexed,indirect,access,constants,buffers,bytes,constant_images);
         if(prepared==S_FALSE) {if(measure){++graphics_guarded_sync;++queued_prepare_sync;}return graphics_call(self->device,std::move(operation),preserve_batch);}
@@ -7861,7 +7858,7 @@ HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr
         auto prepared=std::make_shared<CommandList>();prepared->device=self->device;prepared->context_flags=list->context_flags;prepared->queued_snapshot=true;
         prepared->references.emplace_back(reinterpret_cast<IUnknown*>(list));
         std::vector<TitleGpuQueuedAccess> access;std::vector<QueuedConstant> constants;std::vector<Buffer*> buffers;
-        std::unordered_set<ConstantCacheKey,ConstantCacheKeyHash> constant_images;
+        ConstantImages constant_images;
         std::vector<QueuedBindings> bindings;SIZE_T bytes=0;
         const auto version=[&](Buffer*& slot) {
             const auto found=versions->find(slot);if(found==versions->end())return;
@@ -7875,8 +7872,10 @@ HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr
             command->indirect_buffer=original->indirect_buffer;command->indirect_offset=original->indirect_offset;
             command->state=capture_draw_state(original->state.get());auto* state=command->state.get();
             resolve_command_bindings(*state,*inherited);
-            for(auto& stage:state->constants)for(auto& slot:stage)version(slot);
-            for(auto& slot:state->vertex_buffers)version(slot);version(state->index_buffer);
+            if(!versions->empty()) {
+                for(auto& stage:state->constants)for(auto& slot:stage)version(slot);
+                for(auto& slot:state->vertex_buffers)version(slot);version(state->index_buffer);
+            }
             const bool draw=command->kind!=RecordedCommand::dispatch;
             if(draw && FAILED(refresh_graphics_bindings(state)))return S_FALSE;
             if(!draw && FAILED(refresh_compute_shader(state)))return S_FALSE;
@@ -7893,7 +7892,7 @@ HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr
         }
         // A later draw may read a constant image written earlier inside this list. Such lists
         // must retain execution-time capture, rather than snapshot that dependency prematurely.
-        for(const auto& constant:constants)if(check_title_gpu_snapshot(constant.buffer->gpu,access,false)!=S_OK) {
+        for(const auto& image:constant_images)if(check_title_gpu_snapshot(image.first.buffer->gpu,access,false)!=S_OK) {
             if(started)++queued_prepare_sync;return S_FALSE;
         }
         const auto copied=capture_queued_constants(constants);if(FAILED(copied))return copied;

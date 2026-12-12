@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/assets/xone-native-banner.webp" alt="Arte conceitual do xone-native mostrando a transição de console para PC por camadas de compatibilidade; não é captura do sistema" width="100%" />
+  <img src="docs/assets/xone-native-banner.png" alt="Arte conceitual do xone-native mostrando a transição de console para PC por camadas de compatibilidade; não é captura do sistema" width="100%" />
 
   # xone-native
 

@@ -8210,14 +8210,26 @@ template<class F> void visit_renamable_bindings(Context& state,F&& apply) {
 }
 HRESULT capture_command_list(Context*,CommandList*,const std::shared_ptr<Context>&,const std::shared_ptr<CurrentVersions>&);
 HRESULT execute_command_list(Context* self,CommandList* list,const Context& inherited,const CurrentVersions& versions);
+// 1401ed080 / 1401ed0c0 record the same ordering point. A legacy list can
+// carry it between draws without snapshotting any extra guest bindings.
+bool recorded_gpu_barrier(const RecordedCommand& command) {
+    return command.kind==RecordedCommand::gpu_wait || command.kind==RecordedCommand::cache_flush ||
+        (command.kind==RecordedCommand::gpu_event && (command.count==0x407 || command.count==0x80000001u));
+}
 HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr<Context>& inherited,const std::shared_ptr<CurrentVersions>& versions) {
     if(!self->device->legacy || self->device->suspended)return S_FALSE;
     if(list->commands.size()>queued_graphics_packet_bytes/sizeof(Context)) {
         if(frame_timing()) {++graphics_large_lists;graphics_large_commands+=list->commands.size();}return S_FALSE;
     }
-    for(const auto& command:list->commands)if(command->kind!=RecordedCommand::draw && command->kind!=RecordedCommand::draw_indexed && command->kind!=RecordedCommand::dispatch) {
-        if(frame_timing())++graphics_complex_lists;return S_FALSE;
+    bool has_work=false;
+    for(const auto& command:list->commands) {
+        if(recorded_gpu_barrier(*command))continue;
+        if(command->kind!=RecordedCommand::draw && command->kind!=RecordedCommand::draw_indexed && command->kind!=RecordedCommand::dispatch) {
+            if(frame_timing())++graphics_complex_lists;return S_FALSE;
+        }
+        has_work=true;
     }
+    if(!has_work)return S_FALSE; // Standalone idle lists retain the immediate retirement path.
     const auto started=frame_timing() ? timing_tick():0;
     try {
         auto* stream=self->device->published_call_stream.load(std::memory_order_acquire);
@@ -8235,6 +8247,12 @@ HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr
             if(current)add_ref(current);if(slot)buffer_release(slot);slot=current;
         };
         for(const auto& original:list->commands) {
+            if(recorded_gpu_barrier(*original)) {
+                prepared->commands.push_back(original); // Immutable, no resources or inherited state.
+                bytes+=sizeof(RecordedCommand);
+                if(bytes>queued_graphics_packet_bytes)return S_FALSE;
+                continue;
+            }
             auto command=std::make_shared<RecordedCommand>();command->kind=original->kind;
             command->count=original->count;command->first=original->first;command->base=original->base;
             command->instances=original->instances;command->first_instance=original->first_instance;
@@ -8363,6 +8381,18 @@ HRESULT execute_command_list(Context* self,CommandList* list,const Context& inhe
     for(SIZE_T i=0;i<list->commands.size();++i) {
         auto& command=*list->commands[i];
         if(graphics_frame_capture_requested.load(std::memory_order_relaxed))capture_frame_operation(UINT(command.kind),i);
+        // Worker opcode 0x29 (140581750 -> 1401be030) orders UAV access on the
+        // GPU. No CPU visibility request occurs between two queued commands.
+        // At a closed list boundary ExecuteCommandLists already orders them.
+        if(list->queued_snapshot && recorded_gpu_barrier(command)) {
+            if(self->draw_batch->draws) {
+                D3D12_RESOURCE_BARRIER barrier{};
+                barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                barrier.UAV.pResource=nullptr;
+                self->command_list->ResourceBarrier(1,&barrier);
+            }
+            continue;
+        }
         if(command.kind!=RecordedCommand::draw && command.kind!=RecordedCommand::draw_indexed && command.kind!=RecordedCommand::execute_list){if(self->draw_batch && self->draw_batch->draws)++TMPFIN[8];finish_draw_batch(self);}
         HRESULT hr=E_OUTOFMEMORY;
         try {

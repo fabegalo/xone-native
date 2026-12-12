@@ -3704,10 +3704,13 @@ int main(int argc, char** argv) {
                                                     reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(producer)[43])(producer,rasters[last ? 0:i]);
                                                     std::memcpy(state+0x188,&shaders[last || (i&1) ? 2:1],sizeof(void*));
                                                     draw(producer,3,0);
+                                                    if(i==7)reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT)>(vt(producer)[153])(producer,0);
+                                                    if(i==15)reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT)>(vt(producer)[197])(producer,0x407);
+                                                    if(i==23)reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,void*,SIZE_T)>(vt(producer)[152])(producer,0x400000,nullptr,0);
                                                 }
                                                 ready=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**)>(vt(producer)[114])(producer,FALSE,&list)==S_OK && list;
                                             }
-                                            check(ready,"pipeline prefetch fixture records 33 draws over 32 distinct pipelines");
+                                            check(ready,"pipeline prefetch fixture records 33 draws and three GPU barriers over 32 distinct pipelines");
                                             for(UINT pass=0;ready && pass<2;++pass) {
                                                 const FLOAT black[]{0,0,0,0};
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,queued_view,black);

@@ -1109,7 +1109,22 @@ HRESULT STDMETHODCALLTYPE device_query(Device* self, REFIID riid, void** out) {
     }
     return query(self, riid, out, {iid_unknown, iid_graphics_unknown, iid_device, iid_device_x});
 }
-std::atomic<UINT64> graphics_calls{0},graphics_call_ticks{0},graphics_work_ticks{0},graphics_wait_ticks{0};
+std::atomic<UINT64> graphics_calls{0},graphics_call_ticks{0},graphics_work_ticks{0};
+enum class GraphicsWait {other,present,packet,list,clear,copy,update,map,barrier,event,fence,query,write,count};
+std::array<std::atomic<UINT64>,SIZE_T(GraphicsWait::count)> graphics_wait_ticks{};
+double log_graphics_waits() {
+    constexpr const char* names[]{"other","present","packet","list","clear","copy","update","map","barrier","event","fence","query","write"};
+    static_assert(std::size(names)==graphics_wait_ticks.size());
+    LONGLONG total=0;
+    std::fputs("xone-era: timing-stream-wait",stderr);
+    for(SIZE_T i=0;i<graphics_wait_ticks.size();++i) {
+        const auto ticks=LONGLONG(graphics_wait_ticks[i].exchange(0));
+        total+=ticks;
+        std::fprintf(stderr," %s=%.3f",names[i],timing_ms(ticks));
+    }
+    std::fputs(" ms\n",stderr);
+    return timing_ms(total);
+}
 std::atomic<UINT64> graphics_queued_calls{0},graphics_guarded_sync{0};
 std::atomic<UINT64> graphics_queued_lists{0},graphics_large_lists{0},graphics_complex_lists{0},graphics_large_commands{0};
 std::atomic<UINT64> queued_prepare_ticks{0},queued_constant_ticks{0},queued_buffer_ticks{0},queued_reserve_ticks{0};
@@ -1120,7 +1135,7 @@ std::array<std::atomic<UINT64>,SIZE_T(TitleGpuQueuedFallback::count)> queued_res
 std::atomic<UINT64> queued_budget_sync{0},queued_layout_sync{0},queued_alias_sync{0},queued_busy_sync{0};
 // Budget refusals by first cause: packet state, constant windows, then the first oversized buffer kind.
 std::array<std::atomic<UINT64>,6> queued_budget_causes{};
-template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_batch=false) -> std::invoke_result_t<F> {
+template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_batch=false,GraphicsWait reason=GraphicsWait::other) -> std::invoke_result_t<F> {
     using Result=std::invoke_result_t<F>;
     HRESULT failure=E_OUTOFMEMORY;
     try {
@@ -1147,7 +1162,7 @@ template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_
             return std::forward<F>(operation)();
         };
         if(!measure)return stream->invoke(call);
-        auto result=stream->submit(call);OperationTiming waiting(&graphics_wait_ticks);return result.get();
+        auto result=stream->submit(call);OperationTiming waiting(&graphics_wait_ticks[SIZE_T(reason)]);return result.get();
     } catch(const std::bad_alloc&) {
     } catch(const std::system_error& error) {
         std::fprintf(stderr,"xone-era: graphics worker failed: %s\n",error.what());failure=E_FAIL;
@@ -3972,7 +3987,7 @@ HRESULT transfer_present_image(DxgiObject* self,Texture* source,ID3D12Resource* 
 }
 
 HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESENT_PARAMETERS* input,bool legacy,UINT64 cookie=0) {
-    if(!graphics_worker(self->device))return graphics_call(self->device,[=] {return present_frame(self,interval,flags,input,legacy,cookie);});
+    if(!graphics_worker(self->device))return graphics_call(self->device,[=] {return present_frame(self,interval,flags,input,legacy,cookie);},false,GraphicsWait::present);
     std::lock_guard submission(self->device->list_execution);
     const auto present_started=frame_timing() ? timing_tick():0;
     if(self->device->suspended) return DXGI_ERROR_INVALID_CALL;
@@ -4022,9 +4037,10 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
             const auto& t=self->device->timing;
             log_memory_pressure(self->device);
             std::fprintf(stderr,"xone-era: timing-executor replay=%.3f batch=%.3f retirement=%.3f ms (inclusive)\n",timing_ms(t.replay),timing_ms(t.batch),timing_ms(t.retirement));
+            const auto wait_ms=log_graphics_waits();
             std::fprintf(stderr,"xone-era: timing-stream calls=%llu producer=%.3f worker=%.3f future_get=%.3f ms (inclusive) queued=%llu guarded_sync=%llu lists=%llu large=%llu complex=%llu large_commands=%llu\n",graphics_calls.exchange(0),
                 timing_ms(LONGLONG(graphics_call_ticks.exchange(0))),timing_ms(LONGLONG(graphics_work_ticks.exchange(0))),
-                timing_ms(LONGLONG(graphics_wait_ticks.exchange(0))),
+                wait_ms,
                 graphics_queued_calls.exchange(0),graphics_guarded_sync.exchange(0),graphics_queued_lists.exchange(0),
                 graphics_large_lists.exchange(0),graphics_complex_lists.exchange(0),graphics_large_commands.exchange(0));
             std::fprintf(stderr,"xone-era: timing-fast-bind packets=%llu aggregate_ms=%.3f\n",fast_binding_calls.exchange(0),timing_ms(LONGLONG(fast_binding_ticks.exchange(0))));
@@ -5173,7 +5189,7 @@ void inherit_unset_bindings(Context& to,const Context& from) {
     if(unset(&to.index_buffer)){take(to.index_buffer,from.index_buffer,buffer_release);to.index_format=from.index_format;to.index_offset=from.index_offset;}
 }
 HRESULT clear_view(Context* self,BufferView* view,const FLOAT* color,FLOAT depth,UINT clear_flags=D3D11_CLEAR_DEPTH,UINT8 stencil=0) {
-    if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return clear_view(self,view,color,depth,clear_flags,stencil);});
+    if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return clear_view(self,view,color,depth,clear_flags,stencil);},false,GraphicsWait::clear);
     std::unique_lock submission(self->device->list_execution,std::defer_lock);
     if(!self->deferred)submission.lock();
     if(!self->deferred)retire_graphics_submissions(self->device,true,graphics_submission_depth-1);
@@ -5431,7 +5447,7 @@ void STDMETHODCALLTYPE context_clear_rtv(Context* self,BufferView* view,const FL
     if(FAILED(hr)) { std::fprintf(stderr,"xone-era: render-target clear failed 0x%08lX\n",hr); default_trap("ID3D11DeviceContextX",self->device->legacy ? 50 : 51); }
 }
 HRESULT clear_uav(Context* self,BufferView* view,const std::array<UINT,4>* input_values,bool float_clear=false) {
-    if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return clear_uav(self,view,input_values,float_clear);});
+    if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return clear_uav(self,view,input_values,float_clear);},false,GraphicsWait::clear);
     if(!view) return S_OK; // 11295 180033120 returns before reading a null view.
     if(view->vtable!=uav_vtable().data() || view->device!=self->device || !view->heap || !view->resource || view->view_type!=3) return E_INVALIDARG;
     if(!input_values)return S_OK; // Reference 14055d7b0/14055d870 validates the view, then ignores null values.
@@ -6020,17 +6036,17 @@ template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run r
         }
         auto* stream=self->device->published_call_stream.load(std::memory_order_acquire);
         if(!stream) {graphics_call(self->device,[] {});stream=self->device->published_call_stream.load(std::memory_order_acquire);}
-        if(!stream || !self->device->legacy)return graphics_call(self->device,std::move(operation),preserve_batch);
+        if(!stream || !self->device->legacy)return graphics_call(self->device,std::move(operation),preserve_batch,GraphicsWait::packet);
         std::vector<TitleGpuQueuedAccess> access;std::vector<QueuedConstant> constants;std::vector<Buffer*> buffers;
         ConstantImages constant_images;
         SIZE_T bytes=sizeof(Context);
         const auto prepared=prepare_queued_state(state.get(),preserve_batch,indexed,indirect,access,constants,buffers,bytes,constant_images);
-        if(prepared==S_FALSE) {if(measure){++graphics_guarded_sync;++queued_prepare_sync;}return graphics_call(self->device,std::move(operation),preserve_batch);}
+        if(prepared==S_FALSE) {if(measure){++graphics_guarded_sync;++queued_prepare_sync;}return graphics_call(self->device,std::move(operation),preserve_batch,GraphicsWait::packet);}
         if(FAILED(prepared))return prepared;
         const auto captured=capture_queued_constants(constants);if(FAILED(captured))return captured;
         const QueuedBindings bindings[]{ {state.get(),indirect_owner.get()} };
         const auto copied=capture_queued_buffers(buffers,bindings,access);
-        if(copied==S_FALSE) {if(measure){++graphics_guarded_sync;++queued_buffer_sync;}return graphics_call(self->device,std::move(operation),preserve_batch);}
+        if(copied==S_FALSE) {if(measure){++graphics_guarded_sync;++queued_buffer_sync;}return graphics_call(self->device,std::move(operation),preserve_batch,GraphicsWait::packet);}
         if(FAILED(copied))return copied;
         std::shared_ptr<void> reservation;
         const auto reserved=[&] {
@@ -6040,7 +6056,7 @@ template<class Run> HRESULT queue_immediate(Context* self,Buffer* indirect,Run r
             if(measure && result==S_FALSE)++queued_reserve_fallbacks[SIZE_T(reason)];
             return result;
         }();
-        if(reserved==S_FALSE) {if(measure){++graphics_guarded_sync;++queued_reserve_sync;}return graphics_call(self->device,std::move(operation),preserve_batch);}
+        if(reserved==S_FALSE) {if(measure){++graphics_guarded_sync;++queued_reserve_sync;}return graphics_call(self->device,std::move(operation),preserve_batch,GraphicsWait::packet);}
         if(FAILED(reserved))return reserved;
         post_queued_graphics(stream,std::move(operation),std::move(reservation),preserve_batch,started,bytes);
         return S_OK;
@@ -6220,7 +6236,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     if(!self->deferred && !graphics_worker(self->device)) {
         const auto refreshed=refresh_graphics_bindings(self);if(FAILED(refreshed))return refreshed;
         if((!indirect && (!count || !instances)) || !self->viewport_count)
-            return graphics_call(self->device,[=] {return execute_draw(self,count,first,base,indexed,instances,first_instance,indirect,argument_offset);},true);
+            return graphics_call(self->device,[=] {return execute_draw(self,count,first,base,indexed,instances,first_instance,indirect,argument_offset);},true,GraphicsWait::packet);
         return queue_immediate(self,indirect,ImmediateDraw{count,first,base,indexed,instances,first_instance,argument_offset},true,indexed);
     }
     if(self->device->legacy && !self->deferred && !self->replaying) {
@@ -7375,7 +7391,7 @@ HRESULT execute_query_end(Context* self,Query* query);
 HRESULT execute_update(const RecordedCommand& command) {
     auto* resource=reinterpret_cast<GraphicsObject*>(command.update_resource.Get());
     auto* device=resource->vtable==buffer_vtable().data() ? static_cast<Buffer*>(resource)->device : static_cast<Texture*>(resource)->device;
-    if(!graphics_worker(device))return graphics_call(device,[&] {return execute_update(command);});
+    if(!graphics_worker(device))return graphics_call(device,[&] {return execute_update(command);},false,GraphicsWait::update);
     if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && !inside_graphics_capture) {
         auto saved=std::make_shared<RecordedCommand>();saved->kind=RecordedCommand::update;saved->update_resource=command.update_resource;
         saved->update_subresource=command.update_subresource;saved->update_offset=command.update_offset;
@@ -7498,7 +7514,7 @@ HRESULT submit_transfer_list(Context* self,HANDLE completed,UINT slot) {
     return hr;
 }
 HRESULT copy_resource(Context* self,GraphicsObject* destination,GraphicsObject* source,const ResourceCopyRegion* region=nullptr) {
-    if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return copy_resource(self,destination,source,region);});
+    if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return copy_resource(self,destination,source,region);},false,GraphicsWait::copy);
     std::unique_lock submission(self->device->list_execution,std::defer_lock);
     if(!self->deferred)submission.lock();
     OperationTiming timing(frame_timing() && !self->deferred ? &self->device->timing.copy:nullptr);
@@ -7661,7 +7677,7 @@ HRESULT copy_resource(Context* self,GraphicsObject* destination,GraphicsObject* 
     return hr;
 }
 HRESULT resolve_resource(Context* self,Texture* destination,UINT destination_subresource,Texture* source,UINT source_subresource,DXGI_FORMAT format) {
-    if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return resolve_resource(self,destination,destination_subresource,source,source_subresource,format);});
+    if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return resolve_resource(self,destination,destination_subresource,source,source_subresource,format);},false,GraphicsWait::copy);
     std::unique_lock submission(self->device->list_execution,std::defer_lock);
     if(!self->deferred)submission.lock();
     if(!self->deferred && self->device->suspended)return DXGI_ERROR_INVALID_CALL;
@@ -7793,7 +7809,7 @@ void STDMETHODCALLTYPE context_copy_region(Context* self,GraphicsObject* destina
     }
 }
 HRESULT copy_structure_count(Context* self,Buffer* destination,UINT offset,BufferView* source) {
-    if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return copy_structure_count(self,destination,offset,source);});
+    if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return copy_structure_count(self,destination,offset,source);},false,GraphicsWait::copy);
     std::unique_lock submission(self->device->list_execution,std::defer_lock);
     if(!self->deferred)submission.lock();
     OperationTiming timing(frame_timing() && !self->deferred ? &self->device->timing.copy:nullptr);
@@ -7991,7 +8007,7 @@ void STDMETHODCALLTYPE context_execute_list(Context* self,CommandList* list,BOOL
             if(queued==S_FALSE) {
                 if(frame_timing() && self->device->legacy)++graphics_guarded_sync;
                 add_ref(list);
-                graphics_call(self->device,[self,list,inherited,versions] {execute_command_list(self,list,*inherited,*versions);command_list_release(list);},self->device->legacy);
+                graphics_call(self->device,[self,list,inherited,versions] {execute_command_list(self,list,*inherited,*versions);command_list_release(list);},self->device->legacy,GraphicsWait::list);
             }
         }
         finish_command_list_state(self,list);
@@ -8105,7 +8121,7 @@ HRESULT execute_command_list(Context* self,CommandList* list,const Context& inhe
     return S_OK;
 }
 void STDMETHODCALLTYPE context_flush(Context* self) {
-    if(!self->deferred && !graphics_worker(self->device)) {graphics_call(self->device,[=] {context_flush(self);});return;}
+    if(!self->deferred && !graphics_worker(self->device)) {graphics_call(self->device,[=] {context_flush(self);},false,GraphicsWait::barrier);return;}
     if(self->deferred)return; // Original deferred slot 111, 180001810, is RET.
     std::lock_guard submission(self->device->list_execution);
     if(self->device->suspended) { (void)trap_slot<kind_context,111>(self); return; }
@@ -8116,7 +8132,7 @@ void STDMETHODCALLTYPE context_flush(Context* self) {
     if(FAILED(hr)) default_trap("graphics flush submission",111);
 }
 HRESULT submit_global_gpu_barrier(Context* self,bool idle) {
-    if(!graphics_worker(self->device))return graphics_call(self->device,[=] {return submit_global_gpu_barrier(self,idle);});
+    if(!graphics_worker(self->device))return graphics_call(self->device,[=] {return submit_global_gpu_barrier(self,idle);},false,GraphicsWait::barrier);
     if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && graphics_worker(self->device) && !self->deferred)capture_frame_unrepresented(self->device,"submit_global_gpu_barrier");
     std::lock_guard submission(self->device->list_execution);
     if(self->device->suspended) return DXGI_ERROR_INVALID_CALL;
@@ -8157,7 +8173,7 @@ HRESULT STDMETHODCALLTYPE context_resume(Context* self) {
     return hr;
 }
 HRESULT execute_gpu_event(Context* self,UINT event) {
-    if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_gpu_event(self,event);});
+    if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_gpu_event(self,event);},false,GraphicsWait::event);
     // 11295 180017100: CS_PARTIAL_FLUSH EVENT_WRITE / PFP_SYNC_ME, not CPU sleeps.
     if(event!=0x407 && event!=0x80000001u) return DXGI_ERROR_UNSUPPORTED;
     if(self->deferred) {
@@ -8172,7 +8188,7 @@ HRESULT execute_gpu_event(Context* self,UINT event) {
     return submit_global_gpu_barrier(self);
 }
 HRESULT execute_gpu_wait(Context* self,UINT flags) {
-    if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_gpu_wait(self,flags);});
+    if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_gpu_wait(self,flags);},false,GraphicsWait::barrier);
     // Reference 1401ffbf0/1401ed0c0 validates the same zero-flags contract before queueing or recording.
     if(flags) return DXGI_ERROR_UNSUPPORTED;
     // 11295 slot 153 -> 1800071d0: emit the current engine fence and WAIT_REG_MEM.
@@ -8197,7 +8213,7 @@ void STDMETHODCALLTYPE context_gpu_wait(Context* self,UINT flags) {
     if(FAILED(hr)) {std::fprintf(stderr,"xone-era: GPU wait flags=0x%X failed 0x%08lX\n",flags,hr);(void)trap_slot<kind_context,153>(self,flags);}
 }
 HRESULT execute_insert_fence(Context* self,UINT flags,UINT64& token) {
-    if(!graphics_worker(self->device))return graphics_call(self->device,[&] {return execute_insert_fence(self,flags,token);});
+    if(!graphics_worker(self->device))return graphics_call(self->device,[&] {return execute_insert_fence(self,flags,token);},false,GraphicsWait::fence);
     // 11295 slot 154 180015600 returns a fence for the work recorded so far; bit 0 only defers the kickoff.
     if((flags&~1u) || self->deferred) return DXGI_ERROR_UNSUPPORTED;
     std::lock_guard submission(self->device->list_execution);
@@ -8231,7 +8247,7 @@ UINT64 STDMETHODCALLTYPE context_insert_fence(Context* self,UINT flags) {
     return token;
 }
 HRESULT execute_wait_fence(Context* self,UINT64 token) {
-    if(!graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_wait_fence(self,token);});
+    if(!graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_wait_fence(self,token);},false,GraphicsWait::fence);
     if(self->deferred) return DXGI_ERROR_UNSUPPORTED;
     if(!token) return S_OK;
     UINT64 value=0;const auto engine=dma_fence_engine(self->device,token,value);
@@ -8303,7 +8319,7 @@ HRESULT execute_query_end(Context* self,Query* query) {
         command->update_resource=reinterpret_cast<IUnknown*>(query);
         self->recording.push_back(std::move(command));return S_OK;
     }
-    if(!graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_query_end(self,query);});
+    if(!graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_query_end(self,query);},false,GraphicsWait::query);
     std::lock_guard submission(self->device->list_execution);
     if(self->device->suspended) return DXGI_ERROR_INVALID_CALL;
     HRESULT hr=S_OK;
@@ -8408,7 +8424,7 @@ HRESULT execute_write_value(Context* self,void* destination,UINT value,std::shar
         const auto captured=capture_frame_immediate(self,command,[=]{return execute_write_value(self,destination,value,command->destination_owner);},false);
         if(captured!=S_FALSE)return captured;
     }
-    if(!graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_write_value(self,destination,value,owner);});
+    if(!graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_write_value(self,destination,value,owner);},false,GraphicsWait::write);
     finish_draw_batch(self);
     std::lock_guard submission(self->device->list_execution);
     if(self->device->suspended) return DXGI_ERROR_INVALID_CALL;
@@ -8519,7 +8535,7 @@ HRESULT map_buffer(Context* self, Buffer* resource, UINT subresource,
             if(!current) return DXGI_ERROR_INVALID_CALL;
             version=current;
             // Queued draws may still read this version; their ranges stay valid, but the CPU gate needs them retired.
-            if(!self->deferred)graphics_call(self->device,[] {});
+            if(!self->deferred)graphics_call(self->device,[] {},false,GraphicsWait::map);
         } else {
             // 11295 18000ff10 renames WRITE_DISCARD per context, never overwriting immediate storage.
             void* buffer=nullptr;
@@ -8547,7 +8563,7 @@ HRESULT map_buffer(Context* self, Buffer* resource, UINT subresource,
         out->pData=address;out->RowPitch=out->DepthPitch=resource->desc.standard.ByteWidth;
         return S_OK;
     }
-    graphics_call(self->device,[] {}); // In-place storage: queued draws reading it retire first.
+    graphics_call(self->device,[] {},false,GraphicsWait::map); // In-place storage: queued draws reading it retire first.
     void* address = nullptr;
     const HRESULT hr = map_title_gpu_resource(resource->gpu, &address,true);
     if (hr == E_PENDING) {

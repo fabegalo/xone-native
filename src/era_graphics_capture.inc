@@ -1233,7 +1233,8 @@ HRESULT replay_immediate(Context* context,const RecordedCommand& command) {
     throw capture::Error("unrepresented immediate replay operation");
 }
 void reset_capture_counters() {
-    graphics_call_ticks=0;graphics_work_ticks=0;graphics_wait_ticks=0;queued_constant_ticks=0;queued_buffer_ticks=0;queued_reserve_ticks=0;graphics_guarded_sync=0;graphics_queued_calls=0;
+    for(auto& ticks:graphics_wait_ticks)ticks=0;
+    graphics_call_ticks=0;graphics_work_ticks=0;queued_constant_ticks=0;queued_buffer_ticks=0;queued_reserve_ticks=0;graphics_guarded_sync=0;graphics_queued_calls=0;
 }
 }
 
@@ -1284,7 +1285,9 @@ HRESULT replay_graphics_capture(const std::wstring& path,const std::wstring& sys
         } else context_execute_list(context,reinterpret_cast<CommandList*>(lists.front().Get()),0);
         graphics_call(device,[&]{finish_draw_batch(context);retire_graphics_submissions(device,true);capture_require(retire_value_writes(device),"retire replay labels");});
         CapturePass sample;sample.wall=timing_ms(timing_tick()-started);sample.producer=timing_ms(LONGLONG(graphics_call_ticks.load()));sample.worker=timing_ms(LONGLONG(graphics_work_ticks.load()));
-        sample.wait=timing_ms(LONGLONG(graphics_wait_ticks.load()));sample.constants=timing_ms(LONGLONG(queued_constant_ticks.load()));sample.buffers=timing_ms(LONGLONG(queued_buffer_ticks.load()));sample.reserve=timing_ms(LONGLONG(queued_reserve_ticks.load()));
+        LONGLONG wait_ticks=0;
+        for(const auto& ticks:graphics_wait_ticks)wait_ticks+=LONGLONG(ticks.load());
+        sample.wait=timing_ms(wait_ticks);sample.constants=timing_ms(LONGLONG(queued_constant_ticks.load()));sample.buffers=timing_ms(LONGLONG(queued_buffer_ticks.load()));sample.reserve=timing_ms(LONGLONG(queued_reserve_ticks.load()));
         sample.synchronous=graphics_guarded_sync.load();sample.queued=graphics_queued_calls.load();
         sample.gpu_span=gpu_span.finish();
         objects.verify_images();

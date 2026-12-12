@@ -512,7 +512,8 @@ struct alignas(64) Context : GraphicsObject {
     bool replaying = false;
     bool immediate_snapshot = false;
     struct CapturedConstant {D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};ConstantWindow window;};
-    std::map<std::pair<UINT,UINT>,CapturedConstant> captured_constants;
+    struct ConstantBinding {UINT stage,slot;CapturedConstant image;};
+    std::vector<ConstantBinding> captured_constants;
     std::vector<std::shared_ptr<QueuedBufferInput>> captured_buffer_inputs;
     std::unordered_map<BufferView*,UINT> captured_resident_mips;
     UINT64 captured_constant_copies=0,captured_recording_copies=0;
@@ -4727,9 +4728,9 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
         Context* self;UINT stage,slot;const D3D12_CONSTANT_BUFFER_VIEW_DESC& out;
         ~CaptureInput(){if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && out.BufferLocation && out.SizeInBytes)capture_frame_constant_input(self,stage,slot,out);}
     } capture_input{self,stage,slot,out};
-    if(const auto captured=self->captured_constants.find({stage,slot});captured!=self->captured_constants.end()) {
-        out=captured->second.desc;
-        windows.push_back(captured->second.window); // A zero-size marker also covers a range outside the buffer.
+    for(const auto& captured:self->captured_constants)if(captured.stage==stage && captured.slot==slot) {
+        out=captured.image.desc;
+        windows.push_back(captured.image.window); // A zero-size marker also covers a range outside the buffer.
         return S_OK;
     }
     auto* buffer=self->constants[stage][slot];if(!buffer)return S_OK;
@@ -5724,6 +5725,13 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
         if(count>state->constants[3].size())return synchronous(queued_layout_sync);
         constant_slots[3]=UINT16((1u<<count)-1);
     }
+    // Constant bindings are immutable on the worker. Allocate once for the populated slots.
+    SIZE_T bound=0;
+    for(UINT stage=0;stage<constant_slots.size();++stage) {
+        constant_slots[stage]&=state->cb_bound_mask[stage];
+        bound+=std::popcount(constant_slots[stage]);
+    }
+    state->captured_constants.reserve(bound);
     for(UINT stage=0;stage<state->constants.size();++stage)for(UINT16 mask=constant_slots[stage];mask;mask&=mask-1)if(auto* buffer=state->constants[stage][std::countr_zero(mask)]) {
         const UINT slot=std::countr_zero(mask);
         const auto range=state->constant_ranges[stage][slot];
@@ -5970,7 +5978,7 @@ HRESULT capture_queued_constants(std::span<const QueuedConstant> constants) {
             if(windows.size()>1)return E_UNEXPECTED;
             if(!windows.empty())entry.image->window=std::move(windows.front());
         }
-        entry.context->captured_constants.emplace(std::pair{entry.stage,entry.slot},*entry.image);
+        entry.context->captured_constants.push_back({entry.stage,entry.slot,*entry.image});
     }
     return S_OK;
 }
@@ -7901,6 +7909,14 @@ void resolve_command_bindings(Context& state,const Context& inherited) {
     }
 }
 using CurrentVersions=std::unordered_map<Buffer*,Microsoft::WRL::ComPtr<IUnknown>>;
+template<class F> void visit_renamable_bindings(Context& state,F&& apply) {
+    for(UINT stage=0;stage<state.constants.size();++stage)
+        for(UINT16 mask=state.cb_bound_mask[stage];mask;mask&=mask-1)
+            apply(state.constants[stage][std::countr_zero(mask)]);
+    for(UINT32 mask=state.vb_bound_mask;mask;mask&=mask-1)
+        apply(state.vertex_buffers[std::countr_zero(mask)]);
+    if(state.index_buffer)apply(state.index_buffer);
+}
 HRESULT capture_command_list(Context*,CommandList*,const std::shared_ptr<Context>&,const std::shared_ptr<CurrentVersions>&);
 HRESULT execute_command_list(Context* self,CommandList* list,const Context& inherited,const CurrentVersions& versions);
 HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr<Context>& inherited,const std::shared_ptr<CurrentVersions>& versions) {
@@ -7918,9 +7934,10 @@ HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr
         if(!stream)return E_FAIL;
         auto prepared=std::make_shared<CommandList>();prepared->device=self->device;prepared->context_flags=list->context_flags;prepared->queued_snapshot=true;
         prepared->references.emplace_back(reinterpret_cast<IUnknown*>(list));
+        prepared->commands.reserve(list->commands.size());
         std::vector<TitleGpuQueuedAccess> access;std::vector<QueuedConstant> constants;std::vector<Buffer*> buffers;
         ConstantImages constant_images;
-        std::vector<QueuedBindings> bindings;SIZE_T bytes=0;
+        std::vector<QueuedBindings> bindings;bindings.reserve(list->commands.size());SIZE_T bytes=0;
         const auto version=[&](Buffer*& slot) {
             const auto found=versions->find(slot);if(found==versions->end())return;
             auto* current=reinterpret_cast<Buffer*>(found->second.Get());if(current==slot)return;
@@ -7933,10 +7950,7 @@ HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr
             command->indirect_buffer=original->indirect_buffer;command->indirect_offset=original->indirect_offset;
             command->state=capture_draw_state(original->state.get());auto* state=command->state.get();
             resolve_command_bindings(*state,*inherited);
-            if(!versions->empty()) {
-                for(auto& stage:state->constants)for(auto& slot:stage)version(slot);
-                for(auto& slot:state->vertex_buffers)version(slot);version(state->index_buffer);
-            }
+            if(!versions->empty())visit_renamable_bindings(*state,version);
             const bool draw=command->kind!=RecordedCommand::dispatch;
             if(draw && FAILED(refresh_graphics_bindings(state)))return S_FALSE;
             if(!draw && FAILED(refresh_compute_shader(state)))return S_FALSE;
@@ -8081,10 +8095,7 @@ HRESULT execute_command_list(Context* self,CommandList* list,const Context& inhe
                         ~Versioned() {for(const auto& [slot,original]:replaced)*slot=original;}
                     } versioned;
                     if(!list->queued_snapshot && !versions.empty()) {
-                        auto& state=*command.state;
-                        for(auto& stage:state.constants)for(auto& slot:stage)versioned.use(slot,versions);
-                        for(auto& slot:state.vertex_buffers)versioned.use(slot,versions);
-                        versioned.use(state.index_buffer,versions);
+                        visit_renamable_bindings(*command.state,[&](Buffer*& slot){versioned.use(slot,versions);});
                     }
                     ReplaySubmission submission(self,command.state.get());
                     auto* indirect=reinterpret_cast<Buffer*>(command.indirect_buffer.Get());

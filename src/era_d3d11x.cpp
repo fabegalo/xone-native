@@ -144,6 +144,10 @@ struct DmaEngine {
     std::atomic<UINT64> issued{0}, submitted{0};
     Microsoft::WRL::ComPtr<ID3D12Fence> drain; // CPU-side packets wait for earlier queue operations here.
     UINT64 drained = 0;
+    // Only the claimed DMA context mutates this queue. Device ownership
+    // transfers the tail with the engine, including a trailing Wait.
+    enum class Tail {unknown,signal,drain};
+    Tail tail=Tail::unknown;
     bool claimed = false; // Device ownership mutex protects engine binding.
 };
 struct GraphicsCommands {
@@ -3602,6 +3606,35 @@ HRESULT dma_decompress(const DmaOperation& operation) try {
     if(!decoded.empty())std::memcpy(operation.lz_destination,decoded.data(),decoded.size());
     return S_OK;
 } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
+// Reference 140575a60 checks for pending work before a CPU fill. A signal
+// at the very end of this copy queue already orders all preceding operations.
+HRESULT wait_dma_prefix(Device* device,DmaEngine& engine) {
+    using Tail=DmaEngine::Tail;
+    if(engine.tail==Tail::unknown) {
+        if(!engine.drain) {
+            const auto hr=device->d3d12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&engine.drain));
+            if(FAILED(hr))return hr;
+        }
+        if(engine.drained>=UINT64_MAX-1)return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
+        const auto hr=engine.queue->Signal(engine.drain.Get(),engine.drained+1);
+        if(FAILED(hr))return hr;
+        ++engine.drained;engine.tail=Tail::drain;
+        if(frame_timing())++dma_cpu_drains;
+    }
+    const bool own=engine.tail==Tail::signal;
+    auto* fence=own ? engine.fence.Get():engine.drain.Get();
+    const UINT64 value=own ? engine.submitted.load():engine.drained;
+    auto completed=fence->GetCompletedValue();
+    if(completed<value) {
+        Microsoft::WRL::Wrappers::Event event(CreateEventW(nullptr,FALSE,FALSE,nullptr));
+        if(!event.IsValid())return HRESULT_FROM_WIN32(GetLastError());
+        const auto hr=fence->SetEventOnCompletion(value,event.Get());if(FAILED(hr))return hr;
+        if(WaitForSingleObject(event.Get(),5000)!=WAIT_OBJECT_0)return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        completed=fence->GetCompletedValue();
+    }
+    if(completed==UINT64_MAX)return DXGI_ERROR_DEVICE_REMOVED;
+    return completed>=value ? S_OK:E_FAIL;
+}
 HRESULT dma_submit_locked(Dma* self) {
     OperationTiming timing(frame_timing() ? &dma_ticks:nullptr);
     std::size_t completed = 0;
@@ -3615,17 +3648,9 @@ HRESULT dma_submit_locked(Dma* self) {
             auto& engine = *self->engine;
             if(frame_timing())++dma_ordered_ops;
             if(!queue_drained) {
-                // Reference 140575a60 checks pending queue work before its CPU fast path.
-                if (!engine.drain) hr = self->device->d3d12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&engine.drain));
-                if (SUCCEEDED(hr)) hr = engine.queue->Signal(engine.drain.Get(), ++engine.drained);
-                if (SUCCEEDED(hr) && engine.drain->GetCompletedValue() < engine.drained) {
-                    Microsoft::WRL::Wrappers::Event event(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-                    hr = event.IsValid() ? engine.drain->SetEventOnCompletion(engine.drained, event.Get()) : HRESULT_FROM_WIN32(GetLastError());
-                    if (SUCCEEDED(hr) && WaitForSingleObject(event.Get(), 5000) != WAIT_OBJECT_0) hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-                }
-                if (FAILED(hr)) break;
+                hr=wait_dma_prefix(self->device,engine);
+                if(FAILED(hr))break;
                 queue_drained=true;
-                if(frame_timing())++dma_cpu_drains;
             }
             if(operation.lz_source) self->status=dma_decompress(operation);
             else if(operation.status_destination) {
@@ -3658,17 +3683,31 @@ HRESULT dma_submit_locked(Dma* self) {
                 hr = copy_resource(self->device->immediate, reinterpret_cast<GraphicsObject*>(operation.copy_destination.Get()),
                                    reinterpret_cast<GraphicsObject*>(operation.copy_source.Get()), nullptr);
                 if (SUCCEEDED(hr)) hr = execute_insert_fence(self->device->immediate, 0, token);
-                if (SUCCEEDED(hr)) hr = engine.queue->Wait(self->device->dma[0]->fence.Get(), token);
+                if(SUCCEEDED(hr)) {
+                    engine.tail=DmaEngine::Tail::unknown;
+                    hr=engine.queue->Wait(self->device->dma[0]->fence.Get(),token);
+                }
                 if (FAILED(hr)) break;
                 queue_drained=false;
             }
             ++completed; continue;
         }
-        hr = operation.wait ? self->engine->queue->Wait(operation.fence, operation.value) :
-                             self->engine->queue->Signal(operation.fence, operation.value);
-        if (FAILED(hr)) break;
+        auto& engine=*self->engine;
+        // Only InsertFence issues these signals. Wait tokens may name other
+        // queues or older values and can never serve as completion markers.
+        if(!operation.wait && (operation.fence!=engine.fence.Get() ||
+           operation.value<=engine.submitted.load() || operation.value>dma_sequence_mask)) {
+            hr=E_UNEXPECTED;break;
+        }
+        engine.tail=DmaEngine::Tail::unknown;
+        hr=operation.wait ? engine.queue->Wait(operation.fence,operation.value) :
+                            engine.queue->Signal(operation.fence,operation.value);
+        if(FAILED(hr))break;
         queue_drained=false;
-        if (!operation.wait) self->engine->submitted = operation.value;
+        if(!operation.wait) {
+            engine.submitted=operation.value;
+            engine.tail=DmaEngine::Tail::signal;
+        }
         ++completed;
     }
     self->pending.erase(self->pending.begin(), self->pending.begin() + completed);
@@ -9401,6 +9440,12 @@ HRESULT WINAPI D3D11XCreateDeviceX(const CreateParameters* parameters, void** de
 
 void set_d3d11x_trap_handler(D3D11XTrapHandler handler) { trap_handler.store(handler); }
 UINT64 graphics_descriptor_materializations() {return descriptor_materializations.load(std::memory_order_relaxed);}
+UINT64 graphics_dma_drain_signals(void* context) {
+    auto* dma=static_cast<Dma*>(context);
+    if(!dma || dma->vtable!=dma_vtable().data())return UINT64_MAX;
+    std::lock_guard lock(dma->mutex);
+    return dma->engine->drained;
+}
 UINT64 graphics_queued_ia_uploads() {return queued_ia_uploads.load(std::memory_order_relaxed);}
 UINT64 graphics_queued_snapshot_recycles() {return queued_snapshot_recycles.load(std::memory_order_relaxed);}
 UINT64 graphics_queued_placement_inputs() {return queued_placement_inputs.load(std::memory_order_relaxed);}

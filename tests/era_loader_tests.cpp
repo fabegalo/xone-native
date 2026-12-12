@@ -8028,6 +8028,7 @@ int main(int argc, char** argv) {
                     check(words != nullptr, "DMA fill fixture below 1 TiB");
                     if (words) {
                         const auto fill = reinterpret_cast<Fill>(vt(consumer)[22]);
+                        const auto initial_drains=graphics_dma_drain_signals(consumer);
                         reinterpret_cast<Wait>(vt(consumer)[17])(consumer, 0, reinterpret_cast<Fence>(vt(context)[154])(context, 0));
                         fill(consumer, reinterpret_cast<UINT64>(words), 14, 0xFFFFFFFFu);
                         fill(consumer, reinterpret_cast<UINT64>(words + 8), 3, 0x12345678u);
@@ -8046,11 +8047,45 @@ int main(int argc, char** argv) {
                             words[19]==0x12345678u && words[20]==0xabcdef01u && words[23]==0xabcdef01u &&
                             words[24]==0x87654321u && words[27]==0x87654321u && !pending(device,grouped),
                             "DMA CPU groups retain queue ordering across an intervening GPU signal");
+                        check(graphics_dma_drain_signals(consumer)==initial_drains+1,
+                            "one private drain covers the graphics wait, later fills reuse that drain and the intervening DMA signal");
                         // Context slot 155 (11295 180015730): graphics waits on a DMA fence; flags are ignored.
                         const UINT64 copied = reinterpret_cast<Fence>(vt(consumer)[16])(consumer, 0);
                         reinterpret_cast<Wait>(vt(context)[155])(context, 1, copied);
                         check(!pending(device, copied), "graphics InsertWaitOnFence returns after the DMA fence completes");
                         reinterpret_cast<Wait>(vt(context)[155])(context, 0, 0);
+                        // Hold a producer back. A consumer signal behind its wait must itself
+                        // retire before a CPU fill. A bare wait must survive a change of claimant.
+                        for(bool signal_tail:{true,false}) {
+                            const auto before=graphics_dma_drain_signals(consumer);
+                            const auto gate=reinterpret_cast<Fence>(vt(producer)[16])(producer,1);
+                            reinterpret_cast<Wait>(vt(consumer)[17])(consumer,0,gate);
+                            if(signal_tail) {
+                                const auto marker=reinterpret_cast<Fence>(vt(consumer)[16])(consumer,0);
+                                check(pending(device,marker),"the DMA tail signal is still behind the producer wait");
+                            } else {
+                                // Waiting for an older completed value cannot undo the outstanding wait.
+                                reinterpret_cast<Wait>(vt(consumer)[17])(consumer,0,produced);
+                                check(reinterpret_cast<Submit>(vt(consumer)[18])(consumer)==S_OK,"submit the trailing DMA waits");
+                                reinterpret_cast<Count>(vt(consumer)[2])(consumer);consumer=nullptr;
+                                if(create_dma(device,&desc,&consumer)!=S_OK || !consumer)return 1;
+                            }
+                            const UINT pattern=signal_tail ? 0xbadc0ffeu:0x01020304u;
+                            fill(consumer,reinterpret_cast<UINT64>(words+28),sizeof(UINT),pattern);
+                            std::promise<void> entering;auto entered=entering.get_future();
+                            auto submitted=std::async(std::launch::async,[&] {
+                                entering.set_value();
+                                return reinterpret_cast<Submit>(vt(consumer)[18])(consumer);
+                            });
+                            entered.wait();
+                            const bool held=submitted.wait_for(std::chrono::milliseconds(40))==std::future_status::timeout;
+                            check(reinterpret_cast<Submit>(vt(producer)[18])(producer)==S_OK,"release the deferred DMA producer");
+                            const auto result=submitted.get();
+                            check(held && result==S_OK && words[28]==pattern && !pending(device,gate) &&
+                                graphics_dma_drain_signals(consumer)==before+(signal_tail ? 0:1),
+                                signal_tail ? "a pending DMA tail signal orders CPU writes without a private signal" :
+                                    "an unmatched wait forces a fresh drain after the DMA engine is rebound");
+                        }
                         // Reference 140576430/1405768b0: DMA zlib decode and ordered last-result publication.
                         using Lz = HRESULT(STDMETHODCALLTYPE*)(void*,UINT64,UINT64,UINT);
                         using Status = void(STDMETHODCALLTYPE*)(void*,UINT64);
@@ -8110,6 +8145,12 @@ int main(int argc, char** argv) {
                             void* bytes = nullptr; std::memcpy(&bytes, static_cast<BYTE*>(copy_destination) + 48, sizeof bytes); // Buffer::allocation_start.
                             check(!pending(device, done) && bytes && !std::memcmp(bytes, source_words.data(), sizeof source_words),
                                   "DMA CopyResource publishes the source bytes before its later fence");
+                            const auto before_copy=graphics_dma_drain_signals(consumer);
+                            reinterpret_cast<DmaCopy>(vt(consumer)[9])(consumer,copy_destination,copy_source,0);
+                            fill(consumer,reinterpret_cast<UINT64>(words+29),sizeof(UINT),0xaabbccddu);
+                            check(reinterpret_cast<Submit>(vt(consumer)[18])(consumer)==S_OK && words[29]==0xaabbccddu &&
+                                graphics_dma_drain_signals(consumer)==before_copy+1,
+                                "the graphics copy bridge invalidates the previous DMA completion marker");
                         }
                         if (copy_source) reinterpret_cast<Count>(vt(copy_source)[2])(copy_source);
                         if (copy_destination) reinterpret_cast<Count>(vt(copy_destination)[2])(copy_destination);

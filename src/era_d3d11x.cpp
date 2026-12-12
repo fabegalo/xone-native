@@ -5827,17 +5827,15 @@ Microsoft::WRL::ComPtr<IUnknown> take_queued_snapshot(Device* device,const Legac
 }
 HRESULT capture_queued_buffers(std::span<Buffer* const> buffers,std::span<const QueuedBindings> bindings,std::vector<TitleGpuQueuedAccess>& access) {
     const bool measure=frame_timing();OperationTiming timing(measure ? &queued_buffer_ticks:nullptr);
-    // A previous write in this packet must retain execution-time ingestion, including physical aliases.
-    for(auto* buffer:buffers)for(const auto& entry:access)if(entry.write) {
-        bool overlap=false;const auto hr=title_gpu_resources_overlap(buffer->gpu,*entry.resource,overlap);
-        if(FAILED(hr) || overlap){if(measure)++(FAILED(hr) ? queued_layout_sync:queued_alias_sync);return S_FALSE;}
-    }
-    // Preserve the registry's mixed buffer/texture page fallback: freeing an original
-    // buffer can also touch its allocator metadata outside the copied byte range.
-    for(auto* buffer:buffers)for(const auto& entry:access) {
-        if(std::any_of(buffers.begin(),buffers.end(),[&](auto* b){return entry.resource==&b->gpu;}))continue;
-        bool shared=false;const auto hr=title_gpu_resources_overlap(buffer->gpu,*entry.resource,shared,true);
-        if(FAILED(hr) || shared){if(measure)++(FAILED(hr) ? queued_layout_sync:queued_alias_sync);return S_FALSE;}
+    if(buffers.empty())return S_OK;
+    // Private readers leave the reservation. Keep every writer, including a buffer also
+    // read by this packet, so the page check catches read-after-write dependencies.
+    std::erase_if(access,[&](const auto& entry){
+        return !entry.write && std::any_of(buffers.begin(),buffers.end(),[&](auto* b){return entry.resource==&b->gpu;});
+    });
+    for(auto* buffer:buffers) {
+        const auto hr=check_title_gpu_snapshot(buffer->gpu,access,true);
+        if(hr!=S_OK){if(measure)++(FAILED(hr) ? queued_layout_sync:queued_alias_sync);return S_FALSE;}
     }
     std::unordered_map<Buffer*,std::shared_ptr<QueuedBufferInput>> snapshots;
     std::unordered_map<BufferView*,Microsoft::WRL::ComPtr<IUnknown>> views;
@@ -5885,16 +5883,18 @@ HRESULT capture_queued_buffers(std::span<Buffer* const> buffers,std::span<const 
     }
     // Only live packets own versions. The original buffer's weak entry cannot grow an idle cache.
     if(!bindings.empty())for(const auto& [source,captured]:snapshots)bindings.front().context->captured_buffer_inputs.push_back(captured);
-    // Immutable inputs have no guest CPU writer. Their retained private versions need no page guard.
-    std::erase_if(access,[&](const auto& entry){return std::any_of(buffers.begin(),buffers.end(),[&](auto* b){return entry.resource==&b->gpu;});});
     const auto replace=[&](Buffer*& slot) {
         const auto found=snapshots.find(slot);if(found==snapshots.end())return;
         auto* copy=reinterpret_cast<Buffer*>(found->second->version.Get());add_ref(copy);buffer_release(slot);slot=copy;
     };
     for(const auto& binding:bindings) {
         auto* state=binding.context;
-        for(auto& slot:state->vertex_buffers)replace(slot);replace(state->index_buffer);
-        for(auto& stage:state->shader_resources)for(auto*& view:stage)if(view && view->resource->vtable==buffer_vtable().data()) {
+        for(UINT32 mask=state->vb_bound_mask;mask;mask&=mask-1)replace(state->vertex_buffers[std::countr_zero(mask)]);
+        replace(state->index_buffer);
+        for(UINT stage=0;stage<state->shader_resources.size();++stage)for(UINT half=0;half<2;++half)
+        for(UINT64 mask=state->srv_bound_mask[stage][half];mask;mask&=mask-1) {
+            auto*& view=state->shader_resources[stage][half*64+std::countr_zero(mask)];
+            if(!view || view->resource->vtable!=buffer_vtable().data())continue;
             const auto copy=snapshots.find(static_cast<Buffer*>(view->resource));if(copy==snapshots.end())continue;
             auto found=views.find(view);
             if(found==views.end()) {
@@ -7893,9 +7893,8 @@ HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr
         }
         // A later draw may read a constant image written earlier inside this list. Such lists
         // must retain execution-time capture, rather than snapshot that dependency prematurely.
-        for(const auto& constant:constants)for(const auto& entry:access)if(entry.write) {
-            bool overlap=false;const auto hr=title_gpu_resources_overlap(constant.buffer->gpu,*entry.resource,overlap);
-            if(FAILED(hr) || overlap){if(started)++queued_prepare_sync;return S_FALSE;}
+        for(const auto& constant:constants)if(check_title_gpu_snapshot(constant.buffer->gpu,access,false)!=S_OK) {
+            if(started)++queued_prepare_sync;return S_FALSE;
         }
         const auto copied=capture_queued_constants(constants);if(FAILED(copied))return copied;
         const auto inputs=capture_queued_buffers(buffers,bindings,access);

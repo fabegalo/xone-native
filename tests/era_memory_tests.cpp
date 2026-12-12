@@ -2060,6 +2060,16 @@ int main(int argc, char** argv) {
                     auto owner=std::make_shared<int>(1);std::shared_ptr<void> lease,refused;
                     HANDLE requested=CreateEventW(nullptr,TRUE,FALSE,nullptr);if(!requested)return false;
                     const TitleGpuQueuedAccess tail_access[]{ {&texture,false,1} },full_access[]{ {&texture,false,0} };
+                    auto* input=allocate(4096,0x64804000);
+                    TitleGpuResource snapshot;
+                    if(!input || acquire_title_gpu_buffer(input,4096,device.Get(),snapshot,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return false;
+                    check(snapshot.composite && check_title_gpu_snapshot(snapshot,tail_access,true)==S_OK,
+                        "a disjoint DDR snapshot can queue beside a resident mip tail without touching the missing top mip");
+                    const TitleGpuQueuedAccess writer[]{ {&snapshot,true} };
+                    check(check_title_gpu_snapshot(snapshot,writer,true)==S_FALSE && check_title_gpu_snapshot(snapshot,writer,false)==S_FALSE,
+                        "a snapshot cannot replace a buffer written by the same packet");
+                    if(release_title_gpu_resource(snapshot,ready_fence.Get(),0)!=S_OK)return false;
+                    release(input,0x64804000);
                     check(reserve_title_gpu_access(full_access,owner,[](void*){},nullptr,refused)==S_FALSE && !refused,
                         "a queued full image still refuses the uncommitted top mip");
                     TitleGpuCaptureWatch mip_watch;UINT64 mip_generation=UINT64_MAX;
@@ -2546,6 +2556,9 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
     check(SUCCEEDED(hr) && mixed.composite, "GPU buffer spans ESRAM and private graphics storage in one registry");
     if (FAILED(hr) || FAILED(acquire_title_gpu_buffer(pool_alias + 65536 - 16, 16, device.Get(), mirror, D3D12_RESOURCE_FLAG_NONE, true))) return 1;
     if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr))) return 1;
+    const TitleGpuQueuedAccess mirror_writer[]{ {&mirror,true} };
+    check(check_title_gpu_snapshot(mixed,mirror_writer,true)==S_FALSE && check_title_gpu_snapshot(mixed,mirror_writer,false)==S_FALSE,
+        "queued snapshots detect a mixed buffer's physical ESRAM writer through a different virtual address");
     if (FAILED(begin_title_gpu_buffer(mixed, list.Get(), D3D12_RESOURCE_STATE_COPY_DEST))) return 1;
     check(begin_title_gpu_buffer(mirror, list.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE) == HRESULT_FROM_WIN32(ERROR_BUSY),
           "physical ESRAM aliases cannot run concurrent conflicting GPU intervals");
@@ -4178,6 +4191,10 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         check(title_gpu_resources_overlap(page_sibling,mixed_texture,exact_alias)==S_OK && !exact_alias &&
             title_gpu_resources_overlap(page_sibling,mixed_texture,protected_alias,true)==S_OK && protected_alias,
             "disjoint buffer and texture bytes still share a protected allocator page for queued-input safety");
+        const TitleGpuQueuedAccess guarded_texture[]{ {&mixed_texture,true} };
+        check(check_title_gpu_snapshot(page_sibling,guarded_texture,true)==S_FALSE &&
+            check_title_gpu_snapshot(page_sibling,guarded_texture,false)==S_OK,
+            "snapshot allocator protection includes disjoint bytes on the same page while constants check only written bytes");
         const TitleGpuQueuedAccess sibling_access[]{ {&page_sibling,false} };
         if(reserve_title_gpu_access(sibling_access,queued_owner,notify,queued_wakeup,queued_lease)!=S_OK)return 1;
         queued_lease.reset(); // Warm the alias cache before a texture guard joins the same physical page.

@@ -4517,6 +4517,32 @@ HRESULT title_gpu_resources_overlap(const TitleGpuResource& first,const TitleGpu
     for(UINT page=0;page<left.size();++page)if(left[page] && right[page]){overlap=true;break;}
     return S_OK;
 }
+HRESULT check_title_gpu_snapshot(const TitleGpuResource& input,std::span<const TitleGpuQueuedAccess> access,bool shared_pages) {
+    std::lock_guard lock(memory_mutex);
+    if(!gpu_window(input,gpu_backing(input)))return E_INVALIDARG;
+    // DDR has a single CPU address. A disjoint snapshot cannot alias an uncommitted top mip.
+    // The subsequent reservation still proves the actual mip ranges and protects them from remaps.
+    const bool ddr=!input.composite || resource_ddr_locked(input);
+    const auto mask=shared_pages ? ~std::uintptr_t(4095):~std::uintptr_t(0);
+    const auto start=reinterpret_cast<std::uintptr_t>(input.allocation)+input.canonical_offset;
+    for(const auto& entry:access) {
+        if(!shared_pages && !entry.write)continue;
+        if(!entry.resource)return E_INVALIDARG;
+        const auto& other=*entry.resource;
+        if(!ddr) {
+            // ESRAM and mixed buffers may alias across unrelated virtual addresses.
+            bool overlap=false;
+            const auto hr=title_gpu_resources_overlap(input,other,overlap,shared_pages);
+            if(FAILED(hr))return hr;
+            if(overlap)return S_FALSE;
+            continue;
+        }
+        if(!gpu_window(other,gpu_backing(other)))return E_INVALIDARG;
+        const auto at=reinterpret_cast<std::uintptr_t>(other.allocation)+other.canonical_offset;
+        if((start&mask)<at+other.size && (at&mask)<start+input.size)return S_FALSE;
+    }
+    return S_OK;
+}
 HRESULT unmap_title_gpu_resource(TitleGpuResource& buffer) {
     std::lock_guard lock(memory_mutex);
     auto* window = gpu_window(buffer, gpu_backing(buffer));

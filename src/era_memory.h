@@ -102,6 +102,9 @@ void drain_title_gpu_allocation_callbacks();
 HRESULT set_title_gpu_batch_request(TitleGpuResource& resource,std::atomic<bool>* request,void(*notify)(void*)=nullptr,void* context=nullptr);
 // ddr: read in place without a private snapshot; the reservation declines unless every byte is committed DDR.
 struct TitleGpuQueuedAccess {TitleGpuResource* resource=nullptr;bool write=false;UINT first_mip=0;bool ddr=false;};
+// S_FALSE if an in-packet writer changes the snapshot, or a retained guard shares its allocator page.
+// Constants retain their original binding and only need the writer check.
+HRESULT check_title_gpu_snapshot(const TitleGpuResource& input,std::span<const TitleGpuQueuedAccess> access,bool shared_pages);
 // Opt-in capture: current canonical bytes and the actual DDR/ESRAM mappings, after retirement.
 // Region is an opaque identity; replay allocates fresh addresses and retains shared physical aliases.
 struct TitleGpuCaptureSpan {

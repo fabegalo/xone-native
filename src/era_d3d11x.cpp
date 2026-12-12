@@ -4083,6 +4083,9 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
                 tmp_batch_request(30),double(tmp_batch_request(31))/1e6,tmp_batch_request(32),double(tmp_batch_request(33))/1e6,
                 tmp_batch_request(34),double(tmp_batch_request(35))/1e6,tmp_batch_request(36),double(tmp_batch_request(37))/1e6,
                 tmp_batch_request(38),double(tmp_batch_request(39))/1e6);
+            std::fprintf(stderr,"xone-era: timing-publication unmap=%llu/%.3f fence=%llu/%.3f texture=%llu/%.3f buffer=%llu/%.3f calls/ms (inclusive)\n",
+                tmp_batch_request(56),double(tmp_batch_request(57))/1e6,tmp_batch_request(58),double(tmp_batch_request(59))/1e6,
+                tmp_batch_request(60),double(tmp_batch_request(61))/1e6,tmp_batch_request(62),double(tmp_batch_request(63))/1e6);
             std::fprintf(stderr,"xone-era: timing-esram unmapped_views=%llu pending_images=%llu\n",tmp_batch_request(54),tmp_batch_request(55));
             std::fprintf(stderr,"xone-era: timing-buffer-readback copies=%llu bytes=%llu\n",tmp_batch_request(40),tmp_batch_request(41));
             std::fprintf(stderr,"xone-era: timing-buffer-transport gpu_copies=%llu bytes=%llu\n",tmp_batch_request(49),tmp_batch_request(50));

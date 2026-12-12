@@ -193,7 +193,7 @@ std::mutex dirty_mutex; // Leaf lock: the fault handler takes only this one.
 std::vector<std::shared_ptr<DirtyPages>> dirty_trackers;
 std::map<std::uintptr_t,DirtyPageVersion> dirty_page_versions; // dirty_mutex; shared by overlapping inputs.
 std::array<std::atomic<UINT64>,8> TMPREQ{};
-std::array<std::atomic<UINT64>,48> TMPING{};
+std::array<std::atomic<UINT64>,56> TMPING{};
 inline UINT64 TMPNS();
 struct MemoryTiming {
     UINT slot,detail;UINT64 start=0;
@@ -631,6 +631,7 @@ bool coalesce_placeholder(void* address, SIZE_T size) {
     return VirtualFree(address, size, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != FALSE;
 }
 bool unmap_graphics_backing(std::uintptr_t address, GpuBacking& backing) {
+    MemoryTiming unmap_time(48);
     std::vector<GpuWindow*> aliases;
     const HRESULT synchronized=reset_gpu_tracking(address,backing.size,aliases);
     if(FAILED(synchronized)){SetLastError(ERROR_BUSY);return false;}
@@ -1920,6 +1921,7 @@ HRESULT wait_gpu_window(GpuWindow& window,bool wait=true) {
     if(completed==UINT64_MAX)return DXGI_ERROR_DEVICE_REMOVED;
     if(completed<window.queued_value) {
         if(!wait)return E_PENDING;
+        MemoryTiming fence_time(50);
         Microsoft::WRL::Wrappers::Event event(CreateEventW(nullptr,FALSE,FALSE,nullptr));
         if(!event.IsValid())return HRESULT_FROM_WIN32(GetLastError());
         const auto hr=window.queued_fence->SetEventOnCompletion(window.queued_value,event.Get());
@@ -3873,6 +3875,7 @@ HRESULT flush_gpu_window(GpuWindow& window,const char* reason) {
     MemoryTiming operation_timing(18,detail);
     const auto retired=wait_gpu_window(window);if(FAILED(retired))return retired;
     if(!window.pending_cpu)return S_OK;
+    MemoryTiming publication_time(window.texture.context ? 52:54);
     if(window.completing)return E_PENDING;
     if(!window.texture.context) {
         if(!window.readback)return E_UNEXPECTED;

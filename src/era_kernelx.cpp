@@ -192,7 +192,7 @@ std::mutex dirty_mutex; // Leaf lock: the fault handler takes only this one.
 std::vector<std::shared_ptr<DirtyPages>> dirty_trackers;
 std::map<std::uintptr_t,DirtyPageVersion> dirty_page_versions; // dirty_mutex; shared by overlapping inputs.
 std::array<std::atomic<UINT64>,8> TMPREQ{};
-std::array<std::atomic<UINT64>,46> TMPING{};
+std::array<std::atomic<UINT64>,48> TMPING{};
 inline UINT64 TMPNS();
 struct MemoryTiming {
     UINT slot,detail;UINT64 start=0;
@@ -375,7 +375,7 @@ struct EsramPool {
     Microsoft::WRL::Wrappers::FileHandle mapping;
     std::array<PhysicalGate, 512> pages{};
 } esram;
-HRESULT reset_gpu_tracking(std::uintptr_t start=0,SIZE_T size=SIZE_MAX);
+HRESULT reset_gpu_tracking(std::uintptr_t start,SIZE_T size,std::vector<GpuWindow*>& aliases);
 struct EsramRemapChange { std::uintptr_t address; UINT before, after; bool changed = false; };
 HRESULT reset_esram_tracking(std::uintptr_t at,SIZE_T bytes,const std::vector<UINT>& pages,std::vector<GpuWindow*>& aliases);
 void reserve_esram_aliases(const std::vector<EsramRemapChange>& changes,const std::vector<GpuWindow*>& aliases);
@@ -631,7 +631,8 @@ bool coalesce_placeholder(void* address, SIZE_T size) {
     return VirtualFree(address, size, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != FALSE;
 }
 bool unmap_graphics_backing(std::uintptr_t address, GpuBacking& backing) {
-    const HRESULT synchronized=reset_gpu_tracking(address,backing.size);
+    std::vector<GpuWindow*> aliases;
+    const HRESULT synchronized=reset_gpu_tracking(address,backing.size,aliases);
     if(FAILED(synchronized)){SetLastError(ERROR_BUSY);return false;}
     const auto suspended=suspend_dirty_pages(address,backing.size);
     if(FAILED(suspended)){SetLastError(HRESULT_CODE(suspended));return false;}
@@ -639,6 +640,22 @@ bool unmap_graphics_backing(std::uintptr_t address, GpuBacking& backing) {
     const auto unmap = host_unmap2();
     if (!unmap) { SetLastError(ERROR_NOT_SUPPORTED); return false; }
     if (!unmap(GetCurrentProcess(), reinterpret_cast<void*>(address), MEM_PRESERVE_PLACEHOLDER)) return false;
+    // Only the removed view changes. Other virtual addresses of these physical
+    // pages retain their protection, GPU ownership and any unpublished bytes.
+    if(!aliases.empty() && MemoryTiming::enabled()) {
+        ++TMPING[46];
+        for(const auto* window:aliases)if(window->pending_cpu)++TMPING[47];
+    }
+    for(auto* window:aliases) {
+        auto& views=window->watch_aliases;
+        const auto first=std::lower_bound(views.begin(),views.end(),address,
+            [](const auto& view,std::uintptr_t start){return view.first<start;});
+        auto last=first;
+        for(;last!=views.end() && last->first-address<backing.size;++last)
+            std::erase(last->second->aliases,last->first);
+        views.erase(first,last);
+        if(window->capture_observers)++window->capture_registration;
+    }
     forget_tracked_addresses(address,backing.size);
     backing.mapping.Close();
     backing.mirror.reset();
@@ -2376,13 +2393,19 @@ HRESULT reset_gpu_windows(const std::vector<GpuWindow*>& affected) {
     for(auto* window:affected)detach_gpu_tracking(*window,1);
     memory_changed.notify_all();return S_OK;
 }
-HRESULT reset_gpu_tracking(std::uintptr_t start,SIZE_T size) try {
+HRESULT reset_gpu_tracking(std::uintptr_t start,SIZE_T size,std::vector<GpuWindow*>& aliases) try {
     // Reference 1401de820/1401deed0: invalidate only representations touching the changed range.
     std::vector<GpuWindow*> affected;
     for(auto entry=watched_virtual.lower_bound(start);entry!=watched_virtual.end() && entry->first-start<size;++entry) {
         if(!entry->second.first)continue;
-        for(auto* window:watched_physical.at(entry->second).windows)
-            if(std::find(affected.begin(),affected.end(),window)==affected.end())affected.push_back(window);
+        for(auto* window:watched_physical.at(entry->second).windows) {
+            const auto& resource=window->tracked_resource;
+            const auto base=reinterpret_cast<std::uintptr_t>(resource.allocation)+resource.canonical_offset;
+            const bool external=entry->second.first==reinterpret_cast<std::uintptr_t>(&esram) &&
+                (start+size<=base || base+resource.size<=start);
+            auto& group=external ? aliases:affected;
+            if(std::find(group.begin(),group.end(),window)==group.end())group.push_back(window);
+        }
     }
     return reset_gpu_windows(affected);
 } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}

@@ -3073,6 +3073,44 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
                 "later CPU access skips superseded ESRAM pages of the older image, so the newest bytes win");
             check(release_title_gpu_resource(first,fence.Get(),base+4)==S_OK && release_title_gpu_resource(second,fence.Get(),base+4)==S_OK,
                 "independent ESRAM descriptions retire through their fences");
+
+            // Dropping an unrelated virtual view of the ESRAM prefix must not publish
+            // a mixed image or invalidate its DDR tail.
+            auto* mixed_base=pool_memory+3*65536-64;
+            auto* transient=static_cast<BYTE*>(virtual_allocate(nullptr,65536,0x30002000,PAGE_READWRITE));
+            if(!transient || map_title_esram(1,transient,1,&remapped_page)!=S_OK)return 1;
+            auto mixed_layout=tracked;auto mixed_context=std::make_shared<LinearTextureFixture>();
+            mixed_layout.context=mixed_context;
+            TitleGpuResource mixed_image;
+            if(acquire_title_gpu_texture(mixed_base,mixed_layout,device.Get(),mixed_image)!=S_OK ||
+               !write(mixed_image,0xcd,base+6))return 1;
+            const auto initial_uploads=mixed_context->uploads;
+            const auto sealed=[](void* address) {
+                MEMORY_BASIC_INFORMATION info{};
+                return VirtualQuery(address,&info,sizeof info) && info.Protect==PAGE_NOACCESS;
+            };
+            check(sealed(transient+65535) && sealed(mixed_base+64),"mixed texture seals its external ESRAM alias and DDR tail");
+            if(!virtual_free(transient,65536,MEM_DECOMMIT))return 1;
+            check(!mixed_context->publications && sealed(pool_alias+65535) && sealed(mixed_base+64),
+                "decommitting an external ESRAM alias preserves the unpublished mixed texture");
+            if(map_title_esram(1,transient,1,&remapped_page)!=S_OK)return 1;
+            check(sealed(transient+65535),"a replacement virtual view inherits pending physical protection");
+            if(!virtual_free(transient,0,MEM_RELEASE))return 1;
+            check(!mixed_context->publications && sealed(mixed_base),"releasing an alternate reservation preserves the pending image");
+            if(!begin(mixed_image,true))return 1;
+            from.pResource=mixed_image.resource;
+            list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+            if(!submit(mixed_image,base+7) || FAILED(readback->Map(0,nullptr,&mapped)))return 1;
+            bool preserved=true;
+            for(UINT y=0;y<rows;++y)for(UINT64 x=0;x<row_bytes;++x)
+                preserved=preserved && static_cast<BYTE*>(mapped)[footprint.Offset+SIZE_T(y)*footprint.Footprint.RowPitch+x]==0xcd;
+            readback->Unmap(0,nullptr);
+            check(preserved && !mixed_context->publications && mixed_context->uploads==initial_uploads,
+                "alternate ESRAM view teardown keeps the native mixed image without a round trip");
+            check(*static_cast<volatile BYTE*>(pool_alias+65535)==0xcd && mixed_base[64]==0xcd &&
+                mixed_base[127]==0xcd && mixed_context->publications==1,
+                "the first remaining CPU alias reads the mixed image and publishes it exactly once");
+            if(FAILED(release_title_gpu_resource(mixed_image,fence.Get(),base+7)))return 1;
         }
     }
     {

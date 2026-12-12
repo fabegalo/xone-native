@@ -3396,6 +3396,22 @@ void prove_guarded_input(const GpuWindow& window,BufferInputProof& proof) {
         guard->sealed_access!=PAGE_READWRITE ? guard->guard_writes->load(std::memory_order_relaxed):UINT64_MAX;
 }
 } // namespace
+// claim_gpu_window already rejected overlapping bytes and other lists. Only
+// a partial first or last DDR page can be shared with a disjoint active range.
+static bool shares_recording_page(const TitleGpuResource& buffer,ID3D12GraphicsCommandList* list) {
+    constexpr std::uintptr_t mask=4095;
+    const auto start=reinterpret_cast<std::uintptr_t>(buffer.allocation)+buffer.canonical_offset;
+    const auto end=start+buffer.size;
+    const auto blocked=[&](std::uintptr_t address) {
+        const auto found=watched_virtual.find(address&~mask);
+        if(found==watched_virtual.end() || !found->second.first)return false;
+        const auto& page=watched_physical.at(found->second);
+        return page.protection==PAGE_NOACCESS && std::any_of(page.windows.begin(),page.windows.end(),[&](const GpuWindow* owner) {
+            return owner->active && owner->active_thread==GetCurrentThreadId() && owner->list.Get()==list;
+        });
+    };
+    return ((start&mask) && blocked(start)) || ((end&mask) && blocked(end-1));
+}
 HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state,bool read_only,ID3D12CommandQueue* ordered_queue,bool cache_input,UINT64* uploaded_bytes,TitleGpuBufferToken* open_token) {
     if(uploaded_bytes)*uploaded_bytes=0;
     if(open_token)*open_token={};
@@ -3428,6 +3444,17 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
         open_token->clean_seq=open_token->fault_seq->load(std::memory_order_relaxed);
         open_token->can_stay_open=true;
     };
+    // A packed argument can fault on its own recorder when the neighboring
+    // writer has sealed the whole page. Use the registry's canonical mirror
+    // and byte-range alias rules without relaxing the guest page protection.
+    if(!window->tracked && buffer.composite && window->physical_pages.none() && shares_recording_page(buffer,list)) {
+        const auto tracked=initialize_gpu_tracking(buffer,*window,{},true);
+        if(tracked!=S_OK) {
+            release_physical(*window,&buffer,false);window->active=nullptr;window->list.Reset();
+            return FAILED(tracked) ? tracked:E_PENDING;
+        }
+        window->staged_buffer=true;
+    }
     if(window->tracked) {
         auto prepared=prepare_gpu_tracking(buffer,*window,{},false,{},ordered_queue,read_only);
         if(prepared==S_OK && !window->reuse) {

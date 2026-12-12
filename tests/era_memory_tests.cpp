@@ -4404,6 +4404,46 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             CloseHandle(wakeup);CloseHandle(cycle.entered);CloseHandle(cycle.retired);
             if(release_title_gpu_resource(small_buffer,fence.Get(),fence->GetCompletedValue())!=S_OK)return 1;
         }
+        // Two small GPU arguments occupy disjoint bytes on the same protected DDR page.
+        // Record the writer first. Reading the second input via the guest mapping
+        // would fault on the recording thread before it can submit the writer.
+        {
+            BYTE* page=region+32768;
+            std::memset(page,0xcd,4096);
+            constexpr UINT pattern=0x81623a7b;
+            std::memcpy(page+256,&pattern,sizeof pattern);
+            TitleGpuResource writer,reader;
+            if(acquire_title_gpu_buffer(page+224,4,device.Get(),writer,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK ||
+               acquire_title_gpu_buffer(page+256,4,device.Get(),reader,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+            const TitleGpuQueuedAccess writes[]{{&writer,true}};
+            HANDLE completed=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+            if(!completed || reserve_title_gpu_access(writes,queued_owner,notify,completed,queued_lease)!=S_OK ||
+               FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
+               begin_title_gpu_buffer(writer,list.Get(),D3D12_RESOURCE_STATE_COPY_DEST,false,queue.Get())!=S_OK)return 1;
+            MEMORY_BASIC_INFORMATION info{};
+            check(VirtualQuery(page,&info,sizeof info) && info.Protect==PAGE_NOACCESS,
+                "recording a queued GPU writer seals its entire page");
+            if(begin_title_gpu_buffer(reader,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true,queue.Get())!=S_OK)return 1;
+            check(VirtualQuery(page,&info,sizeof info) && info.Protect==PAGE_NOACCESS,
+                "a disjoint native read keeps the writer's CPU protection intact");
+            list->CopyBufferRegion(writer.resource,0,reader.resource,0,4);
+            if(end_title_gpu_buffer(reader,list.Get())!=S_OK || end_title_gpu_buffer(writer,list.Get())!=S_OK ||
+               FAILED(list->Close()))return 1;
+            TitleGpuResource* pair[]{&writer,&reader};
+            std::shared_ptr<void> retained;
+            if(prepare_title_gpu_submission(pair,retained)!=S_OK)return 1;
+            queue->ExecuteCommandLists(1,lists);
+            const auto signal=fence->GetCompletedValue()+1;
+            ResetEvent(completed);
+            if(FAILED(queue->Signal(fence.Get(),signal)) || publish_title_gpu_submission(retained,queue.Get(),fence.Get(),signal)!=S_OK ||
+               FAILED(fence->SetEventOnCompletion(signal,completed)) || WaitForSingleObject(completed,3000)!=WAIT_OBJECT_0)return 1;
+            queued_lease.reset();retained.reset();CloseHandle(completed);
+            check(!std::memcmp(page+224,&pattern,4) && !std::memcmp(page+256,&pattern,4) &&
+                page[223]==0xcd && page[228]==0xcd && page[255]==0xcd && page[260]==0xcd,
+                "packed GPU arguments retain distinct data and adjacent guards through the real fence");
+            if(release_title_gpu_resource(reader,fence.Get(),signal)!=S_OK ||
+               release_title_gpu_resource(writer,fence.Get(),signal)!=S_OK)return 1;
+        }
         *region=0x42;
         UINT64 uploaded=0;TitleGpuBufferToken token;
         if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)))return 1;

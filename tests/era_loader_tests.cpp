@@ -4848,7 +4848,7 @@ int main(int argc, char** argv) {
                                             reinterpret_cast<Count>(vt(source)[2])(source);reinterpret_cast<Count>(vt(image)[2])(image);
                                         }
                                     }
-                                    const char* compute_source="Texture2D<float> src:register(t0); Buffer<float4> halfs:register(t1); Buffer<uint> words:register(t2); Texture2D<float4> alpha:register(t3); RWTexture2D<float> dst:register(u0); SamplerState point_sampler:register(s0); cbuffer C:register(b0){float amount;}; [numthreads(8,8,1)] void main(uint3 id:SV_DispatchThreadID){float4 mask=alpha.Load(int3(127,0,0));bool valid=src.SampleLevel(point_sampler,float2(-1,-1),0)==1 && all(mask.rgb==0) && mask.a>.599 && mask.a<.601 && all(halfs.Load(1)==float4(1,.5,-2,4)) && all(halfs.Load(2)==0) && words.Load(2)==400 && words.Load(3)==65530 && words.Load(4)==0;dst[id.xy]=valid ? src.SampleLevel(point_sampler,(float2(id.xy)+.5)/float2(32,16),0)+amount:0;}";
+                                    const char* compute_source="Texture2D<float> src:register(t0); Buffer<float4> halfs:register(t1); Buffer<uint> words:register(t2); Texture2D<float4> alpha:register(t3); RWTexture2D<float> dst:register(u0); SamplerState point_sampler:register(s0); SamplerState sparse_sampler:register(s3); cbuffer C:register(b0){float amount;}; [numthreads(8,8,1)] void main(uint3 id:SV_DispatchThreadID){float4 mask=alpha.Load(int3(127,0,0));bool valid=abs(src.SampleLevel(sparse_sampler,float2(-1,-1),0)-.2)<.001 && src.SampleLevel(point_sampler,float2(-1,-1),0)==1 && all(mask.rgb==0) && mask.a>.599 && mask.a<.601 && all(halfs.Load(1)==float4(1,.5,-2,4)) && all(halfs.Load(2)==0) && words.Load(2)==400 && words.Load(3)==65530 && words.Load(4)==0;dst[id.xy]=valid ? src.SampleLevel(point_sampler,(float2(id.xy)+.5)/float2(32,16),0)+amount:0;}";
                                     Microsoft::WRL::ComPtr<ID3DBlob> compute_code;
                                     bool compute_ready=SUCCEEDED(compile(compute_source,std::strlen(compute_source),nullptr,nullptr,nullptr,"main","cs_5_0",0,0,&compute_code,nullptr));
                                     void* compute_objects[12]{}; // CS, texture/SRV/UAV, sampler, CBV, typed buffers/views, alpha texture/view.
@@ -4923,7 +4923,8 @@ int main(int argc, char** argv) {
                                             void* resources[]{compute_objects[2],compute_objects[7],compute_objects[9],compute_objects[11]};
                                             reinterpret_cast<BindCompute>(vt(ctx)[67])(ctx,0,4,resources);
                                             reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(ctx)[68])(ctx,0,1,&compute_objects[3],nullptr);
-                                            reinterpret_cast<BindCompute>(vt(ctx)[70])(ctx,0,1,&compute_objects[4]);
+                                            void* samplers[]{compute_objects[4],nullptr,nullptr,nullptr};
+                                            reinterpret_cast<BindCompute>(vt(ctx)[70])(ctx,0,4,samplers);
                                             reinterpret_cast<BindCompute>(vt(ctx)[71])(ctx,0,1,&compute_objects[5]);
                                         };
                                         Desc sample_desc{};sample_desc.standard={32,16,1,1,DXGI_FORMAT_R11G11B10_FLOAT,{4,0},D3D11_USAGE_DEFAULT,D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE,0,0};
@@ -5013,6 +5014,21 @@ int main(int argc, char** argv) {
                                             check(pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr)==S_OK &&
                                                 std::all_of(linear.begin(),linear.end(),[](auto value){return value==191;}),
                                                 "vertex shader reads four distinct MSAA samples, sparse t7 and b2 through real non-pixel resource barriers");
+                                            const auto draw_with_sampler=[&](void* sampler,BYTE expected) {
+                                                reinterpret_cast<BindCompute>(vt(context)[26])(context,3,1,&sampler);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,view,black);
+                                                draw(context,3,1);
+                                                return pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr)==S_OK &&
+                                                    std::all_of(linear.begin(),linear.end(),[&](auto value){return value==expected;});
+                                            };
+                                            const auto built_descriptors=graphics_descriptor_materializations();
+                                            check(draw_with_sampler(vertex_sampler,191) && graphics_descriptor_materializations()==built_descriptors,
+                                                "repeated draws reuse the sampler table and typed null views with unchanged pixels");
+                                            // The default sampler clamps to the edge (0.2) instead of the bound white border (1).
+                                            check(draw_with_sampler(nullptr,0),
+                                                "unbinding only the vertex sampler replaces the previous table with the device default");
+                                            check(draw_with_sampler(vertex_sampler,191),
+                                                "rebinding a white border restores its precise shader result");
                                             using SetScissors=void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_RECT*);
                                             using GetScissors=void(STDMETHODCALLTYPE*)(void*,UINT*,D3D11_RECT*);
                                             using SetRaster=void(STDMETHODCALLTYPE*)(void*,void*);
@@ -5066,6 +5082,16 @@ int main(int argc, char** argv) {
                                                     reinterpret_cast<SetScissors>(vt(vertex_producer)[45])(vertex_producer,1,&left_half);
                                                 }
                                                 draw(vertex_producer,3,1);
+                                                // Only the first draw can rasterize. More distinct black-border tables than
+                                                // cache entries must never overwrite its white-border slice before its fence.
+                                                for(UINT i=0;i<40;++i) {
+                                                    auto dark=point;dark.MaxLOD=FLOAT(i+1);
+                                                    void* temporary=nullptr;
+                                                    if(reinterpret_cast<MakeComputeSampler>(vt(device)[23])(device,&dark,&temporary)!=S_OK || !temporary)return 1;
+                                                    reinterpret_cast<BindCompute>(vt(vertex_producer)[26])(vertex_producer,3,1,&temporary);
+                                                    reinterpret_cast<Count>(vt(temporary)[2])(temporary);
+                                                    draw(vertex_producer,3,1);
+                                                }
                                                 if(clipped)reinterpret_cast<SetScissors>(vt(vertex_producer)[45])(vertex_producer,1,&right_half);
                                                 check(reinterpret_cast<FinishDeferred>(vt(vertex_producer)[114])(vertex_producer,FALSE,&vertex_list)==S_OK && vertex_list,
                                                       "sparse vertex bindings survive FinishCommandList");
@@ -5094,7 +5120,7 @@ int main(int argc, char** argv) {
                                                 reinterpret_cast<ExecuteDeferred>(vt(context)[58])(context,vertex_list,FALSE);
                                                 check(pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr)==S_OK &&
                                                     (clipped ? clipped_pixels():std::all_of(linear.begin(),linear.end(),[](auto value){return value==191;})),
-                                                    "deferred sparse vertex descriptors retain exact fenced pixels after producer and shader release on reuse");
+                                                    "sampler cache eviction and producer release preserve earlier descriptors on both deferred replays");
                                             }
                                             if(vertex_list) reinterpret_cast<Count>(vt(vertex_list)[2])(vertex_list);
                                             reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT)>(vt(context)[197])(context,0x407);
@@ -5114,7 +5140,13 @@ int main(int argc, char** argv) {
                                             reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,void*,SIZE_T)>(vt(context)[152])(context,profile,nullptr,0);
                                         check(pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr)==S_OK &&
                                             std::all_of(linear.begin(),linear.end(),[](auto value){return value==64;}),
-                                            "immediate Dispatch samples the original texture and writes every UAV pixel after a fence");
+                                            "immediate Dispatch combines a bound white border and a sparse default clamp and writes every UAV pixel after a fence");
+                                        const auto compute_descriptors=graphics_descriptor_materializations();
+                                        reinterpret_cast<Dispatch>(vt(context)[41])(context,4,2,1);
+                                        check(pixels.copy(pixels.context.get(),false,linear.data(),alias,0,32,512,nullptr)==S_OK &&
+                                            std::all_of(linear.begin(),linear.end(),[](auto value){return value==64;}) &&
+                                            graphics_descriptor_materializations()==compute_descriptors,
+                                            "a second dispatch reuses the sparse sampler table through fence retirement");
                                         {
                                             const char* inline_source="cbuffer C:register(b1){float amount;};RWTexture2D<float4> output:register(u0);[numthreads(1,1,1)]void main(uint3 id:SV_DispatchThreadID){output[id.xy]=amount;}";
                                             Microsoft::WRL::ComPtr<ID3DBlob> inline_code;void* inline_shader=nullptr;void* inline_constants=nullptr;

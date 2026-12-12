@@ -213,23 +213,36 @@ HRESULT acquire_visible_heap(ID3D12Device* d3d12,const std::shared_ptr<VisibleHe
     out.size_class=size_class;out.step=kind.step;out.sampler=sampler;
     return S_OK;
 } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
-// Reference 1401faf90 collects descriptor sources before one native CopyDescriptors call.
+// Reference 1401faf90 gathers CPU sources into one contiguous destination range.
+// Split at a gap (for instance a directly written descriptor) or the source limit.
 struct DescriptorCopies {
     ID3D12Device* device;
-    D3D12_DESCRIPTOR_HEAP_TYPE type;
-    std::array<D3D12_CPU_DESCRIPTOR_HANDLE,128> destinations,sources;
+    UINT step;
+    D3D12_CPU_DESCRIPTOR_HANDLE first{};
+    std::array<D3D12_CPU_DESCRIPTOR_HANDLE,128> sources;
     UINT count=0;
-    DescriptorCopies(ID3D12Device* owner,D3D12_DESCRIPTOR_HEAP_TYPE kind):device(owner),type(kind) {}
+    DescriptorCopies(ID3D12Device* owner,UINT stride):device(owner),step(stride) {}
     void flush() {
-        if(count==1)device->CopyDescriptorsSimple(1,destinations[0],sources[0],type);
-        else if(count)device->CopyDescriptors(count,destinations.data(),nullptr,count,sources.data(),nullptr,type);
+        constexpr auto type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        if(count==1)device->CopyDescriptorsSimple(1,first,sources[0],type);
+        else if(count)device->CopyDescriptors(1,&first,&count,count,sources.data(),nullptr,type);
         count=0;
     }
     void copy(D3D12_CPU_DESCRIPTOR_HANDLE destination,D3D12_CPU_DESCRIPTOR_HANDLE source) {
-        if(count==sources.size())flush();
-        destinations[count]=destination;sources[count++]=source;
+        if(count && (count==sources.size() || destination.ptr!=first.ptr+SIZE_T(count)*step))flush();
+        if(!count)first=destination;
+        sources[count++]=source;
     }
 };
+// The shader-visible slice is immutable. Cache eviction drops only the device's
+// reference. Each command list pins the slice independently through its real fence.
+struct SamplerTable {
+    static constexpr UINT capacity=3*D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
+    VisibleHeap heap;
+    std::array<UINT64,capacity> identities{};
+    UINT count=0;
+};
+std::atomic<UINT64> descriptor_materializations{0};
 // Views share large CPU heaps: the NVIDIA 617 driver refuses a device's 4096th descriptor heap with E_OUTOFMEMORY.
 struct CpuDescriptorPool {
     std::mutex lock;
@@ -328,7 +341,8 @@ struct ConstantBlock {
 struct ConstantCursor {std::shared_ptr<ConstantPage> page;UINT64 at=0,remaining=0;};
 struct ConstantWindow {std::shared_ptr<ConstantPage> page;UINT64 size=0;};
 struct GraphicsSubmission : GraphicsCommands {
-    VisibleHeap resources,samplers;
+    VisibleHeap resources;
+    std::shared_ptr<const SamplerTable> samplers;
     std::vector<ConstantWindow> constant_windows;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
@@ -440,6 +454,10 @@ struct Device : GraphicsObject {
     std::atomic<GraphicsCallStream*> published_call_stream{nullptr};
     std::deque<GraphicsSubmission> submissions;
     std::shared_ptr<VisibleHeapPool> visible_heaps=std::make_shared<VisibleHeapPool>();
+    // Native draw and dispatch both hold list_execution. Deferred recording does not touch these caches.
+    std::array<std::shared_ptr<const SamplerTable>,32> sampler_tables{};
+    std::map<std::array<UINT,5>,CpuDescriptor> null_descriptors;
+    CpuDescriptor default_sampler;
     std::array<std::shared_ptr<CpuDescriptorPool>,D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES> cpu_descriptors{
         std::make_shared<CpuDescriptorPool>(),std::make_shared<CpuDescriptorPool>(),std::make_shared<CpuDescriptorPool>(),std::make_shared<CpuDescriptorPool>()};
     std::shared_ptr<ValueWrites> value_writes; // Pending writes keep it alive past the device.
@@ -600,6 +618,7 @@ struct alignas(64) Context : GraphicsObject {
             ID3D12RootSignature* root=nullptr;
             ID3D12DescriptorHeap* heaps[2]{};
             UINT heap_count=0;
+            std::array<UINT64,12> table_handles{};
             UINT rtv_count=0;
             std::array<D3D12_CPU_DESCRIPTOR_HANDLE,D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> rtvs{};
             D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
@@ -719,8 +738,53 @@ struct alignas(16) Sampler : GraphicsObject {
     D3D12_CPU_DESCRIPTOR_HANDLE host{};
     std::array<UINT32, 17> key{};
     std::array<UINT32,4> extended_descriptor{};
+    // A newly created sampler can reuse both a guest address and a CPU heap slot.
+    UINT64 identity = [] {static std::atomic<UINT64> next{0};return ++next;}();
 };
 static_assert(offsetof(Sampler, descriptor) == 32 && offsetof(Sampler, desc) == 48);
+
+// Reference 1401f9ea0 looks up a retained sampler table before copying new descriptors.
+// Graphics stages and compute may share an identical sequence. Table offsets are
+// applied by the caller when binding the current root signature.
+HRESULT acquire_sampler_table(Device* device,std::span<Sampler* const> inputs,std::shared_ptr<const SamplerTable>& out) try {
+    if(inputs.empty() || inputs.size()>SamplerTable::capacity)return E_INVALIDARG;
+    UINT64 key=inputs.size();
+    const auto identity=[](const Sampler* sampler)->UINT64 {return sampler ? sampler->identity:0;};
+    for(const auto* sampler:inputs)key=(key^identity(sampler))*1099511628211ull;
+    auto& cached=device->sampler_tables[(key^(key>>32))%device->sampler_tables.size()];
+    const UINT count=UINT(inputs.size());
+    if(cached && cached->count==count && std::equal(inputs.begin(),inputs.end(),cached->identities.begin(),
+        [&](const Sampler* sampler,UINT64 id){return identity(sampler)==id;})) {
+        out=cached;return S_OK;
+    }
+    auto table=std::make_shared<SamplerTable>();
+    constexpr auto kind=D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    const auto hr=acquire_visible_heap(device->d3d12,device->visible_heaps,kind,count,table->heap);
+    if(FAILED(hr))return hr;
+    std::array<D3D12_CPU_DESCRIPTOR_HANDLE,SamplerTable::capacity> sources;
+    for(UINT i=0;i<count;++i) {
+        table->identities[i]=identity(inputs[i]);
+        if(inputs[i]) {sources[i]=inputs[i]->host;continue;}
+        // Reference 14047e300, constants 140721c60 and 140722050. A missing slot
+        // selects the device's default sampler, including gaps in a compute range.
+        if(!device->default_sampler) {
+            const auto allocated=allocate_cpu_descriptor(device->d3d12,device->cpu_descriptors[kind],kind,device->default_sampler);
+            if(FAILED(allocated))return allocated;
+            constexpr auto clamp=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            const D3D12_SAMPLER_DESC desc{D3D12_FILTER_MIN_MAG_MIP_LINEAR,clamp,clamp,clamp,0,1,
+                D3D12_COMPARISON_FUNC_NEVER,{1,1,1,1},-D3D11_FLOAT32_MAX,D3D11_FLOAT32_MAX};
+            device->d3d12->CreateSampler(&desc,device->default_sampler.handle);
+        }
+        sources[i]=device->default_sampler.handle;
+    }
+    table->count=count;
+    const auto first=table->heap.cpu();
+    if(count==1)device->d3d12->CopyDescriptorsSimple(1,first,sources[0],kind);
+    else device->d3d12->CopyDescriptors(1,&first,&count,count,sources.data(),nullptr,kind);
+    descriptor_materializations.fetch_add(1,std::memory_order_relaxed);
+    cached=std::move(table);out=cached;
+    return S_OK;
+} catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
 struct BlendState : GraphicsObject {
     Device* device = nullptr;
     void* private_data = nullptr;
@@ -1536,6 +1600,32 @@ bool write_null_view(Device* device,const D3D11_SHADER_INPUT_BIND_DESC* binding,
     else if(dimension==D3D_SRV_DIMENSION_TEXTURECUBE) {desc.ViewDimension=D3D12_SRV_DIMENSION_TEXTURECUBE;desc.TextureCube.MipLevels=1;}
     else return false;
     device->d3d12->CreateShaderResourceView(nullptr,&desc,handle);
+    return true;
+}
+
+// Reference 1401faf90 / 1401fb220 source missing SRVs and UAVs from the device.
+// Include the reflected stride for structured views. Unusual or excessive layouts
+// can still use the original direct write without growing the cache indefinitely.
+bool queue_null_view(Device* device,const D3D11_SHADER_INPUT_BIND_DESC* binding,bool uav,
+                     D3D12_CPU_DESCRIPTOR_HANDLE destination,DescriptorCopies& copies) {
+    const std::array<UINT,5> key{UINT(uav),binding ? UINT(binding->Type):UINT_MAX,
+        binding ? UINT(binding->Dimension):0,binding ? UINT(binding->ReturnType):0,binding ? binding->NumSamples:0};
+    auto& cache=device->null_descriptors;
+    const auto hit=cache.find(key);
+    if(hit!=cache.end()) {
+        copies.copy(destination,hit->second.handle);
+        return true;
+    }
+    constexpr auto kind=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    CpuDescriptor source;
+    if(cache.size()>=256 || FAILED(allocate_cpu_descriptor(device->d3d12,device->cpu_descriptors[kind],kind,source)))
+        return write_null_view(device,binding,uav,destination);
+    if(!write_null_view(device,binding,uav,source.handle))return false;
+    try {
+        const auto inserted=cache.emplace(key,std::move(source));
+        copies.copy(destination,inserted.first->second.handle);
+        descriptor_materializations.fetch_add(1,std::memory_order_relaxed);
+    } catch(const std::bad_alloc&) {return write_null_view(device,binding,uav,destination);}
     return true;
 }
 template<UINT Stage>
@@ -6563,18 +6653,29 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     }
     const auto pipeline_ready=measure ? timing_tick() : 0;
     if(FAILED(hr)) return failed(hr,__LINE__);
-    VisibleHeap resource_heap,sampler_heap;
+    VisibleHeap resource_heap;
+    std::shared_ptr<const SamplerTable> sampler_heap;
     std::vector<ConstantWindow> constant_windows;
     std::vector<std::pair<ConstantCacheKey,D3D12_CONSTANT_BUFFER_VIEW_DESC>> draw_constant_cache;
     if(resources) hr=acquire_visible_heap(self->device->d3d12,self->device->visible_heaps,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,resources,resource_heap);
-    if(SUCCEEDED(hr) && samplers) hr=acquire_visible_heap(self->device->d3d12,self->device->visible_heaps,D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,samplers,sampler_heap);
+    if(SUCCEEDED(hr) && samplers) {
+        if(samplers>SamplerTable::capacity)return unsupported(__LINE__);
+        std::array<Sampler*,SamplerTable::capacity> inputs{};
+        for(UINT t=0;t<table_count;++t)if(tables[t].kind==2) {
+            const auto& table=tables[t];
+            const auto& bound=table.stage==2 ? self->geometry_samplers : table.stage==1 ? self->vertex_samplers : self->pixel_samplers;
+            UINT slot=table.offset;
+            for(const UINT i:table.source->slots)inputs[slot++]=bound[i];
+        }
+        hr=acquire_sampler_table(self->device,{inputs.data(),samplers},sampler_heap);
+    }
     if(FAILED(hr)) return failed(hr,__LINE__);
     for(UINT t=0;t<table_count;++t) {
-        const auto& table=tables[t];const auto type=table.kind==2 ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        DescriptorCopies copies{self->device->d3d12,type};
-        const auto& heap_slice=(table.kind==2 ? sampler_heap : resource_heap);
-        const UINT step=heap_slice.step;
-        auto handle=heap_slice.cpu();handle.ptr+=SIZE_T(table.offset)*step;
+        const auto& table=tables[t];
+        if(table.kind==2)continue;
+        const UINT step=resource_heap.step;
+        DescriptorCopies copies{self->device->d3d12,step};
+        auto handle=resource_heap.cpu();handle.ptr+=SIZE_T(table.offset)*step;
         const auto& slots=table.source->slots;
         const auto& reflected_indices=table.source->reflected_indices;
         const auto& shader_bindings=self->shaders[table.stage]->bindings;
@@ -6597,7 +6698,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
             } else if(table.kind==1) {
                 auto* view=self->shader_resources[table.stage==2 ? 3 : table.stage==1 ? 0 : 4][i];
                 if(!view) {
-                    if(!write_null_view(self->device,&shader_bindings[reflected_indices[at]],false,handle)) return unsupported(__LINE__);
+                    if(!queue_null_view(self->device,&shader_bindings[reflected_indices[at]],false,handle,copies)) return unsupported(__LINE__);
                     continue;
                 }
                 if(!view->heap) return unsupported(__LINE__);
@@ -6614,7 +6715,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
             } else if(table.kind==3) {
                 auto* view=self->pixel_uavs[i];
                 if(!view) {
-                    if(!write_null_view(self->device,&shader_bindings[reflected_indices[at]],true,handle)) return unsupported(__LINE__);
+                    if(!queue_null_view(self->device,&shader_bindings[reflected_indices[at]],true,handle,copies)) return unsupported(__LINE__);
                     continue;
                 }
                 if(view->resource->vtable==texture_vtable().data()) {
@@ -6625,12 +6726,6 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
                 } else return unsupported(__LINE__);
                 if(view->counter_buffer && !use(view->counter_buffer,false,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) return DXGI_ERROR_INVALID_CALL;
                 copies.copy(handle,view->host);
-            } else {
-                auto* sampler=table.stage==2 ? self->geometry_samplers[i] : table.stage==1 ? self->vertex_samplers[i] : self->pixel_samplers[i];if(!sampler) {
-                    if(graphics_diagnostics.load()) std::fprintf(stderr,"xone-era: draw missing sampler stage=%u slot=%u\n",table.stage,i);
-                    return unsupported(__LINE__);
-                }
-                copies.copy(handle,sampler->host);
             }
         }
         copies.flush();
@@ -6882,27 +6977,33 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         self->command_list->SetPipelineState(compiled.Get());
         if(cmd_state)cmd_state->pso=compiled.Get();
     }
-    if(!valid_state || cmd_state->root!=root.Get()) {
+    const bool same_root=valid_state && cmd_state->root==root.Get();
+    if(!same_root) {
         self->command_list->SetGraphicsRootSignature(root.Get());
         if(cmd_state)cmd_state->root=root.Get();
     }
     ID3D12DescriptorHeap* heaps[2]{};UINT heap_count=0;
-    if(resource_heap) heaps[heap_count++]=resource_heap.Get();if(sampler_heap) heaps[heap_count++]=sampler_heap.Get();
+    if(resource_heap) heaps[heap_count++]=resource_heap.Get();if(sampler_heap) heaps[heap_count++]=sampler_heap->heap.Get();
     if(cmd_state && !valid_state) {
         // Reset creates a command list with no bound heaps. A draw using no tables must
         // not validate heap pointers left over from an earlier recording in this cache.
         cmd_state->heap_count=0;cmd_state->heaps[0]=cmd_state->heaps[1]=nullptr;
     }
-    if(heap_count && (!valid_state || cmd_state->heap_count!=heap_count || cmd_state->heaps[0]!=heaps[0] || (heap_count>1 && cmd_state->heaps[1]!=heaps[1]))) {
+    const bool same_heaps=valid_state && cmd_state->heap_count==heap_count && cmd_state->heaps[0]==heaps[0] &&
+        (heap_count<2 || cmd_state->heaps[1]==heaps[1]);
+    if(heap_count && !same_heaps) {
         self->command_list->SetDescriptorHeaps(heap_count,heaps);
         if(cmd_state){cmd_state->heap_count=heap_count;cmd_state->heaps[0]=heaps[0];cmd_state->heaps[1]=heaps[1];}
     }
     for(UINT t=0;t<table_count;++t) {
         const auto& table=tables[t];
-        const auto& heap_slice=(table.kind==2 ? sampler_heap : resource_heap);
+        const auto& heap_slice=(table.kind==2 ? sampler_heap->heap : resource_heap);
         auto handle=heap_slice.gpu();
         handle.ptr+=UINT64(table.offset)*heap_slice.step;
+        // Root or heap changes invalidate every table, even with an unchanged GPU address.
+        if(same_root && same_heaps && cmd_state->table_handles[t]==handle.ptr)continue;
         self->command_list->SetGraphicsRootDescriptorTable(t,handle);
+        if(cmd_state)cmd_state->table_handles[t]=handle.ptr;
     }
     std::array<D3D12_CPU_DESCRIPTOR_HANDLE,D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> outputs{};
     for(UINT i=0;i<num_rtvs;++i) outputs[i]=self->render_targets[i]->host;
@@ -7188,16 +7289,14 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
     ID3D12CommandSignature* signature=nullptr;
     if(indirect){hr=indirect_signature(self->device,2,&signature);if(FAILED(hr))return TMPFAIL(hr);}
     const UINT resources=counts[0]+counts[1]+counts[2];
-    VisibleHeap resource_heap,sampler_heap;
+    VisibleHeap resource_heap;
+    std::shared_ptr<const SamplerTable> sampler_heap;
     std::vector<ConstantWindow> constant_windows;
     if(resources) hr=acquire_visible_heap(self->device->d3d12,self->device->visible_heaps,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,resources,resource_heap);
-    if(SUCCEEDED(hr) && counts[3]) {
-        hr=acquire_visible_heap(self->device->d3d12,self->device->visible_heaps,D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,counts[3],sampler_heap);
-    }
+    if(SUCCEEDED(hr) && counts[3])hr=acquire_sampler_table(self->device,{self->compute_samplers.data(),counts[3]},sampler_heap);
     if(FAILED(hr)) return TMPFAIL(hr);
-    const UINT resource_stride=self->device->d3d12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    const UINT sampler_stride=self->device->d3d12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-    DescriptorCopies resource_copies{self->device->d3d12,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV};
+    const UINT resource_stride=resource_heap.step;
+    DescriptorCopies resource_copies{self->device->d3d12,resource_stride};
     UINT offset=0;
     for(UINT kind=0;kind<3;++kind) for(UINT i=0;i<counts[kind];++i,++offset) {
         auto destination=resource_heap.cpu();destination.ptr+=SIZE_T(offset)*resource_stride;
@@ -7217,7 +7316,7 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
                     if(binding.Type!=D3D_SIT_CBUFFER && binding.Type!=D3D_SIT_SAMPLER && is_uav==(kind==1) &&
                         i>=binding.BindPoint && i-binding.BindPoint<binding.BindCount) declared=&binding;
                 }
-                if(!write_null_view(self->device,declared,kind==1,destination)) return unsupported(__LINE__);
+                if(!queue_null_view(self->device,declared,kind==1,destination,resource_copies)) return unsupported(__LINE__);
                 continue;
             }
             if(!view->resource || !view->heap) return unsupported(__LINE__);
@@ -7234,13 +7333,6 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
         }
     }
     resource_copies.flush();
-    DescriptorCopies sampler_copies{self->device->d3d12,D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER};
-    for(UINT i=0;i<counts[3];++i) {
-        auto* sampler=self->compute_samplers[i];if(!sampler) return unsupported(__LINE__);
-        auto destination=sampler_heap.cpu();destination.ptr+=SIZE_T(i)*sampler_stride;
-        sampler_copies.copy(destination,sampler->host);
-    }
-    sampler_copies.flush();
     if(!self->submission_fence) hr=self->device->d3d12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&self->submission_fence));
     if(SUCCEEDED(hr) && !self->command_allocator) hr=self->device->d3d12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&self->command_allocator));
     if(SUCCEEDED(hr)) {
@@ -7271,11 +7363,11 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
     self->command_list->SetPipelineState(pipeline.Get());
     self->command_list->SetComputeRootSignature(root.Get());
     ID3D12DescriptorHeap* heaps[2]{};UINT heap_count=0;
-    if(resource_heap) heaps[heap_count++]=resource_heap.Get();if(sampler_heap) heaps[heap_count++]=sampler_heap.Get();
+    if(resource_heap) heaps[heap_count++]=resource_heap.Get();if(sampler_heap) heaps[heap_count++]=sampler_heap->heap.Get();
     if(heap_count) self->command_list->SetDescriptorHeaps(heap_count,heaps);
     UINT parameter=0;offset=0;
     for(UINT kind=0;kind<4;++kind) if(counts[kind]) {
-        auto handle=kind==3 ? sampler_heap.gpu() : resource_heap.gpu();
+        auto handle=kind==3 ? sampler_heap->heap.gpu() : resource_heap.gpu();
         if(kind!=3) {handle.ptr+=UINT64(offset)*resource_stride;offset+=counts[kind];}
         self->command_list->SetComputeRootDescriptorTable(parameter++,handle);
     }
@@ -9187,6 +9279,7 @@ HRESULT WINAPI D3D11XCreateDeviceX(const CreateParameters* parameters, void** de
 } // namespace
 
 void set_d3d11x_trap_handler(D3D11XTrapHandler handler) { trap_handler.store(handler); }
+UINT64 graphics_descriptor_materializations() {return descriptor_materializations.load(std::memory_order_relaxed);}
 UINT64 graphics_queued_ia_uploads() {return queued_ia_uploads.load(std::memory_order_relaxed);}
 UINT64 graphics_queued_snapshot_recycles() {return queued_snapshot_recycles.load(std::memory_order_relaxed);}
 UINT64 graphics_queued_placement_inputs() {return queued_placement_inputs.load(std::memory_order_relaxed);}

@@ -155,7 +155,8 @@ struct HostInput {
         const DWORD n = GetEnvironmentVariableW(L"XONE_ERA_AUTO_A", value, 16);
         return n && n < 16 ? DWORD(wcstoul(value, nullptr, 10)) : 0ul;
     }();
-    // Opt-in integration input on the existing test pad; never overrides a physical controller.
+    // Timed drive alone leaves a connected physical controller in control.
+    // An explicit supervisor event isolates the test slot, including rumble.
     // XONE_ERA_TEST_DRIVE_AFTER_MS moves the A-to-drive switch (default 120000) for slow storage mounts.
     const DWORD drive_after = [] {
         wchar_t value[16]{};const DWORD n=GetEnvironmentVariableW(L"XONE_ERA_TEST_DRIVE_AFTER_MS",value,16);
@@ -170,20 +171,50 @@ struct HostInput {
         std::fprintf(stderr,"xone-era: synthetic test-pad drive enabled for %lu ms; controls begin after %lu ms\n",duration,drive_after);
         return DWORD(duration);
     }();
+    // A test supervisor can delay the scripted drive past a slow menu. This
+    // opt-in gate never consumes input from a connected physical controller.
+    const HANDLE drive_ready=[this]() -> HANDLE {
+        if(!test_drive)return nullptr;
+        wchar_t name[260]{};
+        const DWORD length=GetEnvironmentVariableW(L"XONE_ERA_TEST_DRIVE_EVENT",name,260);
+        if(!length)return nullptr;
+        const auto event=length<260 ? OpenEventW(SYNCHRONIZE,FALSE,name):nullptr;
+        if(!event) {
+            std::fputs("xone-era: test-pad start event unavailable, drive disabled\n",stderr);
+            return INVALID_HANDLE_VALUE;
+        }
+        return event;
+    }();
     const ULONGLONG test_start=GetTickCount64();
+    std::atomic<ULONGLONG> drive_start{0};
+    std::atomic<bool> menu_press_reported{false};
+    bool scripted(DWORD index) const {return !index && drive_ready && drive_ready!=INVALID_HANDLE_VALUE;}
     bool available() const {return native.api || get;}
     DWORD state(DWORD index, XINPUT_STATE* out,const std::shared_ptr<HostGamepad>* retained=nullptr,RawGamepadReading* precise=nullptr) {
-        const DWORD error = native.api ? native.read(retained ? *retained:native.pad(index),out,precise):
+        const DWORD error = scripted(index) ? ERROR_DEVICE_NOT_CONNECTED:
+            native.api ? native.read(retained ? *retained:native.pad(index),out,precise):
             get ? get(index,out):ERROR_PROC_NOT_FOUND;
         if ((!auto_a && !test_drive) || index) return error;
         if (error == ERROR_DEVICE_NOT_CONNECTED) *out = {};
         else if (error) return error;
         if(test_drive && error==ERROR_SUCCESS)return error;
         const auto elapsed=GetTickCount64()-test_start;
-        if(auto_a && (!test_drive || elapsed<drive_after) && GetTickCount64() % (auto_a < 300 ? 300 : auto_a) < 150)
+        auto start=drive_ready ? drive_start.load():ULONGLONG(drive_after);
+        if(!start && drive_ready!=INVALID_HANDLE_VALUE && elapsed>=drive_after && elapsed<test_drive &&
+            WaitForSingleObject(drive_ready,0)==WAIT_OBJECT_0) {
+            if(drive_start.compare_exchange_strong(start,elapsed)) {
+                start=elapsed;
+                std::fprintf(stderr,"xone-era: synthetic test-pad drive started elapsed_ms=%llu\n",start);
+            }
+        }
+        const bool menu=!test_drive || (elapsed<test_drive && (!start || elapsed<start));
+        if(auto_a && menu && GetTickCount64() % (auto_a < 300 ? 300 : auto_a) < 150) {
             out->Gamepad.wButtons |= XINPUT_GAMEPAD_A;
-        if(test_drive && error==ERROR_DEVICE_NOT_CONNECTED && elapsed>=drive_after && elapsed<test_drive) {
-            const auto phase=(elapsed-drive_after)%16000;
+            if(precise && scripted(index) && !menu_press_reported.exchange(true))
+                std::fprintf(stderr,"xone-era: scripted pad 0 menu A read elapsed_ms=%llu\n",elapsed);
+        }
+        if(test_drive && error==ERROR_DEVICE_NOT_CONNECTED && start && elapsed>=start && elapsed<test_drive) {
+            const auto phase=(elapsed-start)%16000;
             out->Gamepad.bRightTrigger=phase<8000 || phase>=12000 ? 255:0;
             out->Gamepad.sThumbLX=phase>=6000 && phase<8000 ? 16384:phase>=12000 ? -16384:0;
         }
@@ -191,11 +222,12 @@ struct HostInput {
         return ERROR_SUCCESS;
     }
     HRESULT rumble(DWORD index,const std::shared_ptr<HostGamepad>& pad,const std::array<float,4>& levels,UINT* unavailable=nullptr) const {
-        const UINT motors=native.api ? (pad ? UINT(pad->device->GetDeviceInfo()->supportedRumbleMotors):0u):
+        const UINT motors=scripted(index) ? 0u:native.api ? (pad ? UINT(pad->device->GetDeviceInfo()->supportedRumbleMotors):0u):
             UINT(GameInputRumbleLowFrequency|GameInputRumbleHighFrequency);
         GameInputRumbleParams request{};UINT missing=0;
         const auto hr=prepare_host_rumble(motors,levels,request,missing);if(FAILED(hr))return hr;
         if(unavailable)*unavailable=missing;
+        if(scripted(index))return hr; // The virtual pad has no physical motors.
         if(native.api) {
             if(!pad || !(pad->device->GetDeviceStatus()&GameInputDeviceConnected))return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
             pad->device->SetRumbleState(&request);return S_OK;
@@ -207,6 +239,7 @@ struct HostInput {
         return HRESULT_FROM_WIN32(error);
     }
     ~HostInput() {
+        if(drive_ready && drive_ready!=INVALID_HANDLE_VALUE)CloseHandle(drive_ready);
         if(vibration_work) {WaitForThreadpoolWorkCallbacks(vibration_work,TRUE);CloseThreadpoolWork(vibration_work);}
         if (module) FreeLibrary(module);
     }
@@ -596,7 +629,9 @@ HRESULT poll_title_input() try {
     {
         std::lock_guard lock(input_mutex);
         for (DWORD index = 0; index < XUSER_MAX_COUNT; ++index) {
-            const auto device=host().native.pad(index);
+            // Do not replace scripted axes with GameInput's precise physical
+            // reading, or re-enumerate this virtual controller on hotplug.
+            const auto device=host().scripted(index) ? std::shared_ptr<HostGamepad>{}:host().native.pad(index);
             if(host().native.api)current[index]=device && (device->device->GetDeviceStatus()&GameInputDeviceConnected);
             else {
                 XINPUT_STATE state{};const auto error=host().state(index,&state);

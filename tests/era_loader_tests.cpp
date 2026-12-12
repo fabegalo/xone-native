@@ -505,10 +505,20 @@ int main(int argc, char** argv) {
         return failures ? 1:0;
     }
 
-    if ((argc==3 || (argc==4 && std::string(argv[3])=="--rumble")) && std::string(argv[1])=="--host-input") {
+    const bool scripted_input=argc==3 && std::string(argv[1])=="--scripted-input";
+    if (scripted_input || ((argc==3 || (argc==4 && std::string(argv[3])=="--rumble")) && std::string(argv[1])=="--host-input")) {
         using namespace xboxone::era;
         std::cout<<std::unitbuf;
-        if(GetEnvironmentVariableW(L"XONE_ERA_AUTO_A",nullptr,0) || GetEnvironmentVariableW(L"XONE_ERA_TEST_DRIVE_MS",nullptr,0)) {
+        struct Gate {HANDLE event=nullptr;~Gate(){if(event)CloseHandle(event);}} gate;
+        if(scripted_input) {
+            const auto name=L"Local\\xone-era-pad-test-"+std::to_wstring(GetCurrentProcessId());
+            gate.event=CreateEventW(nullptr,TRUE,FALSE,name.c_str());
+            if(!gate.event || GetLastError()==ERROR_ALREADY_EXISTS ||
+                !SetEnvironmentVariableW(L"XONE_ERA_TEST_DRIVE_EVENT",name.c_str()) ||
+                !SetEnvironmentVariableW(L"XONE_ERA_AUTO_A",L"400") ||
+                !SetEnvironmentVariableW(L"XONE_ERA_TEST_DRIVE_AFTER_MS",L"10000") ||
+                !SetEnvironmentVariableW(L"XONE_ERA_TEST_DRIVE_MS",L"30000"))return 1;
+        } else if(GetEnvironmentVariableW(L"XONE_ERA_AUTO_A",nullptr,0) || GetEnvironmentVariableW(L"XONE_ERA_TEST_DRIVE_MS",nullptr,0)) {
             std::cerr<<"physical input validation refuses synthetic test-pad settings\n";return 2;
         }
         const auto initialized=RoInitialize(RO_INIT_MULTITHREADED);if(FAILED(initialized))return 1;
@@ -521,11 +531,24 @@ int main(int argc, char** argv) {
         if(FAILED(get_view(factory.Get(),view.GetAddressOf())))return 1;
         auto** table=*reinterpret_cast<void***>(view.Get());UINT count=0;
         if(FAILED(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,UINT*)>(table[7])(view.Get(),&count)))return 1;
-        std::cout<<"physical gamepads="<<count<<'\n';if(!count)return 2;
+        std::cout<<(scripted_input ? "test session gamepads=":"physical gamepads=")<<count<<'\n';if(!count)return 2;
         Microsoft::WRL::ComPtr<IUnknown> pad;
         if(FAILED(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,UINT,IUnknown**)>(table[6])(view.Get(),0,pad.GetAddressOf())))return 1;
         auto** methods=*reinterpret_cast<void***>(pad.Get());RawGamepadReading reading{};
         const auto read=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,RawGamepadReading*)>(methods[8]);
+        if(scripted_input) {
+            bool pressed=false,released=false;
+            const auto begin=GetTickCount64();
+            do {
+                if(read(pad.Get(),&reading)!=S_OK || !reading.timestamp || reading.right_trigger!=0 || reading.left_x!=0)return 1;
+                pressed|=reading.buttons==0x10;released|=pressed && !reading.buttons;
+                Sleep(20);
+            } while(GetTickCount64()-begin<10250);
+            check(pressed && released,"virtual A reaches the title and releases while the menu is waiting");
+            check(SetEvent(gate.event) && read(pad.Get(),&reading)==S_OK && !reading.buttons &&
+                reading.right_trigger==1.f && reading.left_x==0.f,"steering begins at phase zero only after the supervisor signals");
+            return failures ? 1:0;
+        }
         check(read(pad.Get(),&reading)==S_OK && reading.timestamp,"physical pad reads through the title ABI");
         std::cout<<"buttons="<<reading.buttons<<" triggers="<<reading.left_trigger<<'/'<<reading.right_trigger<<'\n';
         if(argc==4 && !failures) {

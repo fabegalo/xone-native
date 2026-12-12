@@ -357,11 +357,25 @@ void TextureLayoutTransfer::retile_samples(ID3D12GraphicsCommandList* list,ID3D1
     if(cpu_readback)list->CopyBufferRegion(readback_.Get(),0,tiled_.Get(),0,tiled_bytes_);
     layout_transition(list,tiled_.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
 }
-HRESULT TextureLayoutTransfer::prepare(const void* canonical,bool full_overwrite) {
-    if(!canonical || !program_)return E_INVALIDARG;
+HRESULT TextureLayoutTransfer::prepare(const void* canonical,bool full_overwrite,std::span<const TextureBackingSpan> backing) {
+    if(!program_ || (!canonical && (backing.empty() || !full_overwrite)))return E_INVALIDARG;
     void* mapped=nullptr;const D3D12_RANGE no_read{0,0};const auto hr=upload_->Map(0,&no_read,&mapped);
     if(FAILED(hr))return hr;
-    if(full_overwrite) {
+    if(full_overwrite && !backing.empty()) {
+        // Padding and backing spans are both in canonical order. Preserve every gap
+        // directly from the protected mirrors, including gaps that cross a page.
+        auto span=backing.begin();
+        for(const auto& [offset,bytes]:padding_)for(SIZE_T at=offset;at<offset+bytes;) {
+            while(span!=backing.end() && at>=span->logical+span->length)++span;
+            if(span==backing.end() || !span->view || at<span->logical) {
+                upload_->Unmap(0,nullptr);return E_INVALIDARG;
+            }
+            const auto within=at-span->logical;
+            const auto count=(std::min)(offset+bytes-at,span->length-within);
+            std::memcpy(static_cast<BYTE*>(mapped)+at,static_cast<const BYTE*>(span->view.get())+span->offset+within,count);
+            at+=count;
+        }
+    } else if(full_overwrite) {
         for(const auto& [offset,bytes]:padding_)std::memcpy(static_cast<unsigned char*>(mapped)+offset,static_cast<const unsigned char*>(canonical)+offset,bytes);
     } else std::memcpy(mapped,canonical,tiled_bytes_);
     if(tiled_bytes_%4)std::memset(static_cast<unsigned char*>(mapped)+tiled_bytes_,0,4-tiled_bytes_%4);

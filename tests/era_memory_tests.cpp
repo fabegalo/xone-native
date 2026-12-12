@@ -3928,6 +3928,23 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         check(!std::memcmp(mapped,expected.data(),bytes),sparse ? "sparse atomic stencil scatter preserves every unmapped byte" :
             "stencil scatter preserves partial words and intervening depth words");
         transfer.readback()->Unmap(0,nullptr);
+        // Only layout padding survives a full overwrite. Split a gap between
+        // two different mirror views, with a nonzero offset in the second.
+        auto left=std::make_shared<std::vector<BYTE>>(expected.begin(),expected.begin()+3);
+        auto right=std::make_shared<std::vector<BYTE>>(expected.begin()+2,expected.end());
+        const TextureBackingSpan spans[]{
+            {std::shared_ptr<void>(left,left->data()),0,3,0},
+            {std::shared_ptr<void>(right,right->data()),1,bytes-3,3}};
+        check(transfer.prepare(nullptr,true,{spans,1})==E_INVALIDARG,"missing padding backing is rejected");
+        (*left)[2]=expected[2]=0xb4;(*right)[1]=expected[3]=0x83;
+        if(transfer.prepare(nullptr,true,spans)!=S_OK || FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)))return fail(__LINE__);
+        transfer.retile_samples(list.Get(),array.Get());
+        if(FAILED(list->Close()))return fail(__LINE__);
+        queue->ExecuteCommandLists(1,lists);
+        if(FAILED(queue->Signal(fixture_fence.Get(),value+1)) || FAILED(fixture_fence->SetEventOnCompletion(value+1,nullptr)) ||
+            FAILED(transfer.readback()->Map(0,nullptr,&mapped)))return fail(__LINE__);
+        check(!std::memcmp(mapped,expected.data(),bytes),"discarded multisample images preserve padding across disjoint physical views");
+        transfer.readback()->Unmap(0,nullptr);
     }
     if(!bgra_only) {
         constexpr SIZE_T image_bytes=4u<<20,region_bytes=image_bytes+65536;

@@ -11,6 +11,7 @@
 namespace xboxone::era {
 struct TitleTextureSampleOffsets;
 struct TextureLayoutProgram;
+struct TextureBackingSpan { std::shared_ptr<void> view; SIZE_T offset,length,logical; };
 // Exact byte transport using verified offsets, not texture sampling or color math.
 // The caller supplies texture states and retains its normal submission fence.
 class TextureLayoutTransfer {
@@ -21,7 +22,7 @@ public:
     TextureLayoutTransfer& operator=(const TextureLayoutTransfer&)=delete;
     HRESULT initialize(ID3D12Device* device,std::span<const UINT32> offsets,UINT width,UINT height,
                        const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint,SIZE_T tiled_bytes);
-    HRESULT prepare(const void* canonical,bool full_overwrite=false);
+    HRESULT prepare(const void* canonical,bool full_overwrite=false,std::span<const TextureBackingSpan> backing={});
     HRESULT initialize_samples(ID3D12Device*,const TitleTextureSampleOffsets&,UINT width,UINT height,
                                std::span<const D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints,SIZE_T tiled_bytes,std::shared_ptr<void> owner);
     HRESULT validate_samples(const void* canonical,bool bypass_htile) const;

@@ -297,8 +297,7 @@ struct GpuWindow {
     // Snapshot uploads still referenced by in-flight submissions, reused once their fence passes.
     struct SpareUpload { Microsoft::WRL::ComPtr<ID3D12Resource> resource; Microsoft::WRL::ComPtr<ID3D12Fence> fence; UINT64 value = 0; };
     std::vector<SpareUpload> spare_uploads;
-    struct Segment { std::shared_ptr<void> view; SIZE_T offset, length, logical; };
-    std::vector<Segment> segments;
+    std::vector<TextureBackingSpan> segments;
 };
 using GpuWindows = std::multimap<std::pair<SIZE_T, SIZE_T>, GpuWindow>;
 struct CoherenceReadback {
@@ -3985,6 +3984,13 @@ static HRESULT prepare_texture_upload(GpuWindow& window, void* canonical,const T
                     d.Format,UINT(gpu_allowed),UINT(input!=nullptr),UINT(window.sample_array!=nullptr),UINT(window.texture.sample_offsets!=nullptr),
                     UINT(window.sample_layout_refused),UINT(window.sample_layout_transfer!=nullptr),UINT(discard_contents),UINT(clear.bypass_htile));
         }
+        auto prepare_layout=[&](TextureLayoutTransfer& transfer) {
+            if(canonical)return transfer.prepare(canonical,discard_contents);
+            // An independent image sharing ESRAM can publish from a fault on
+            // its DDR tail. Serialize mirror reads with that publication.
+            std::lock_guard guard(memory_mutex);
+            return transfer.prepare(nullptr,discard_contents,window.segments);
+        };
         if(gpu_allowed && !cpu_layout && !input && window.sample_array && window.texture.sample_offsets && !window.sample_layout_refused) {
             if(!window.sample_layout_transfer) {
                 TitleTextureSampleOffsets offsets;
@@ -4008,7 +4014,7 @@ static HRESULT prepare_texture_upload(GpuWindow& window, void* canonical,const T
                 if(!discard_contents) {
                     const auto valid=window.sample_layout_transfer->validate_samples(canonical,clear.bypass_htile);if(FAILED(valid))return valid;
                 }
-                const auto result=window.sample_layout_transfer->prepare(canonical);if(FAILED(result))return result;
+                const auto result=prepare_layout(*window.sample_layout_transfer);if(FAILED(result))return result;
                 window.gpu_sample_layout_active=true;
                 if(!discard_contents)return S_OK;
             }
@@ -4033,7 +4039,7 @@ static HRESULT prepare_texture_upload(GpuWindow& window, void* canonical,const T
                 }
             }
             if(window.layout_transfer) {
-                const HRESULT hr=window.layout_transfer->prepare(canonical,discard_contents);if(FAILED(hr))return hr;
+                const HRESULT hr=prepare_layout(*window.layout_transfer);if(FAILED(hr))return hr;
                 window.gpu_layout_active=true;return S_OK;
             }
         }
@@ -4256,7 +4262,11 @@ HRESULT begin_title_gpu_texture(TitleGpuResource& texture, ID3D12GraphicsCommand
     }
     TMPS[4]=TMPT();
     std::vector<unsigned char> incoming;
-    if(window->tracked) try {
+    if(window->tracked && discard_contents && !input) {
+        // A full write only needs layout padding. The preparation gate keeps
+        // the physical mirrors pinned until the transfer has read those gaps.
+        canonical=nullptr;
+    } else if(window->tracked) try {
         incoming.resize(texture.size);mirror_copy(*window,incoming.data(),false);canonical=incoming.data();
     } catch(const std::bad_alloc&) {
         release_physical(*window,&texture,false);window->active=nullptr;window->list.Reset();window->preparing=false;memory_changed.notify_all();return E_OUTOFMEMORY;

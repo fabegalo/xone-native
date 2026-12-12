@@ -5984,8 +5984,8 @@ HRESULT capture_queued_constants(std::span<const QueuedConstant> constants) {
 }
 template<class Run> void post_queued_graphics(GraphicsCallStream* stream,Run operation,std::shared_ptr<void> reservation,bool preserve_batch,LONGLONG started,SIZE_T payload_bytes) {
     const bool measure=started!=0;
-    // The callable handles failures before packaged_task can hide them in an unobserved future.
-    stream->submit([operation=std::move(operation),reservation=std::move(reservation),preserve_batch,measure]() mutable noexcept {
+    // A posted packet must report errors on the worker before releasing its reservation.
+    stream->post([operation=std::move(operation),reservation=std::move(reservation),preserve_batch,measure]() mutable noexcept {
         OperationTiming worker(measure ? &graphics_work_ticks:nullptr);
         try {
             if(!preserve_batch)drain_title_gpu_batch();

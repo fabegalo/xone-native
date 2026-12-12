@@ -439,6 +439,17 @@ int main(int argc, char** argv) {
             "graphics stream shutdown drains submitted commands before releasing storage");
         drained.get();
         check(retained.expired(),"retired graphics commands release retained resources");
+        {
+            GraphicsCallStream stream;
+            auto owner=std::make_shared<int>(42);std::weak_ptr<int> pending=owner;
+            std::atomic<int> seen=0;
+            stream.post([data=std::move(owner),&seen]() noexcept {seen=*data;},64);
+            check(stream.invoke([&]{return seen.load()==42 && pending.expired();}),
+                "posted work retires its owner before the next result-bearing command");
+            bool refused=false;
+            try {stream.post([]() noexcept {},GraphicsCallStream::payload_capacity+1);}catch(const std::length_error&){refused=true;}
+            check(refused,"posted work observes the same payload limit");
+        }
         std::atomic<UINT> drains{0};std::atomic<bool> drain_thread{true};
         {
             GraphicsCallStream stream([&] {++drains;if(std::this_thread::get_id()==producer)drain_thread=false;});

@@ -6,6 +6,7 @@
 #include <deque>
 #include <future>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -36,21 +37,26 @@ public:
         {std::lock_guard lock(mutex_);drain_requested_=true;}
         ready_.notify_one();
     }
-    template<class F> auto submit(F&& operation,std::size_t payload_bytes=0) -> std::future<std::invoke_result_t<F>> {
+    // Packets whose errors are handled by the worker need no promise or future.
+    template<class F> void post(F&& operation,std::size_t payload_bytes=0) {
+        static_assert(std::is_nothrow_invocable_v<std::decay_t<F>&>);
         if(payload_bytes>payload_capacity)throw std::length_error("graphics payload exceeds stream capacity");
-        using Result=std::invoke_result_t<F>;
-        std::packaged_task<Result()> task(std::forward<F>(operation));
-        auto result=task.get_future();
-        std::packaged_task<void()> call;
-        if constexpr(std::is_void_v<Result>)call=std::move(task);
-        else call=std::packaged_task<void()>([task=std::move(task)]() mutable {task();});
+        Call call{std::forward<F>(operation),payload_bytes};
+        bool wake;
         {
             std::unique_lock lock(mutex_);
             space_.wait(lock,[this,payload_bytes] {return closing_ || (calls_.size()<256 && payload_bytes<=payload_capacity-payload_bytes_);});
             if(closing_)throw std::runtime_error("graphics stream is closing");
-            calls_.push_back({std::move(call),payload_bytes});payload_bytes_+=payload_bytes;
+            wake=calls_.empty();
+            calls_.push_back(std::move(call));payload_bytes_+=payload_bytes;
         }
-        ready_.notify_one();
+        if(wake)ready_.notify_one();
+    }
+    template<class F> auto submit(F&& operation,std::size_t payload_bytes=0) -> std::future<std::invoke_result_t<F>> {
+        using Result=std::invoke_result_t<F>;
+        auto task=std::make_shared<std::packaged_task<Result()>>(std::forward<F>(operation));
+        auto result=task->get_future();
+        post([task=std::move(task)]() noexcept {(*task)();},payload_bytes);
         return result;
     }
     template<class F> auto invoke(F&& operation) -> std::invoke_result_t<F> {
@@ -58,7 +64,7 @@ public:
         return submit(std::forward<F>(operation)).get();
     }
 private:
-    struct Call {std::packaged_task<void()> operation;std::size_t bytes=0;};
+    struct Call {std::function<void()> operation;std::size_t bytes=0;};
     void run() {
         worker_thread_=true;
         for(;;) {

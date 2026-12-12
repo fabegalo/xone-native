@@ -19,6 +19,7 @@
 #include <list>
 #include <atomic>
 #include <bit>
+#include <bitset>
 #include <condition_variable>
 #include <chrono>
 #include <cstdio>
@@ -268,7 +269,7 @@ struct GpuWindow {
     std::unique_ptr<TextureLayoutTransfer> sample_layout_transfer;
     bool gpu_sample_layout_active=false,sample_layout_refused=false;
     bool gpu_layout_active = false, gpu_layout_refused = false;
-    std::array<bool, 512> physical_pages{};
+    std::bitset<512> physical_pages{};
     bool tracked = false, resident = false, pending_cpu = false, reuse = false;
     bool watch_complete = false; // Partial registration failures retain the page-wise recovery path.
     bool sealed = false; // Aggregate invalidated by any watched-page protection change.
@@ -1785,8 +1786,8 @@ GpuWindow* gpu_window(const TitleGpuResource& buffer, GpuBacking* backing) {
     return nullptr;
 }
 
-HRESULT physical_pages(const TitleGpuResource& buffer, std::array<bool, 512>& pages, bool reject_duplicates,std::span<const TitleTextureRange> access={},bool diagnose=true) {
-    pages.fill(false);
+HRESULT physical_pages(const TitleGpuResource& buffer, std::bitset<512>& pages, bool reject_duplicates,std::span<const TitleTextureRange> access={},bool diagnose=true) {
+    pages.reset();
     if (!buffer.composite) return S_OK;
     const auto base = reinterpret_cast<std::uintptr_t>(buffer.allocation);
     const auto region = title_regions.find(base);
@@ -1847,7 +1848,7 @@ HRESULT first_resident_mip(const TitleGpuResource& texture,UINT& first_mip) {
     };
     const auto& layout=window->texture;const auto& desc=layout.resource_desc;
     first_mip=0;
-    std::array<bool,512> pages{};
+    std::bitset<512> pages{};
     auto hr=physical_pages(texture,pages,true,{},false);
     if(hr!=E_INVALIDARG)return remember(hr);
     if(!layout.streaming || !layout.subresource_range || desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count!=1)
@@ -1868,6 +1869,7 @@ HRESULT first_resident_mip(const TitleGpuResource& texture,UINT& first_mip) {
     return remember(S_OK);
 }
 void release_physical(GpuWindow& window, TitleGpuResource* owner, bool cpu) {
+    if(window.physical_pages.none())return;
     for (UINT page = 0; page < window.physical_pages.size(); ++page) if (window.physical_pages[page]) {
         auto& physical = esram.pages[page];
         auto*& gate = cpu ? physical.cpu : physical.gpu;
@@ -2162,7 +2164,7 @@ HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,std
     bool esram_commits_ready=false;
     window.tracked_resource=resource;
     window.tracked=true;
-    if(queued)window.physical_pages.fill(false);
+    if(queued)window.physical_pages.reset();
     for(const auto& requested:access) {
     const auto end=start+requested.offset+requested.size;
     for(auto cursor=start+requested.offset;cursor<end;) {
@@ -2362,7 +2364,7 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
             window->tracked_resource.allocation_owner.reset();
             if(hr==E_INVALIDARG || hr==E_PENDING || hr==HRESULT_FROM_WIN32(ERROR_BUSY))return decline(TitleGpuQueuedFallback::tracking_busy);
             if(hr!=S_OK)return hr;
-            for(UINT page=0;page<window->physical_pages.size();++page)if(window->physical_pages[page] && esram.pages[page].cpu)return decline(TitleGpuQueuedFallback::cpu_owner);
+            if(window->physical_pages.any())for(UINT page=0;page<window->physical_pages.size();++page)if(window->physical_pages[page] && esram.pages[page].cpu)return decline(TitleGpuQueuedFallback::cpu_owner);
             // A buffer recorder reads canonical input directly. Do not enqueue it behind guards
             // for a texture sharing its physical page, whose ingestion uses a private mirror.
             coherent_aliases(*window);
@@ -2912,7 +2914,7 @@ static HRESULT claim_gpu_window(TitleGpuResource& buffer, ID3D12GraphicsCommandL
         const auto* other=owner && !esram.pages[page].cpu ? static_cast<const GpuWindow*>(owner->representation) : nullptr;
         return other && other->active==owner && other->list.Get()==list && gpu_read_only(other->state) && gpu_read_only(state);
     };
-    for (UINT page = 0; page < window->physical_pages.size(); ++page)
+    if(window->physical_pages.any())for (UINT page = 0; page < window->physical_pages.size(); ++page)
         if (window->physical_pages[page] && (esram.pages[page].gpu || esram.pages[page].cpu) && !shared_read(page)) {
             const auto* owner=esram.pages[page].gpu;const auto* owner_window=owner ? static_cast<const GpuWindow*>(owner->representation) : nullptr;
             const auto& owner_desc=owner_window ? owner_window->texture.resource_desc : D3D12_RESOURCE_DESC{};
@@ -2924,7 +2926,7 @@ static HRESULT claim_gpu_window(TitleGpuResource& buffer, ID3D12GraphicsCommandL
         }
     if(validate_only)return S_OK;
     TMPCL.mark(4);
-    for (UINT page = 0; page < window->physical_pages.size(); ++page)
+    if(window->physical_pages.any())for (UINT page = 0; page < window->physical_pages.size(); ++page)
         if (window->physical_pages[page]) {
             if (esram.pages[page].gpu) {
                 try { esram.pages[page].readers.push_back(&buffer); }
@@ -2957,7 +2959,7 @@ HRESULT copy_title_gpu_batch_input(TitleGpuResource& resource,std::size_t offset
         if(window->texture.context || window->cpu)return S_FALSE;
         const bool physical_alias=resource.composite && !resource_ddr_locked(resource);
         if(physical_alias) {
-            std::array<bool,512> pages;
+            std::bitset<512> pages;
             const auto located=physical_pages(resource,pages,false);if(FAILED(located))return located;
         }
         const auto copy=[&] {
@@ -3388,7 +3390,7 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
     const auto sealed=[&] {return registered && guard->sealed && guard->sealed_access!=PAGE_READWRITE && guard->guard_writes;};
     // The claim fixes the physical page set until this window is released.
     const bool ddr_read=read_only && ordered_queue && (cache_input || open_token) &&
-        std::none_of(window->physical_pages.begin(),window->physical_pages.end(),[](bool present){return present;});
+        window->physical_pages.none();
     const auto guarded_token=[&] {
         // The next draw may keep the native state only while the same protected DDR bytes are current.
         if(!open_token || !ddr_read || !leased || !sealed())return;
@@ -4621,10 +4623,10 @@ HRESULT title_gpu_resources_overlap(const TitleGpuResource& first,const TitleGpu
     if(a==b && first_start<second_end && second_start<first_end) {
         overlap=true;return S_OK;
     }
-    std::array<bool,512> left{},right{};
+    std::bitset<512> left{},right{};
     auto hr=physical_pages(first,left,false);if(SUCCEEDED(hr))hr=physical_pages(second,right,false);
     if(FAILED(hr))return hr;
-    for(UINT page=0;page<left.size();++page)if(left[page] && right[page]){overlap=true;break;}
+    overlap=(left&right).any();
     return S_OK;
 }
 HRESULT check_title_gpu_snapshot(const TitleGpuResource& input,std::span<const TitleGpuQueuedAccess> access,bool shared_pages) {

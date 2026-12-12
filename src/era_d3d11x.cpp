@@ -616,7 +616,7 @@ struct CommandList : GraphicsObject {
 };
 struct DmaOperation {
     ID3D12Fence* fence; UINT64 value; bool wait;
-    UINT* fill = nullptr; std::size_t dwords = 0; UINT pattern = 0; // CONSTANT_FILL when fill is set.
+    TitleDmaFill fill; // CONSTANT_FILL when the destination is set.
     Microsoft::WRL::ComPtr<IUnknown> copy_destination, copy_source; // CopyResource when set; retained until executed.
     void* lz_destination = nullptr;
     const std::uint8_t* lz_source = nullptr;
@@ -1241,7 +1241,7 @@ std::array<std::atomic<UINT64>,12> TMPFIN{};
 std::atomic<UINT64> fast_binding_calls{0},fast_binding_ticks{0};
 std::atomic<UINT64> snapshot_calls{0},snapshot_ticks{0},state_release_ticks{0},dma_ticks{0};
 std::atomic<UINT64> list_release_ticks{0},buffer_release_ticks{0},cached_release_ticks{0};
-std::atomic<UINT64> dma_ordered_ops{0},dma_cpu_drains{0};
+std::atomic<UINT64> dma_ordered_ops{0},dma_cpu_drains{0},dma_overwrites{0},dma_overwrite_bytes{0};
 void finish_draw_batch(Context* self) {
     OperationTiming timing(frame_timing() ? &self->device->timing.batch:nullptr);
     if(self->draw_batch && self->draw_batch->draws)++TMPFIN[0];
@@ -3444,8 +3444,9 @@ HRESULT dma_submit_locked(Dma* self) {
     std::size_t completed = 0;
     HRESULT hr = S_OK;
     bool queue_drained=false; // One claimed context owns this engine; self->mutex serializes its submissions.
-    for (const auto& operation : self->pending) {
-        if (operation.fill || operation.copy_destination || operation.lz_source || operation.status_destination) {
+    while(completed<self->pending.size()) {
+        const auto& operation=self->pending[completed];
+        if (operation.fill.destination || operation.copy_destination || operation.lz_source || operation.status_destination) {
             // CPU-side packets run once every earlier wait/signal on this queue retired; tracked GPU
             // mappings publish or retire through the normal CPU-access guards.
             auto& engine = *self->engine;
@@ -3469,10 +3470,23 @@ HRESULT dma_submit_locked(Dma* self) {
                 if(FAILED(hr))break;
                 *operation.status_destination=self->status;
             }
-            else if (operation.fill) {
-                hr=dma_cpu_access(operation.fill,operation.dwords*sizeof(UINT),true);
+            else if (operation.fill.destination) {
+                const auto& fill=operation.fill;
+                const auto next=completed+1<self->pending.size() ? self->pending[completed+1].fill : TitleDmaFill{};
+                UINT consumed=0;
+                hr=try_fill_title_gpu_texture(fill,next,consumed);
+                completed+=consumed;
                 if(FAILED(hr))break;
-                std::fill_n(operation.fill,operation.dwords,operation.pattern);
+                if(hr==S_OK) {
+                    if(frame_timing()) {
+                        dma_ordered_ops+=consumed-1;
+                        ++dma_overwrites;dma_overwrite_bytes+=(fill.dwords+next.dwords)*sizeof(UINT);
+                    }
+                    continue;
+                }
+                hr=dma_cpu_access(fill.destination,fill.dwords*sizeof(UINT),true);
+                if(FAILED(hr))break;
+                std::fill_n(fill.destination,fill.dwords,fill.pattern);
             }
             else {
                 // Reference 140574100 runs DMA CopyResource through the graphics copy; later packets of this
@@ -3576,7 +3590,7 @@ void STDMETHODCALLTYPE dma_fill(Dma* self, UINT64 address, UINT64 bytes, UINT pa
     }
     std::lock_guard lock(self->mutex);
     DmaOperation operation{nullptr, 0, false};
-    operation.fill = reinterpret_cast<UINT*>(address); operation.dwords = dwords; operation.pattern = pattern;
+    operation.fill={reinterpret_cast<UINT*>(address),dwords,pattern};
     dma_append_locked(self, std::move(operation), 22);
 }
 void STDMETHODCALLTYPE dma_copy_resource(Dma* self, GraphicsObject* destination, GraphicsObject* source, UINT flags) {
@@ -4061,7 +4075,8 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
             static_assert(std::size(reasons)==queued_reserve_fallbacks.size());
             for(SIZE_T i=0;i<std::size(reasons);++i)std::fprintf(stderr," %s=%llu",reasons[i],queued_reserve_fallbacks[i].exchange(0));
             std::fputc('\n',stderr);
-            std::fprintf(stderr,"xone-era: timing-dma ordered_ops=%llu cpu_drains=%llu\n",dma_ordered_ops.exchange(0),dma_cpu_drains.exchange(0));
+            std::fprintf(stderr,"xone-era: timing-dma ordered_ops=%llu cpu_drains=%llu overwrites=%llu overwrite_bytes=%llu\n",
+                dma_ordered_ops.exchange(0),dma_cpu_drains.exchange(0),dma_overwrites.exchange(0),dma_overwrite_bytes.exchange(0));
             std::fprintf(stderr,"xone-era: timing-release lists=%.3f buffers=%.3f cached_states=%.3f ms (inclusive)\n",timing_ms(LONGLONG(list_release_ticks.exchange(0))),timing_ms(LONGLONG(buffer_release_ticks.exchange(0))),timing_ms(LONGLONG(cached_release_ticks.exchange(0))));
             std::fprintf(stderr,"xone-era: timing-memory dirty_handler=%llu/%.3f gpu_handler=%llu/%.3f flush=%llu/%.3f cpu_access=%llu/%.3f calls/ms\n",tmp_batch_request(22),double(tmp_batch_request(23))/1e6,tmp_batch_request(24),double(tmp_batch_request(25))/1e6,tmp_batch_request(26),double(tmp_batch_request(27))/1e6,tmp_batch_request(28),double(tmp_batch_request(29))/1e6);
             std::fprintf(stderr,"xone-era: timing-coherence retire=%llu/%.3f read=%llu/%.3f write=%llu/%.3f alias=%llu/%.3f clear=%llu/%.3f calls/ms\n",

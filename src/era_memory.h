@@ -13,6 +13,9 @@
 namespace xboxone::era {
 // Publish tracked GPU writes before host-side CPU I/O; preserve CPU/GPU exclusion.
 HRESULT prepare_title_cpu_access(const void* address,std::size_t bytes,bool write);
+struct TitleDmaFill { UINT* destination=nullptr; SIZE_T dwords=0; UINT pattern=0; };
+// S_FALSE leaves both packets for the CPU path. Count writes even if protection restoration fails.
+HRESULT try_fill_title_gpu_texture(const TitleDmaFill& first,const TitleDmaFill& next,UINT& consumed);
 // Graphics page watches may hide the guest's writable protection from VirtualQuery.
 bool title_graphics_cpu_writable(const void* address,std::size_t bytes);
 // Fault-aware CPU copy; invalid addresses return E_INVALIDARG. The destination may be partial on failure.

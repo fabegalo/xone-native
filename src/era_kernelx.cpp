@@ -2637,6 +2637,57 @@ void supersede_older_esram_images(GpuWindow& window) {
 }
 }
 
+HRESULT try_fill_title_gpu_texture(const TitleDmaFill& first,const TitleDmaFill& next,UINT& consumed) {
+    consumed=0;
+    // Only adjacent fills in the same ordered DMA submission can prove a full overwrite.
+    const auto valid=[](const TitleDmaFill& op) {
+        const auto base=reinterpret_cast<UINT_PTR>(op.destination);
+        constexpr UINT64 limit=UINT64{1}<<40;
+        return base && !(base&3) && base<limit && op.dwords && op.dwords<=(limit-base)/sizeof(UINT);
+    };
+    if(!valid(first) || (next.destination && !valid(next)))return S_FALSE;
+    const auto base=reinterpret_cast<UINT_PTR>(first.destination);
+    const auto b=reinterpret_cast<UINT_PTR>(next.destination);
+    if(b && base+first.dwords*sizeof(UINT)!=b)return S_FALSE;
+    const auto bytes=(first.dwords+(b ? next.dwords:0))*sizeof(UINT);
+    drain_current_gpu_batch();
+    std::lock_guard lock(memory_mutex);
+    auto entry=watched_virtual.find(base&~UINT_PTR(4095));
+    if(entry==watched_virtual.end() || !entry->second.first)return S_FALSE;
+    const auto& windows=watched_physical.at(entry->second).windows;
+    const auto found=std::find_if(windows.begin(),windows.end(),[](const auto* w){return w->pending_cpu && w->texture.context;});
+    if(found==windows.end())return S_FALSE;
+    auto& window=**found;
+    const auto& resource=window.tracked_resource;
+    if(!window.tracked || !window.watch_complete || window.first_mip || window.texture.streaming ||
+       base!=reinterpret_cast<UINT_PTR>(resource.allocation)+resource.canonical_offset || bytes!=resource.size ||
+       !resource_ddr_locked(resource) || !title_graphics_cpu_writable(first.destination,bytes))return S_FALSE;
+
+    // Every guest page must remain inaccessible until both fills have reached the shared backing.
+    // Even a disjoint neighbour on the same page takes the normal publication path.
+    const auto idle=[](const GpuWindow& w) {
+        return !w.active && !w.queued && !w.cpu && !w.preparing && !w.completing && !w.capture_observers;
+    };
+    if(!idle(window) || window.watch_pages.empty())return S_FALSE;
+    const auto* guard=window.queued_guard.get();
+    if(guard && (!idle(*guard) || guard->resident || guard->pending_cpu || guard->queued_fence))return S_FALSE;
+    for(const auto* page:window.watch_pages) {
+        if(page->protection!=PAGE_NOACCESS)return S_FALSE;
+        for(const auto* owner:page->windows)if(owner!=&window && owner!=guard)return S_FALSE;
+    }
+    if(window.segments.size()!=1)return S_FALSE;
+    const auto& span=window.segments.front();
+    if(!span.view || span.logical || (span.offset&3) || span.length!=bytes)return S_FALSE;
+    const auto waited=wait_gpu_window(window);
+    if(FAILED(waited))return waited;
+    auto* out=reinterpret_cast<UINT*>(static_cast<BYTE*>(span.view.get())+span.offset);
+    std::fill_n(out,first.dwords,first.pattern);
+    if(b)std::fill_n(out+first.dwords,next.dwords,next.pattern);
+    consumed=b ? 2:1;
+    window.pending_cpu=false;window.resident=false;window.htile_neutral=false;window.invalidate_guard();
+    return seal_tracked_window(window);
+}
+
 void* WINAPI allocate_title_gpu_input_storage(std::size_t bytes,UINT64 attributes) {
     return allocate_xmem_default(bytes,attributes,true);
 }

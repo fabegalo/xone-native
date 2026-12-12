@@ -3178,6 +3178,39 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
         if(!submit())return 1;
         check(context->publications==0 && *static_cast<volatile BYTE*>(canonical+31)==0xc3 && context->publications==1,
             "1D GPU writes publish to canonical bytes on CPU access");
+        // Two ordered fills replace every byte, including any metadata. Gaps and
+        // ownership conflicts must leave the pending image intact.
+        canonical[32]=0x6b;
+        if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
+            begin_title_gpu_texture(texture,list.Get(),D3D12_RESOURCE_STATE_COPY_DEST)!=S_OK)return 1;
+        list->CopyTextureRegion(&image,0,0,0,&bytes,nullptr);
+        if(!submit())return 1;
+        auto* words=reinterpret_cast<UINT*>(canonical);
+        const TitleDmaFill prefix{words,2,0xaabbccddu},tail{words+2,6,0x11223344u};
+        UINT dma_consumed=99;
+        check(try_fill_title_gpu_texture(prefix,{},dma_consumed)==S_FALSE && !dma_consumed &&
+            try_fill_title_gpu_texture(prefix,{words+3,5,0},dma_consumed)==S_FALSE && !dma_consumed &&
+            try_fill_title_gpu_texture(prefix,{words+1,7,0},dma_consumed)==S_FALSE && !dma_consumed &&
+            try_fill_title_gpu_texture(prefix,{words+2,7,0},dma_consumed)==S_FALSE && !dma_consumed,
+            "partial, discontiguous, overlapping and oversized DMA fills retain normal CPU publication");
+        const TitleGpuQueuedAccess read_texture[]{{&texture,false}};
+        std::shared_ptr<void> held_read;
+        if(reserve_title_gpu_access(read_texture,context,[](void*){},nullptr,held_read)!=S_OK)return 1;
+        check(try_fill_title_gpu_texture(prefix,tail,dma_consumed)==S_FALSE && !dma_consumed,"a queued texture reader blocks a full DMA overwrite");
+        held_read.reset();
+        check(try_fill_title_gpu_texture(prefix,tail,dma_consumed)==S_OK && dma_consumed==2 && context->publications==1 &&
+            std::all_of(words,words+2,[&](UINT word){return word==prefix.pattern;}) &&
+            std::all_of(words+2,words+8,[&](UINT word){return word==tail.pattern;}) &&
+            canonical[32]==0x6b && context->publications==1,
+            "two consecutive DMA fills replace a sealed DDR image without reading GPU pixels or touching padding");
+        bytes.pResource=readback.Get();
+        if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
+            begin_title_gpu_texture(texture,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,false,nullptr,true)!=S_OK)return 1;
+        list->CopyTextureRegion(&bytes,0,0,0,&image,nullptr);
+        if(!submit() || FAILED(readback->Map(0,nullptr,&mapped)))return 1;
+        check(!std::memcmp(mapped,canonical,32),"the next GPU read sees both DMA fills instead of the old resident image");
+        readback->Unmap(0,nullptr);
+        bytes.pResource=upload.Get();
         // Titles pack small images into one DDR page (FH2 luminance chain). A neighbour in disjoint
         // bytes keeps its own native image; only CPU access publishes the pending writer.
         for(UINT i=0;i<32;++i)canonical[256+i]=BYTE(0x90+i); // Before the GPU write: CPU stores publish sealed pages.
@@ -3207,6 +3240,7 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             if(!done || complete_title_gpu_resource(neighbour,fence.Get(),signal)!=S_OK)return 1;
         }
         if(FAILED(readback->Map(0,nullptr,&mapped)))return 1;
+        check(try_fill_title_gpu_texture(prefix,tail,dma_consumed)==S_FALSE && !dma_consumed,"a neighbour on a shared page retains normal DMA publication");
         check(context->publications==1 && neighbour_context->uploads==1 && !std::memcmp(mapped,canonical+256,32),
             "a byte-disjoint neighbour on a shared page uploads its own bytes without publishing the pending writer");
         readback->Unmap(0,nullptr);
@@ -4386,6 +4420,9 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             tex_lease.reset();
             check(noaccess(esram_a),
                 "tracked ESRAM texture is sealed PAGE_NOACCESS before alias remap");
+            UINT dma_consumed=0;
+            check(try_fill_title_gpu_texture({reinterpret_cast<UINT*>(esram_a),32,0},{},dma_consumed)==S_FALSE && !dma_consumed && noaccess(esram_a),
+                "a full DMA fill keeps ESRAM on the physical alias path");
             // Map a second virtual range to the same physical ESRAM page; esram_tex must stay resident & sealed.
             check(map_title_esram(1,esram_b,1,&phys_page)==S_OK && noaccess(esram_a) && noaccess(esram_b),
                 "ESRAM alias-only remap preserves residency and PAGE_NOACCESS seal on unaffected virtual range");

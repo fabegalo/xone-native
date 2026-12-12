@@ -245,7 +245,9 @@ struct GpuWindow {
     UINT64 capture_cpu_generation=0,capture_cpu_publications=0,capture_registration=0;
     // Counts every event that can change registered pages without a fault: a represented write, a writable
     // protection, a pending alias image or a dropped registration. Unchanged, the pages kept their bytes.
-    UINT64 guard_writes=0;
+    // Only queued buffer guards need a generation. Tokens retain the counter, never the registration.
+    std::shared_ptr<std::atomic<UINT64>> guard_writes;
+    void invalidate_guard() {if(guard_writes)guard_writes->fetch_add(1,std::memory_order_release);}
     TitleGpuCaptureWriter capture_writer;
     std::shared_ptr<GpuWindow> queued_guard; // Reuse this representation's physical-page registration.
     void(*queued_notify)(void*)=nullptr;
@@ -1881,13 +1883,13 @@ void gpu_transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D
 std::uint64_t watched_protect_calls=0;
 HRESULT protect_watched(WatchedPage& page,DWORD protection) {
     if(page.protection==protection)return S_OK;
-    for(auto* window:page.windows){window->sealed=false;window->guard_writes+=protection!=PAGE_READONLY && protection!=PAGE_NOACCESS;}
+    for(auto* window:page.windows){window->sealed=false;if(protection!=PAGE_READONLY && protection!=PAGE_NOACCESS)window->invalidate_guard();}
     for(auto address:page.aliases) {
         DWORD before=0;
         ++watched_protect_calls;
         if(!VirtualProtect(reinterpret_cast<void*>(address),4096,protection,&before)) {
             const DWORD error=GetLastError();page.protection=0;
-            for(auto* window:page.windows)++window->guard_writes;
+            for(auto* window:page.windows)window->invalidate_guard();
             return HRESULT_FROM_WIN32(error);
         }
     }
@@ -1962,7 +1964,7 @@ HRESULT seal_tracked_window(GpuWindow& window) {
     for(auto* page:window.watch_pages) {
         const auto protection=SUCCEEDED(hr) ? sealed_protection(*page) : 0;
         if(page->protection!=protection)for(auto* alias:page->windows) {
-            alias->sealed=false;alias->guard_writes+=protection!=PAGE_READONLY && protection!=PAGE_NOACCESS;
+            alias->sealed=false;if(protection!=PAGE_READONLY && protection!=PAGE_NOACCESS)alias->invalidate_guard();
         }
         page->protection=protection;
     }
@@ -2002,7 +2004,7 @@ HRESULT access_watched(WatchedPage& page,bool write,bool wait=true,const void* i
                 if(!instruction)(void)CaptureStackBackTrace(1,UINT(writer.stack.size()),writer.stack.data(),nullptr);
             }
             for(auto* window:invalidated) {
-                window->resident=false;++window->guard_writes;
+                window->resident=false;window->invalidate_guard();
                 // One fault unseals the whole registered window, including writes on later pages.
                 if(window->capture_observers && guest_write) {
                     ++window->capture_cpu_generation;window->capture_writer=writer;
@@ -2200,7 +2202,7 @@ HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,std
     return S_OK;
 } catch(const std::bad_alloc&) {detach_gpu_tracking(window);return E_OUTOFMEMORY;}
 void detach_gpu_tracking(GpuWindow& window,int TMPWHY) {
-    ++window.capture_registration;++window.guard_writes;
+    ++window.capture_registration;window.invalidate_guard();
     {static std::atomic<UINT> n{0};if(window.tracked && (window.capture_observers || window.tracked_resource.size>=(16u<<20)) && n.fetch_add(1)<60)
         std::fprintf(stderr,"xone-era: TMPDETACH why=%d size=%zu at=%p resident=%u capture_observers=%zu first_mip=%u\n",TMPWHY,window.tracked_resource.size,
             static_cast<unsigned char*>(window.tracked_resource.allocation)+window.tracked_resource.canonical_offset,UINT(window.resident),window.capture_observers,window.first_mip);}
@@ -2320,7 +2322,11 @@ HRESULT reserve_title_gpu_access_impl(std::span<const TitleGpuQueuedAccess> acce
             for(const auto& range:ranges)pages+=(range.size+8190)/4096;
             if(source->queued_guard && source->queued_guard->queued &&
                 (source->queued_guard->queued_notify!=notify || source->queued_guard->queued_context!=context))return decline(TitleGpuQueuedFallback::worker_mismatch);
-            if(!source->queued_guard)source->queued_guard=std::make_shared<GpuWindow>();
+            if(!source->queued_guard) {
+                auto created=std::make_shared<GpuWindow>();
+                if(!source->texture.context)created->guard_writes=std::make_shared<std::atomic<UINT64>>(0);
+                source->queued_guard=std::move(created);
+            }
             auto guard=source->queued_guard;auto* window=guard.get();
             if(window->tracked && first!=window->first_mip) {
                 if(window->queued) {
@@ -2555,7 +2561,7 @@ const std::vector<GpuWindow*>& coherent_aliases(GpuWindow& window) {
 void publish_pending_gpu_window(GpuWindow& window) {
     static UINT64 sequence=0;
     window.pending_cpu=true;window.pending_sequence=++sequence;window.imported_sequence=0;window.superseded.clear();window.htile_neutral=true;
-    for(auto* alias:coherent_aliases(window)){alias->resident=false;++alias->guard_writes;} // Bytes change before CPU publication.
+    for(auto* alias:coherent_aliases(window)){alias->resident=false;alias->invalidate_guard();} // Bytes change before CPU publication.
 }
 HRESULT import_gpu_alias(GpuWindow& window,ID3D12CommandQueue* queue);
 HRESULT prepare_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,const TitleGpuClearState& clear,bool discard,std::span<const TitleTextureRange> access,ID3D12CommandQueue* queue,bool read_only) {
@@ -2876,17 +2882,21 @@ HRESULT copy_title_gpu_batch_input(TitleGpuResource& resource,std::size_t offset
         std::lock_guard lock(memory_mutex);auto* backing=gpu_backing(resource);auto* window=gpu_window(resource,backing);
         if(!window)return E_INVALIDARG;
         if(window->texture.context || window->cpu)return S_FALSE;
-        std::array<bool,512> pages;
-        const auto located=physical_pages(resource,pages,false);if(FAILED(located))return located;
-        const bool physical_alias=std::any_of(pages.begin(),pages.end(),[](bool present){return present;});
+        const bool physical_alias=resource.composite && !resource_ddr_locked(resource);
+        if(physical_alias) {
+            std::array<bool,512> pages;
+            const auto located=physical_pages(resource,pages,false);if(FAILED(located))return located;
+        }
         const auto copy=[&] {
             // A separate tracker preserves any dirty native-upload pages while rearming the snapshot.
             if(snapshot && !physical_alias && resource.composite) {
-                const bool armed=arm_dirty_pages(window->snapshot_dirty,reinterpret_cast<std::uintptr_t>(resource.allocation)+resource.canonical_offset,resource.size);
-                if(window->snapshot_dirty)window->snapshot_dirty->snapshot_only=true;
-                if(armed) {
-                    snapshot->owner=window->snapshot_dirty;snapshot->fault_seq=&window->snapshot_dirty->fault_seq;
-                    snapshot->clean_seq=snapshot->fault_seq->load(std::memory_order_acquire);snapshot->can_stay_open=true;
+                auto& tracker=window->snapshot_dirty;
+                const bool clean=tracker && tracker->armed && tracker->fault_seq.load(std::memory_order_acquire)==tracker->clean_seq;
+                if(clean || arm_dirty_pages(tracker,reinterpret_cast<std::uintptr_t>(resource.allocation)+resource.canonical_offset,resource.size)) {
+                    // A fault after protection was armed must invalidate this copy, even if it raced token creation.
+                    tracker->snapshot_only=true;
+                    snapshot->owner=tracker;snapshot->fault_seq=&tracker->fault_seq;
+                    snapshot->clean_seq=tracker->clean_seq;snapshot->can_stay_open=true;
                 }
             }
             std::memcpy(destination,static_cast<const BYTE*>(resource.allocation)+resource.canonical_offset+offset,bytes);
@@ -3273,13 +3283,13 @@ static HRESULT upload_dirty_pages(GpuWindow& window,TitleGpuResource& buffer,ID3
 // publications, pending alias images and lost registrations bump guard_writes.
 bool guarded_input_current(const GpuWindow& window,const BufferInputProof& proof) {
     const auto* guard=window.queued_guard.get();
-    return guard && guard->tracked && proof.guard_writes==guard->guard_writes;
+    return guard && guard->tracked && guard->guard_writes && proof.guard_writes==guard->guard_writes->load(std::memory_order_relaxed);
 }
 // Called after the bytes were read: records the generation only while the guard's pages are sealed.
 void prove_guarded_input(const GpuWindow& window,BufferInputProof& proof) {
     const auto* guard=window.queued_guard.get();
-    proof.guard_writes=guard && guard->tracked && guard->watch_complete && guard->sealed &&
-        guard->sealed_access!=PAGE_READWRITE ? guard->guard_writes:UINT64_MAX;
+    proof.guard_writes=guard && guard->tracked && guard->watch_complete && guard->sealed && guard->guard_writes &&
+        guard->sealed_access!=PAGE_READWRITE ? guard->guard_writes->load(std::memory_order_relaxed):UINT64_MAX;
 }
 } // namespace
 HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state,bool read_only,ID3D12CommandQueue* ordered_queue,bool cache_input,UINT64* uploaded_bytes,TitleGpuBufferToken* open_token) {
@@ -3299,6 +3309,18 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
     if(TMP1)TMPING[10]+=TMPNS()-TMP1;
     if (FAILED(hr)) return hr;
     if(!read_only)window->capture_input.clear();
+    const auto* guard=window->queued_guard.get();
+    const bool leased=guard && guard->queued && guard->tracked && guard->watch_complete;
+    const auto guarded_token=[&] {
+        // The next draw may keep the native state only while the same protected DDR bytes are current.
+        if(!open_token || !read_only || !ordered_queue || !leased || !guard->sealed ||
+           guard->sealed_access==PAGE_READWRITE || !guard->guard_writes ||
+           std::any_of(window->physical_pages.begin(),window->physical_pages.end(),[](bool present){return present;}))return;
+        open_token->owner=guard->guard_writes;
+        open_token->fault_seq=guard->guard_writes.get();
+        open_token->clean_seq=open_token->fault_seq->load(std::memory_order_relaxed);
+        open_token->can_stay_open=true;
+    };
     if(window->tracked) {
         auto prepared=prepare_gpu_tracking(buffer,*window,{},false,{},ordered_queue,read_only);
         if(prepared==S_OK && !window->reuse) {
@@ -3314,7 +3336,7 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
             }
         } else if(prepared==S_OK)gpu_transition(list,buffer.resource,D3D12_RESOURCE_STATE_COMMON,state);
         if(prepared!=S_OK){release_physical(*window,&buffer,false);window->active=nullptr;window->list.Reset();return prepared;}
-        window->read_only=read_only;return S_OK;
+        window->read_only=read_only;guarded_token();return S_OK;
     }
     const auto fill_token=[&] {
         if(!open_token || !read_only || !ordered_queue)return;
@@ -3325,7 +3347,7 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
             open_token->can_stay_open=true;
         } else if(esram_resident(buffer)) {
             open_token->can_stay_open=true;
-        }
+        } else guarded_token();
     };
     // DDR has one guest virtual address; physical ESRAM aliases retain the existing transport.
     const bool tracked_input=cache_input && ordered_queue && read_only && buffer.composite &&
@@ -3344,7 +3366,7 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
         }
         if(updated==E_OUTOFMEMORY){release_physical(*window,&buffer,false);window->active=nullptr;window->list.Reset();return updated;}
     }
-    bool try_arm=tracked_input;
+    bool try_arm=tracked_input && !leased; // A live guard cannot yield its pages to a dirty tracker.
     if(try_arm && window->dirty_backoff) {
         if(hr!=S_FALSE)--window->dirty_backoff;
         try_arm=false;
@@ -3358,7 +3380,7 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
     if(cache_input && ordered_queue && read_only && window->read_only && window->upload_snapshot && proof &&
         (proof->published || hr==S_FALSE) && proof->bytes.size()==buffer.size &&
         // Reference 140570490: an ESRAM-resident buffer does not get CPU writes, so its published image stays current.
-        (esram_resident(buffer) || guarded_input_current(*window,*proof) || [&] {
+        (guarded_input_current(*window,*proof) || esram_resident(buffer) || [&] {
             TMPCmp c{TMP2};if(TMP2)TMPING[2]+=buffer.size;
             const bool same=!std::memcmp(proof->bytes.data(),static_cast<BYTE*>(buffer.allocation)+buffer.canonical_offset,buffer.size);
             if(same)prove_guarded_input(*window,*proof);

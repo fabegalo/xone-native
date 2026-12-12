@@ -736,6 +736,9 @@ int main(int argc, char** argv) {
         std::cout<<"package metadata HRESULT 0x"<<std::hex<<static_cast<UINT>(hr)<<" name "<<manifest.name<<" revision "<<revision<<'\n';
         return FAILED(hr) ? 1 : 0;
     }
+    const bool draw_workload=(argc==5 || argc==6) && std::string(argv[1])=="--xg-graphics" &&
+        std::string(argv[argc-1])=="--draw-workload";
+    if(draw_workload)--argc;
     if ((argc == 4 || (argc == 5 && std::string(argv[4]) == "--warp")) &&
         (std::string(argv[1]) == "--xg-layout" || std::string(argv[1]) == "--xg-graphics" || std::string(argv[1]) == "--xg-msaa" || std::string(argv[1]) == "--xg-depth")) {
         const bool graphics = std::string(argv[1]) == "--xg-graphics";
@@ -3293,17 +3296,24 @@ int main(int argc, char** argv) {
                                             reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);
                                             void* queued_producer=nullptr;void* queued_list=nullptr;void* null_list=nullptr;
                                             if(reinterpret_cast<Deferred>(vt(device)[27])(device,0,&queued_producer)!=S_OK || !queued_producer)return 1;
-                                            for(auto** out:{&queued_list,&null_list}) {
+                                            void* workload_list=nullptr;
+                                            for(auto** out:{&queued_list,&null_list,&workload_list}) {
+                                                const bool workload=out==&workload_list;
+                                                if(workload && !draw_workload)break;
                                                 bind_targets(queued_producer,1,&queued_view,nullptr);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(queued_producer)[44])(queued_producer,1,&viewport);
                                                 auto* queued_state=static_cast<char*>(queued_producer);queued_state[0x390]=1;
                                                 std::memcpy(queued_state+0x170,&topology,sizeof topology);std::memcpy(queued_state+0x178,&empty_layout,sizeof empty_layout);
                                                 std::memcpy(queued_state+0x180,&shaders[0],sizeof(void*));std::memcpy(queued_state+0x188,&batch_shader,sizeof batch_shader);
                                                 const UINT first_constant=168,constant_count=7;
-                                                void* bound=out==&queued_list ? batch_constants:nullptr;
+                                                void* bound=out==&null_list ? nullptr:batch_constants;
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*,const UINT*)>(vt(queued_producer)[123])(
                                                     queued_producer,0,1,&bound,&first_constant,&constant_count);
-                                                draw(queued_producer,3,0);
+                                                if(workload) {
+                                                    const D3D11_VIEWPORT left{0,0,16,16,0,1};
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(queued_producer)[44])(queued_producer,1,&left);
+                                                }
+                                                for(UINT i=0;i<(workload ? 8u:1u);++i)draw(queued_producer,3,0);
                                                 if(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**)>(vt(queued_producer)[114])(queued_producer,FALSE,out)!=S_OK || !*out)return 1;
                                             }
                                             reinterpret_cast<Count>(vt(queued_producer)[2])(queued_producer);
@@ -3321,6 +3331,32 @@ int main(int argc, char** argv) {
                                             }
                                             check(graphics_queued_draw_reuses()>=before_reuse+2,"both following draws used retired packet storage");
                                             reinterpret_cast<Count>(vt(null_list)[2])(null_list);
+                                            // Optional offline workload. Measure producer and end-to-end time
+                                            // separately, including a real XG readback and every output pixel.
+                                            if(workload_list) {
+                                                using Clock=std::chrono::steady_clock;
+                                                for(UINT pass=0;pass<7;++pass) {
+                                                    const FLOAT bg[]{pass%2 ? .25f:.75f,0,0,1};
+                                                    const auto start=Clock::now();
+                                                    for(UINT i=0;i<640;++i) {
+                                                        if(i%8==0)reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,queued_view,bg);
+                                                        const FLOAT amount=(i+pass)%2 ? .25f:.75f;
+                                                        std::memcpy(batch_canonical+168*16,&amount,4);
+                                                        reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,workload_list,FALSE);
+                                                    }
+                                                    const auto posted=Clock::now();
+                                                    const auto hr=pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr);
+                                                    const auto completed=Clock::now();
+                                                    bool exact=SUCCEEDED(hr);
+                                                    for(SIZE_T i=0;i<linear.size();++i)
+                                                        exact &= linear[i]==((i%32<16)==bool(pass%2) ? 191:64);
+                                                    check(exact,"offline workload keeps the last clear and last constant on opposite halves");
+                                                    std::fprintf(stderr,"draw-workload pass=%u draws=5120 lists=640 clears=80 producer_ms=%.3f total_ms=%.3f exact=%u\n",
+                                                        pass,std::chrono::duration<double,std::milli>(posted-start).count(),
+                                                        std::chrono::duration<double,std::milli>(completed-start).count(),UINT(exact));
+                                                }
+                                                reinterpret_cast<Count>(vt(workload_list)[2])(workload_list);
+                                            }
                                             for(const FLOAT amount:{.25f,.75f,.375f}) {
                                                 std::memcpy(batch_canonical+168*16,&amount,4);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,queued_list,FALSE);

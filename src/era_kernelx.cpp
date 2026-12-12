@@ -2452,18 +2452,23 @@ void reserve_esram_aliases(const std::vector<EsramRemapChange>& changes,const st
     const auto pool=reinterpret_cast<std::uintptr_t>(&esram);
     std::array<UINT,esram_bytes/esram_page_bytes> added{};
     for(const auto& change:changes)if(change.before!=change.after && change.after!=UINT_MAX)++added[change.after];
-    for(auto& [key,page]:watched_physical)if(key.first==pool && added[key.second/esram_page_bytes])
-        page.aliases.reserve(page.aliases.size()+added[key.second/esram_page_bytes]);
     for(auto* window:aliases)window->watch_aliases.reserve(window->watch_aliases.size()+changes.size()*(esram_page_bytes/4096));
     // Reserve map nodes too; empty entries claim no fault while the mapping transaction runs.
     for(const auto& change:changes)if(change.before!=change.after && change.after!=UINT_MAX)
         for(SIZE_T sub=0;sub<esram_page_bytes;sub+=4096)
-            if(watched_physical.contains({pool,SIZE_T(change.after)*esram_page_bytes+sub}))
+            if(auto page=watched_physical.find({pool,SIZE_T(change.after)*esram_page_bytes+sub});page!=watched_physical.end()) {
+                auto& views=page->second.aliases;
+                views.reserve(views.size()+added[change.after]);
                 watched_virtual.try_emplace(change.address+sub,WatchKey{});
+            }
 } catch(const std::bad_alloc&) {discard_unused_esram_aliases(changes);throw;}
 void update_esram_aliases(const std::vector<EsramRemapChange>& changes,const std::vector<GpuWindow*>& aliases,bool rollback) {
     if(aliases.empty())return;
     const auto pool=reinterpret_cast<std::uintptr_t>(&esram);
+    // Filling a contiguous hole adds sorted aliases and changes no physical
+    // ownership. Replacements and rollback still rebuild the affected watches.
+    const bool extending=!rollback && !changes.empty() && std::all_of(changes.begin(),changes.end(),
+        [](const auto& change){return change.before==UINT_MAX && change.after!=UINT_MAX;});
     if(!rollback)for(const auto& change:changes) {
         if(change.before==change.after)continue;
         for(SIZE_T sub=0;sub<esram_page_bytes;sub+=4096) {
@@ -2479,15 +2484,30 @@ void update_esram_aliases(const std::vector<EsramRemapChange>& changes,const std
                 auto& page=next->second;
                 if(std::find(page.aliases.begin(),page.aliases.end(),address)==page.aliases.end())page.aliases.push_back(address);
                 watched_virtual.at(address)=key;
+                if(extending)for(auto* window:page.windows) {
+                    auto& views=window->watch_aliases;
+                    if(views.empty() || views.back().first!=address)views.emplace_back(address,&page);
+                }
                 page.protection=0; // The replacement host view starts writable and must be sealed.
             }
         }
     }
     for(auto* window:aliases) {
-        window->sealed=false;window->alias_cache_valid=false;
+        window->sealed=false;
+        if(!extending)window->alias_cache_valid=false;
         if(window->capture_observers)++window->capture_registration;
         if(rollback)for(auto* page:window->watch_pages)page->protection=0;
-        else {
+        else if(extending) {
+            // No old entry lies inside this range. Insert the appended run
+            // without allocating after the host has committed the new views.
+            auto& views=window->watch_aliases;
+            const auto start=changes.front().address;
+            auto added=views.end();
+            while(added!=views.begin() && (added-1)->first-start<changes.size()*esram_page_bytes)--added;
+            auto first=std::lower_bound(views.begin(),added,start,
+                [](const auto& view,std::uintptr_t address){return view.first<address;});
+            std::rotate(first,added,views.end());
+        } else {
             window->watch_aliases.clear();
             for(auto* page:window->watch_pages)for(auto address:page->aliases)window->watch_aliases.emplace_back(address,page);
             std::sort(window->watch_aliases.begin(),window->watch_aliases.end(),[](const auto& a,const auto& b){return a.first<b.first;});

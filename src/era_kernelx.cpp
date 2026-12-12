@@ -2198,10 +2198,14 @@ HRESULT initialize_gpu_tracking(TitleGpuResource& resource,GpuWindow& window,std
         for(auto page=cursor&~std::uintptr_t(4095);page<cursor+length;page+=4096) {
             const SIZE_T physical=esram_backing ? SIZE_T(backing.esram_page)*esram_page_bytes+page-commit->first : page-commit->first;
             const WatchKey key{reinterpret_cast<std::uintptr_t>(esram_backing ? static_cast<void*>(&esram) : static_cast<void*>(&backing)),physical};
-            if(access.size()>1 && std::find(window.watch_keys.begin(),window.watch_keys.end(),key)!=window.watch_keys.end())continue;
-            // Commit boundaries are page-aligned; physical_pages already rejects repeated ESRAM pages.
             window.watch_keys.push_back(key);
             auto& watch=watched_physical[key];
+            // Registration holds memory_mutex throughout. Mip ranges and repeated
+            // ESRAM mappings can revisit this page, but the guard only owns it once.
+            if(!watch.windows.empty() && watch.windows.back()==&window) {
+                window.watch_keys.pop_back();
+                continue;
+            }
             if(watch.aliases.empty()) {
                 if(esram_backing) {
                     for(const auto alias:esram_commits[backing.esram_page])watch.aliases.push_back(alias+(page-commit->first));

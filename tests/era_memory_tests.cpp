@@ -1654,6 +1654,25 @@ int main(int argc, char** argv) {
             check(read(span,0x69,32),"a CPU edit through an ESRAM alias refreshes a mixed buffer's native input");
             if(release_title_gpu_resource(span,tracking_fence.Get(),tracking_fence->GetCompletedValue())!=S_OK)return 1;
             std::memcpy(boundary,saved.data(),saved.size());
+            // One queued registration spans two virtual copies of the same physical page.
+            auto* repeated=static_cast<BYTE*>(virtual_allocate(nullptr,2*65536,0x30002000,PAGE_READWRITE));
+            const UINT duplicate[]{physical_page,physical_page};
+            TitleGpuCaptureWatch repeated_watch;
+            auto repeated_owner=std::make_shared<int>(0);
+            UINT64 old_epoch=0,new_epoch=0;
+            if(!repeated || map_title_esram(1,repeated,2,duplicate)!=S_OK ||
+                acquire_title_gpu_buffer(repeated,2*65536,device.Get(),span,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK ||
+                observe_title_gpu_capture(span,0,repeated_owner,repeated_watch)!=S_OK ||
+                title_gpu_capture_cpu_generation(repeated_watch,old_epoch)!=S_OK)return 1;
+            const BYTE prior=alias[0];
+            *static_cast<volatile BYTE*>(alias)=BYTE(prior^0xff);
+            check(title_gpu_capture_cpu_generation(repeated_watch,new_epoch)==S_OK && new_epoch==old_epoch+1 &&
+                repeated[0]==BYTE(prior^0xff) && repeated[65536]==repeated[0],
+                "one CPU edit increments a repeated physical page's generation exactly once");
+            alias[0]=prior;
+            repeated_watch.state.reset();
+            if(release_title_gpu_resource(span,tracking_fence.Get(),tracking_fence->GetCompletedValue())!=S_OK ||
+                !virtual_free(repeated,0,MEM_RELEASE))return 1;
             if(!virtual_free(mixed,0,MEM_RELEASE) || !virtual_free(alias,0,MEM_RELEASE))return 1;
         }
     }

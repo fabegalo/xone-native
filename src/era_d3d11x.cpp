@@ -924,8 +924,15 @@ struct DxgiObject : GraphicsObject {
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> present_list;
     Microsoft::WRL::ComPtr<ID3D12Fence> present_fence;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> present_source,present_target;
-    UINT64 present_value = 0;
-    UINT64 completed_present_cookie = 0;
+    Microsoft::WRL::Wrappers::Event present_complete;
+    // One ordered transfer per chain. The final release retires it before destroying the host views.
+    std::shared_ptr<void> present_memory;
+    Microsoft::WRL::ComPtr<ID3D12Resource> present_output;
+    UINT64 present_fence_value = 0, present_value = 0;
+    UINT64 pending_present_cookie = 0, completed_present_cookie = 0;
+    bool present_accepted = false;
+    UINT64 queued_presents = 0;
+    LONGLONG present_reuse_ticks = 0;
     LONGLONG present_frequency = 0, present_tick = 0;
     UINT present_fraction = 0;
     UINT64 diagnostic_list_sequence = 0;
@@ -1331,7 +1338,8 @@ void retire_graphics_submissions(Device* device,bool wait,std::size_t keep=0) {
         }
         auto retired=std::move(device->submissions.front());
         device->submissions.pop_front();
-        if(device->idle_command_count<device->idle_commands.size()) {
+        // A presentation fence participates in WaitUntilIdle. Its command storage belongs to the swap chain.
+        if(retired.allocator && retired.list && device->idle_command_count<device->idle_commands.size()) {
             auto& idle=device->idle_commands[device->idle_command_count++];
             idle.allocator=std::move(retired.allocator);idle.list=std::move(retired.list);
         }
@@ -3830,10 +3838,21 @@ BOOL STDMETHODCALLTYPE device_fence_pending(Device* self, UINT64 token) {
     return completed < value;
 }
 
+// The registry lease waits on the real transfer fence before dropping the source and its upload.
+// Keep the flip buffer and the swap chain's allocator, descriptors and Guide state alive until then.
+void retire_present_transfer(DxgiObject* self,bool wait) {
+    if(!self->present_memory)return;
+    if(!wait && self->present_fence->GetCompletedValue()<self->present_fence_value)return;
+    self->present_memory.reset();
+    self->present_output.Reset();
+    if(self->present_accepted)self->completed_present_cookie=self->pending_present_cookie;
+    self->present_accepted=false;
+}
 ULONG STDMETHODCALLTYPE dxgi_add_ref(DxgiObject* self) { return add_ref(self); }
 ULONG STDMETHODCALLTYPE dxgi_release(DxgiObject* self) {
     const ULONG left = InterlockedDecrement(counter(self));
     if (left == 0) {
+        retire_present_transfer(self,true);
         for (auto* texture : self->backbuffers) if (texture) texture_release(texture);
         if (self->host) self->host->Release();
         release_device(self->device);
@@ -4089,26 +4108,37 @@ void diagnose_presented_pixels(Texture* source,UINT64 frame,const char* boundary
             static_cast<unsigned long long>(nonblack),static_cast<unsigned long long>(pixels.size()),hash.finish().c_str(),source,source->canonical,GetCurrentThreadId());
     } catch(const std::bad_alloc&) {std::fputs("xone-era: frame pixel verification allocation failed\n",stderr);}
 }
-HRESULT transfer_present_image(DxgiObject* self,Texture* source,ID3D12Resource* output,bool include_guide) {
+HRESULT transfer_present_image(DxgiObject* self,Texture* source,ID3D12Resource* output,bool include_guide,bool ordered=false) {
+    // 14004dae0 / 14004d4f0: the previous frame owns the recording storage until its transfer retires.
+    // The existing graphics queue also drives this swap chain, so its order covers both the source and the flip.
+    const auto before=frame_timing() && self->present_memory ? timing_tick():0;
+    retire_present_transfer(self,true);
+    if(before)self->present_reuse_ticks+=timing_tick()-before;
+    if(ordered)retire_graphics_submissions(self->device,true,graphics_submission_depth-1);
     const auto desc=output->GetDesc();HRESULT hr=S_OK;
     if(!self->present_fence) hr=self->device->d3d12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&self->present_fence));
     if(SUCCEEDED(hr) && !self->present_allocator) hr=self->device->d3d12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&self->present_allocator));
     if(SUCCEEDED(hr) && self->display && !self->present_source) {
         const D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,1,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
         hr=self->device->d3d12->CreateDescriptorHeap(&heap,IID_PPV_ARGS(&self->present_source));
-        if(SUCCEEDED(hr)) {const D3D12_DESCRIPTOR_HEAP_DESC target{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,1,D3D12_DESCRIPTOR_HEAP_FLAG_NONE,0};
-            hr=self->device->d3d12->CreateDescriptorHeap(&target,IID_PPV_ARGS(&self->present_target));}
     }
-    Microsoft::WRL::Wrappers::Event completed(CreateEventW(nullptr,FALSE,FALSE,nullptr));
-    if(!completed.IsValid()) return HRESULT_FROM_WIN32(GetLastError());
+    if(SUCCEEDED(hr) && self->display && !self->present_target) {
+        const D3D12_DESCRIPTOR_HEAP_DESC target{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,1,D3D12_DESCRIPTOR_HEAP_FLAG_NONE,0};
+        hr=self->device->d3d12->CreateDescriptorHeap(&target,IID_PPV_ARGS(&self->present_target));
+    }
+    if(SUCCEEDED(hr) && !self->present_complete.IsValid()) {
+        self->present_complete.Attach(CreateEventW(nullptr,FALSE,FALSE,nullptr));
+        if(!self->present_complete.IsValid())return HRESULT_FROM_WIN32(GetLastError());
+    }
     if(SUCCEEDED(hr)) {
         if(!self->present_list) hr=self->device->d3d12->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,self->present_allocator.Get(),nullptr,IID_PPV_ARGS(&self->present_list));
         else {hr=self->present_allocator->Reset();if(SUCCEEDED(hr)) hr=self->present_list->Reset(self->present_allocator.Get(),nullptr);}
     }
     if(FAILED(hr)) return hr;
     const auto target_state=self->display ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_COPY_DEST;
-    hr=begin_title_gpu_texture(source->gpu,self->present_list.Get(),self->display ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COPY_SOURCE,false,nullptr,true);
-    if(FAILED(hr)) return hr;
+    hr=begin_title_gpu_texture(source->gpu,self->present_list.Get(),self->display ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COPY_SOURCE,
+        false,nullptr,true,ordered ? self->device->queue:nullptr);
+    if(FAILED(hr)) {self->present_list.Reset();return hr;}
     D3D12_RESOURCE_BARRIER barrier{};barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition={output,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,D3D12_RESOURCE_STATE_PRESENT,target_state};
     self->present_list->ResourceBarrier(1,&barrier);
@@ -4120,30 +4150,56 @@ HRESULT transfer_present_image(DxgiObject* self,Texture* source,ID3D12Resource* 
         hr=self->display->record(self->present_list.Get(),self->present_source.Get(),self->present_source->GetGPUDescriptorHandleForHeapStart(),
             self->present_target->GetCPUDescriptorHandleForHeapStart(),UINT(desc.Width),desc.Height,true);
     } else self->present_list->CopyResource(output,source->gpu.resource);
-    if(FAILED(hr)) return hr;
-    if(include_guide) {
-    // System UI shares the host presentation, never the title's backing texture.
-    D3D12_RESOURCE_BARRIER guide_target = barrier;
-    guide_target.Transition.StateBefore = target_state;
-    guide_target.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    if(target_state != D3D12_RESOURCE_STATE_RENDER_TARGET) self->present_list->ResourceBarrier(1,&guide_target);
-    hr=self->guide.record(self->device->d3d12,self->present_list.Get(),output);
-    if(FAILED(hr)) return hr;
+    if(SUCCEEDED(hr) && include_guide) {
+        // System UI shares the host presentation. It never modifies the title's backing texture.
+        D3D12_RESOURCE_BARRIER guide_target=barrier;
+        guide_target.Transition.StateBefore=target_state;
+        guide_target.Transition.StateAfter=D3D12_RESOURCE_STATE_RENDER_TARGET;
+        if(target_state!=D3D12_RESOURCE_STATE_RENDER_TARGET)self->present_list->ResourceBarrier(1,&guide_target);
+        barrier.Transition.StateAfter=D3D12_RESOURCE_STATE_RENDER_TARGET;
+        try {hr=self->guide.record(self->device->d3d12,self->present_list.Get(),output);}
+        catch(const std::bad_alloc&) {hr=E_OUTOFMEMORY;}
     }
-    barrier.Transition.StateAfter = include_guide ? D3D12_RESOURCE_STATE_RENDER_TARGET:target_state;
-    std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);self->present_list->ResourceBarrier(1,&barrier);
+    // A failed composition still owns a source read. Finish it synchronously and return the original error.
+    const HRESULT composed=hr;
+    std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);
+    self->present_list->ResourceBarrier(1,&barrier);
     hr=end_title_gpu_texture(source->gpu,self->present_list.Get());
-    if(SUCCEEDED(hr)) hr=self->present_list->Close();if(FAILED(hr)) return hr;
-    ID3D12CommandList* lists[]{self->present_list.Get()};self->device->queue->ExecuteCommandLists(1,lists);
-    const UINT64 value=++self->present_value;
+    if(SUCCEEDED(hr))hr=self->present_list->Close();
+    if(FAILED(hr))return hr;
+    const UINT64 value=++self->present_fence_value;
+    std::shared_ptr<void> memory;
+    if(ordered && SUCCEEDED(composed) && !self->guide.active()) {
+        TitleGpuResource* resources[]{&source->gpu};
+        // Reserve before submitting. If retention is unavailable the synchronous path owns this read.
+        if(prepare_title_gpu_submission(resources,memory)==S_OK) {
+            try {
+                auto& marker=self->device->submissions.emplace_back();
+                marker.fence=self->present_fence;marker.value=value;
+            } catch(const std::bad_alloc&) {memory.reset();}
+        }
+    }
+    ID3D12CommandList* lists[]{self->present_list.Get()};
+    self->device->queue->ExecuteCommandLists(1,lists);
     hr=self->device->queue->Signal(self->present_fence.Get(),value);
-    if(SUCCEEDED(hr)) hr=self->present_fence->SetEventOnCompletion(value,completed.Get());
-    if(SUCCEEDED(hr) && WaitForSingleObject(completed.Get(),5000)!=WAIT_OBJECT_0) hr=HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-    if(FAILED(hr)) default_trap("presentation retirement",22);
-    hr=complete_title_gpu_resource(source->gpu,self->present_fence.Get(),value);
-    if(FAILED(hr)) return hr;
+    if(FAILED(hr))default_trap("presentation submission",22);
+    if(memory) {
+        if(FAILED(publish_title_gpu_submission(memory,self->device->queue,self->present_fence.Get(),value)))
+            default_trap("presentation resource publication",22);
+        self->present_memory=std::move(memory);
+        self->present_output=output;
+        if(frame_timing())++self->queued_presents;
+    } else {
+        hr=self->present_fence->SetEventOnCompletion(value,self->present_complete.Get());
+        if(FAILED(hr) || WaitForSingleObject(self->present_complete.Get(),5000)!=WAIT_OBJECT_0)
+            default_trap("presentation retirement",22);
+        hr=complete_title_gpu_resource(source->gpu,self->present_fence.Get(),value);
+        if(FAILED(hr))return hr;
+    }
     retire_graphics_submissions(self->device,false);
-    return hr;
+    if(FAILED(composed))return composed;
+    ++self->present_value;
+    return S_OK;
 }
 
 HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESENT_PARAMETERS* input,bool legacy,UINT64 cookie=0) {
@@ -4160,27 +4216,41 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
     if(!source) return DXGI_ERROR_INVALID_CALL;
     Microsoft::WRL::ComPtr<IDXGISwapChain3> chain;
     HRESULT hr=self->host->QueryInterface(IID_PPV_ARGS(&chain));
+    if(FAILED(hr))return hr;
+    const UINT flip_index=chain->GetCurrentBackBufferIndex();
     Microsoft::WRL::ComPtr<ID3D12Resource> output;
-    if(SUCCEEDED(hr)) hr=chain->GetBuffer(chain->GetCurrentBackBufferIndex(),IID_PPV_ARGS(&output));
-    if(FAILED(hr)) return hr;
+    hr=chain->GetBuffer(flip_index,IID_PPV_ARGS(&output));
+    if(FAILED(hr))return hr;
     const auto desc=output->GetDesc();
     if(desc.Width!=source->desc.standard.Width || desc.Height!=source->desc.standard.Height || desc.SampleDesc.Count!=1) return DXGI_ERROR_UNSUPPORTED;
-    if(graphics_frame_capture_requested.load(std::memory_order_relaxed))capture_frame_present_input(self,source);
-    hr=transfer_present_image(self,source,output.Get(),true);if(FAILED(hr))return hr;
+    static const std::wstring capture_prefix=[] {
+        wchar_t value[32768]{};const DWORD length=GetEnvironmentVariableW(L"XONE_ERA_CAPTURE_PREFIX",value,32768);
+        return length && length<32768 ? std::wstring(value,length):std::wstring{};
+    }();
+    // 0x33 retains the two images. Keep capture, diagnostic readback and replay synchronous.
+    const bool capture=graphics_frame_capture_requested.load(std::memory_order_relaxed);
+    const bool ordered=legacy && !capture && !graphics_capture_requested.load(std::memory_order_relaxed) &&
+        !graphics_diagnostics.load() && capture_prefix.empty();
+    if(capture)capture_frame_present_input(self,source);
+    hr=transfer_present_image(self,source,output.Get(),true,ordered);if(FAILED(hr))return hr;
     const auto value=self->present_value;
-    if(graphics_frame_capture_requested.load(std::memory_order_relaxed))capture_frame_present_output(self,output.Get());
-    hr=pace_console_present(self,interval);if(FAILED(hr)) return hr;
-    hr=chain->Present(0,0);
+    if(capture)capture_frame_present_output(self,output.Get());
+    hr=pace_console_present(self,interval);
+    // Reference 14004d4f0 verifies the buffer selected during recording immediately before the OS flip.
+    if(SUCCEEDED(hr) && chain->GetCurrentBackBufferIndex()!=flip_index)hr=DXGI_ERROR_INVALID_CALL;
+    if(SUCCEEDED(hr))hr=chain->Present(0,0);
     if(hr!=S_OK && graphics_frame_capture_requested.load(std::memory_order_relaxed))capture_frame_unrepresented(self->device,"Present failed");
     if(hr==S_OK && self->guide.active() && !self->guide_presented) {
         self->guide_presented=true;
         std::fprintf(stderr,"xone-era: local_recreation Guide composited on title output at frame %llu\n",value);
         std::fflush(stderr);
     }
-    // The +0x28 PresentArray field is an opaque frame-statistics cookie, not
-    // a fence or pointer to dereference. Publish it only after real retirement.
-    // DXGIXGetFrameStatistics remains unsupported rather than inventing timing.
-    if(hr==S_OK) self->completed_present_cookie=cookie;
+    // The opaque +0x28 cookie belongs only to a successful OS flip whose transfer fence has retired.
+    if(self->present_memory) {
+        self->pending_present_cookie=cookie;
+        self->present_accepted=hr==S_OK;
+        retire_present_transfer(self,hr!=S_OK);
+    } else if(hr==S_OK)self->completed_present_cookie=cookie;
     if(hr==S_OK && graphics_capture_requested.load(std::memory_order_relaxed))capture_frame_marker(self,source,value,graphics_capture_draws.exchange(0));
     if(present_started)self->device->timing.present+=timing_tick()-present_started;
     if(hr==S_OK && frame_timing_level() && self->timing_samples<512) {
@@ -4197,6 +4267,8 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
             const auto& t=self->device->timing;
             log_memory_pressure(self->device);
             std::fprintf(stderr,"xone-era: timing-executor replay=%.3f batch=%.3f retirement=%.3f ms (inclusive)\n",timing_ms(t.replay),timing_ms(t.batch),timing_ms(t.retirement));
+            std::fprintf(stderr,"xone-era: timing-present queued=%llu reuse=%.3f ms\n",self->queued_presents,timing_ms(self->present_reuse_ticks));
+            self->queued_presents=0;self->present_reuse_ticks=0;
             const auto wait_ms=log_graphics_waits();
             std::fprintf(stderr,"xone-era: timing-stream calls=%llu producer=%.3f worker=%.3f future_get=%.3f ms (inclusive) queued=%llu guarded_sync=%llu lists=%llu large=%llu complex=%llu large_commands=%llu\n",graphics_calls.exchange(0),
                 timing_ms(LONGLONG(graphics_call_ticks.exchange(0))),timing_ms(LONGLONG(graphics_work_ticks.exchange(0))),
@@ -4263,7 +4335,7 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
         } else if(!self->timing_tick) {self->timing_tick=now;self->timing_frame=value;self->device->timing={};}
     }
     if((stop_on_missing_service() || graphics_diagnostics.load()) && value<=3)
-        std::fprintf(stderr,"xone-era: native frame %llu presented, host HRESULT 0x%08lX interval %u cookie 0x%llX\n",value,hr,interval,self->completed_present_cookie);
+        std::fprintf(stderr,"xone-era: native frame %llu presented, host HRESULT 0x%08lX interval %u cookie 0x%llX\n",value,hr,interval,cookie);
     if(hr==S_OK && graphics_diagnostics.load()) {
         const auto sequence=self->device->diagnostic_list_sequence.load();
         if(sequence!=self->diagnostic_list_sequence) {
@@ -4275,10 +4347,6 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
             ++self->diagnostic_present_count;diagnose_presented_pixels(source,value);
         }
     }
-    static const std::wstring capture_prefix=[] {
-        wchar_t value[32768]{};const DWORD length=GetEnvironmentVariableW(L"XONE_ERA_CAPTURE_PREFIX",value,32768);
-        return length && length<32768 ? std::wstring(value,length):std::wstring{};
-    }();
     static std::atomic<UINT> capture_count{0};
     if(hr==S_OK && !capture_prefix.empty() && capture_count.load()<8) {
         const auto now=GetTickCount64();
@@ -4392,7 +4460,9 @@ HRESULT WINAPI era_DXGIXPresentArray(UINT interval,UINT threshold,UINT flags,UIN
     LegacyPresentParameters p{};p.scale[0]=p.scale[1]=1;
     SIZE_T read=0;
     if(parameters && (!ReadProcessMemory(GetCurrentProcess(),parameters,&p,sizeof p,&read) || read!=sizeof p)) return fail(E_INVALIDARG,"parameter read");
-    if(p.reserved[0] || p.reserved[1] || p.destination.x || p.destination.y || p.scale[0]!=1 || p.scale[1]!=1 || p.flags || p.reserved_tail) {
+    // 14004e450 accepts zero (default) and one (identity) independently on each axis.
+    const auto identity=[](FLOAT scale){return scale==0.0f || scale==1.0f;};
+    if(p.reserved[0] || p.reserved[1] || p.destination.x || p.destination.y || !identity(p.scale[0]) || !identity(p.scale[1]) || p.flags || p.reserved_tail) {
         static std::atomic<UINT> observations{0};
         if(graphics_diagnostics.load() && observations.fetch_add(1)<4)
             std::fprintf(stderr,"xone-era: PresentArray parameters reserved=%X/%X source=%ld,%ld,%ld,%ld destination=%ld,%ld scale=%g,%g cookie=%llX flags=%X tail=%X\n",

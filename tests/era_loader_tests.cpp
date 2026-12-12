@@ -1475,7 +1475,13 @@ int main(int argc, char** argv) {
                 check(present_array(2,20,0,1,&chain,&p)==E_INVALIDARG,"opaque frame cookie is accepted before validating the null chain");
                 p.cookie=UINT64_MAX;
                 check(present_array(2,20,0,1,&chain,&p)==E_INVALIDARG,"frame cookie is never dereferenced or interpreted as a synchronization handle");
-                p.cookie=0;p.scale[0]=2;
+                p.cookie=0;
+                p.scale[0]=p.scale[1]=0;
+                check(present_array(2,20,0,1,&chain,&p)==E_INVALIDARG,
+                      "both default scales pass composition validation before the null chain is checked");
+                p.scale[0]=1;p.scale[1]=.5f;
+                check(present_array(2,20,0,1,&chain,&p)==DXGI_ERROR_UNSUPPORTED,"nonidentity Y scale remains unsupported");
+                p.scale[1]=1;p.scale[0]=2;
                 check(present_array(2,20,0,1,&chain,&p)==DXGI_ERROR_UNSUPPORTED,"scaled presentation cannot silently become identity composition");
                 p.scale[0]=1;
                 check(present_array(2,20,0,1,&chain,reinterpret_cast<void*>(1))==E_INVALIDARG &&
@@ -3138,6 +3144,7 @@ int main(int argc, char** argv) {
                                                 const FLOAT mip_green[]{0,1,0,1},mip_blue[]{0,0,1,1};
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,handles[10],mip_green);
                                                 struct PresentParameters {UINT reserved[2]{};RECT source{};POINT destination{};FLOAT scale[2]{1,1};UINT64 cookie{};UINT flags{},tail{};} parameters;
+                                                parameters.scale[0]=0;parameters.cookie=UINT64_MAX;
                                                 result=present_array(0,20,0,1,&handles[3],&parameters);if(result!=S_OK)return FAILED(result) ? result:E_FAIL;
                                                 bind_counter(context,UINT_MAX);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT)>(vt(context)[41])(context,1,1,1);
@@ -3198,6 +3205,7 @@ int main(int argc, char** argv) {
                                                 const FLOAT final_color[]{.25f,128.f/255.f,.75f,1};
                                                 clear_depth(context,handles[7],D3D11_CLEAR_DEPTH,.75f,0);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,handles[5],final_color);
+                                                parameters.scale[0]=1;parameters.scale[1]=0;parameters.cookie=7;
                                                 result=present_array(0,20,0,1,&handles[3],&parameters);
                                                 void* no_alias=nullptr;
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(context)[17])(context,1,1,&no_alias);
@@ -3206,6 +3214,35 @@ int main(int argc, char** argv) {
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,void*,UINT)>(vt(context)[20])(context,0,nullptr,0);
                                                 std::memcpy(batch_canonical+168*16,&original,4);std::memcpy(batch_canonical+160*16,&original,4);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);
+                                                if(result!=S_OK)return FAILED(result) ? result:E_FAIL;
+                                                // The adjacent-frame capture has ended. Exercise the regular Present path,
+                                                // including a protected CPU read, flip-buffer reuse and immediate chain teardown.
+                                                TitleTextureLayout front_layout;
+                                                result=create_xg_texture_layout(32,16,1,1,desc.Format,UINT_MAX,front_layout,D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE);
+                                                if(result!=S_OK || !front_layout.copy)return FAILED(result) ? result:E_FAIL;
+                                                void* front_srv=nullptr;
+                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**)>(vt(device)[7])(
+                                                    device,handles[4],nullptr,&front_srv);
+                                                if(result!=S_OK || !front_srv)return FAILED(result) ? result:E_FAIL;
+                                                void* front_bytes=nullptr;std::memcpy(&front_bytes,static_cast<BYTE*>(front_srv)+80,sizeof front_bytes);
+                                                reinterpret_cast<Count>(vt(front_srv)[2])(front_srv);
+                                                if(!front_bytes)return E_FAIL;
+                                                parameters.source={0,0,31,16};
+                                                check(present_array(1,20,0,1,&handles[3],&parameters)==DXGI_ERROR_UNSUPPORTED,
+                                                    "a cropped source is refused without consuming the next flip");
+                                                parameters.source={0,0,32,16};parameters.scale[0]=0;
+                                                std::array<UINT32,32*16> front_pixels{};
+                                                for(const UINT32 word:{UINT32(0xffffffffu),UINT32(0)}) {
+                                                    const FLOAT component=word ? 1.0f:0.0f;
+                                                    const FLOAT rgba[]{component,component,component,component};
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,handles[5],rgba);
+                                                    result=present_array(1,20,0,1,&handles[3],&parameters);
+                                                    if(result!=S_OK)return FAILED(result) ? result:E_FAIL;
+                                                    check(front_layout.copy(front_layout.context.get(),false,front_pixels.data(),front_bytes,0,32*4,32*16*4,nullptr)==S_OK &&
+                                                        std::all_of(front_pixels.begin(),front_pixels.end(),[word](UINT32 pixel){return pixel==word;}),
+                                                        "ordered Present preserves every title pixel across flips and default scale axes");
+                                                }
+                                                result=present_array(0,0,0,1,&handles[3],nullptr);
                                                 return result==S_OK ? S_OK:FAILED(result) ? result:E_FAIL;
                                             });
                                             check(framed==S_OK && std::filesystem::is_regular_file(capture_fixture_path),

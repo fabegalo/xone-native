@@ -271,7 +271,61 @@ HRESULT allocate_cpu_descriptor(ID3D12Device* d3d12,const std::shared_ptr<CpuDes
 } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
 // Constant window snapshots are carved from large mapped upload pages; a page is reused once no
 // retained submission references it (a committed resource per window cost ~0.1 ms per draw slot).
-struct ConstantPage {Microsoft::WRL::ComPtr<ID3D12Resource> resource;BYTE* mapped=nullptr;UINT64 address=0,used=0;};
+// Reference 1401cdef0 and 1401ced10. CBVs and direct IA snapshots require
+// 256-byte alignment. Four size classes per doubling follow the first KiB.
+constexpr UINT upload_block_limit=4u<<20,upload_page_bytes=16u<<20,upload_classes=52;
+struct UploadClass {UINT index,bytes;};
+constexpr UploadClass upload_class(UINT bytes) {
+    if(bytes>upload_block_limit)return {upload_classes,bytes};
+    if(bytes<=1024) {
+        const auto index=bytes ? (bytes-1)/256:0;
+        return {index,(index+1)*256};
+    }
+    const UINT base=std::bit_floor(bytes-1),step=base/4,quarter=(bytes-1-base)/step;
+    return {4u*(UINT(std::bit_width(base))-10u)+quarter,base+(quarter+1)*step};
+}
+static_assert(upload_class(256).index==0 && upload_class(1024).index==3 &&
+    upload_class(1025).bytes==1280 && upload_class(2048).index==7 &&
+    upload_class(65537).bytes==81920 && upload_class(upload_block_limit).index==51 &&
+    upload_class(upload_block_limit+256).index==upload_classes);
+struct ConstantPage {
+    Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+    BYTE* mapped=nullptr;UINT64 address=0;
+    UINT capacity=0,used=0,live=0;
+    struct Slot {UINT offset,next;};
+    std::vector<Slot> slots;
+    std::array<UINT,upload_classes> free_heads{}; // One-based indices. Never read back from UPLOAD memory.
+};
+struct ConstantArena {
+    std::mutex mutex;
+    std::vector<std::unique_ptr<ConstantPage>> pages;
+    ConstantPage* spare=nullptr;
+};
+// The shared_ptr carried by a snapshot aliases its page but owns this block.
+// Captures, cached views, IA and submissions all keep exactly the same lease.
+struct ConstantBlock {
+    std::shared_ptr<ConstantArena> arena;
+    ConstantPage* page=nullptr;
+    UINT bucket=0,slot=0;
+    ~ConstantBlock() {
+        if(!page)return;
+        std::unique_ptr<ConstantPage> retired;
+        std::lock_guard lock(arena->mutex);
+        if(--page->live) {
+            // The slot was provisioned when carved. Returning it cannot allocate.
+            auto& head=page->free_heads[bucket];
+            page->slots[slot].next=head;head=slot+1;
+        } else if(bucket<upload_classes && !arena->spare) {
+            page->used=0;page->slots.clear();page->free_heads.fill(0);
+            arena->spare=page;
+        } else {
+            auto& pages=arena->pages;
+            auto found=std::find_if(pages.begin(),pages.end(),[&](const auto& p){return p.get()==page;});
+            retired=std::move(*found);pages.erase(found);
+        }
+    }
+};
+struct ConstantCursor {std::shared_ptr<ConstantPage> page;UINT64 at=0,remaining=0;};
 struct ConstantWindow {std::shared_ptr<ConstantPage> page;UINT64 size=0;};
 struct GraphicsSubmission : GraphicsCommands {
     VisibleHeap resources,samplers;
@@ -391,8 +445,7 @@ struct Device : GraphicsObject {
     std::shared_ptr<ValueWrites> value_writes; // Pending writes keep it alive past the device.
     std::array<GraphicsCommands,128> idle_commands;
     SIZE_T idle_command_count=0;
-    std::vector<std::shared_ptr<ConstantPage>> constant_pages; // Back is the carve page.
-    std::mutex constant_pages_mutex;
+    std::shared_ptr<ConstantArena> constant_arena=std::make_shared<ConstantArena>();
     bool suspended = false; // One gate for all contexts and presentation on this device.
     std::atomic<UINT64> diagnostic_list_sequence{0};
     ULONG legacy_dependents = 0; // Keeps storage alive without altering the public device count.
@@ -539,6 +592,7 @@ struct alignas(64) Context : GraphicsObject {
             TitleGpuBufferToken proof;
         };
         std::unordered_map<ConstantCacheKey,CachedConstant,ConstantCacheKeyHash> constant_cache;
+        ConstantCursor constant_cursor;
         // Cached D3D12 command-list state to skip redundant Set* calls within an open batch.
         struct CommandState {
             bool valid=false;
@@ -1248,6 +1302,7 @@ void finish_draw_batch(Context* self) {
     if(!self->draw_batch) {set_title_gpu_batch_drain(nullptr,nullptr);return;}
     auto& batch=*self->draw_batch;
     if(batch.flushing)return;
+    batch.constant_cursor={}; // Submitted windows keep their own leases through the fence.
     if(!batch.draws) {batch.constant_cache.clear();batch.cmd_state.valid=false;set_title_gpu_batch_drain(nullptr,nullptr);return;}
     batch.flushing=true;
     for(const auto& [gpu,open]:batch.open_textures)
@@ -4712,42 +4767,74 @@ template<UINT Stage,UINT Slot> void STDMETHODCALLTYPE context_constants1(Context
     if(!valid){(void)trap_slot<kind_context,Slot>(self,start,count,offsets[0],lengths[0]);return;}
     for(UINT i=0;i<count;++i)self->constant_ranges[Stage][start+i]={offsets[i],lengths[i]};
 }
-constexpr UINT64 upload_page_bytes=4u<<20;
-HRESULT allocate_upload_window(Device* device,UINT64 aligned,std::shared_ptr<ConstantPage>& retained,UINT64& offset) {
-    if(!aligned || aligned>upload_page_bytes)return E_INVALIDARG;
-    // shortcut: pages are never released while the device lives; upgrade if peak window use grows unbounded.
-    std::lock_guard page_lock(device->constant_pages_mutex);
-    auto& pages=device->constant_pages;
-    if(pages.empty() || pages.back()->used+aligned>upload_page_bytes) {
-        // Reuse a page no retained submission references; else map a new one.
-        auto idle=std::find_if(pages.begin(),pages.end(),[](const auto& page){return page.use_count()==1;});
-        if(idle!=pages.end()) {(*idle)->used=0;std::rotate(idle,idle+1,pages.end());}
-        else {
-            auto page=std::make_shared<ConstantPage>();
-            D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_UPLOAD;heap.CreationNodeMask=heap.VisibleNodeMask=1;
-            D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=upload_page_bytes;
-            desc.Height=1;desc.DepthOrArraySize=1;desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            HRESULT hr=device->d3d12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&page->resource));
-            const D3D12_RANGE empty{};void* mapped=nullptr;
-            if(SUCCEEDED(hr))hr=page->resource->Map(0,&empty,&mapped);
-            if(FAILED(hr))return hr;
-            page->mapped=static_cast<BYTE*>(mapped);page->address=page->resource->GetGPUVirtualAddress();
-            pages.push_back(std::move(page));
+HRESULT allocate_upload_window(Device* device,UINT64 aligned,std::shared_ptr<ConstantPage>& retained,UINT64& offset) try {
+    if(!aligned || aligned>UINT_MAX || (aligned&255))return E_INVALIDARG;
+    const auto size=upload_class(UINT(aligned));
+    auto lease=std::make_shared<ConstantBlock>();
+    lease->arena=device->constant_arena;
+    auto& arena=*lease->arena;
+    std::unique_ptr<ConstantPage> fresh;
+    std::unique_lock lock(arena.mutex);
+    // Reference 1401ce9c0. Reuse a retired block of this class even while
+    // adjacent blocks are still in flight. Otherwise carve a contiguous tail.
+    const auto select=[&]() -> ConstantPage* {
+        if(size.index==upload_classes)return nullptr;
+        ConstantPage* tail=nullptr;
+        for(const auto& page:arena.pages) {
+            if(page->free_heads[size.index])return page.get();
+            if(!tail && page->live && size.bytes<=page->capacity-page->used)tail=page.get();
+        }
+        return tail ? tail:arena.spare;
+    };
+    auto* page=select();
+    if(!page) {
+        // Reference 1401cfd60/1401ce5b0. Map outside the allocator lock,
+        // then retry the free lists in case a submission retired meanwhile.
+        lock.unlock();
+        fresh=std::make_unique<ConstantPage>();
+        fresh->capacity=size.index==upload_classes ? size.bytes:upload_page_bytes;
+        D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_UPLOAD;heap.CreationNodeMask=heap.VisibleNodeMask=1;
+        D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=fresh->capacity;
+        desc.Height=1;desc.DepthOrArraySize=1;desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        HRESULT hr=device->d3d12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&fresh->resource));
+        const D3D12_RANGE empty{};void* mapped=nullptr;
+        if(SUCCEEDED(hr))hr=fresh->resource->Map(0,&empty,&mapped);
+        if(FAILED(hr))return hr;
+        fresh->mapped=static_cast<BYTE*>(mapped);fresh->address=fresh->resource->GetGPUVirtualAddress();
+        fresh->slots.reserve(1);
+        lock.lock();
+        page=select();
+        if(!page) {
+            page=fresh.get();
+            arena.pages.push_back(std::move(fresh));
         }
     }
-    retained=pages.back();offset=retained->used;retained->used+=aligned;
-    return S_OK; // Never wait on the worker while holding the upload allocator.
-}
+    if(size.index<upload_classes && page->free_heads[size.index]) {
+        lease->slot=page->free_heads[size.index]-1;
+        page->free_heads[size.index]=page->slots[lease->slot].next;
+    } else {
+        lease->slot=UINT(page->slots.size());
+        page->slots.push_back({page->used,0});
+        page->used+=size.bytes;
+    }
+    if(arena.spare==page)arena.spare=nullptr;
+    ++page->live;
+    lease->bucket=size.index;lease->page=page;
+    offset=page->slots[lease->slot].offset;
+    lock.unlock();
+    retained=std::shared_ptr<ConstantPage>(std::move(lease),page);
+    return S_OK;
+} catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
 HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_VIEW_DESC& out,
                       std::vector<ConstantWindow>& windows,
                       std::vector<std::pair<ConstantCacheKey,D3D12_CONSTANT_BUFFER_VIEW_DESC>>* draw_cache=nullptr,
-                      bool* did_copy=nullptr) {
+                      bool* did_copy=nullptr,ConstantCursor* packet=nullptr) {
     out={};if(did_copy)*did_copy=false;
     struct CaptureInput {
         Context* self;UINT stage,slot;const D3D12_CONSTANT_BUFFER_VIEW_DESC& out;
         ~CaptureInput(){if(graphics_frame_capture_requested.load(std::memory_order_relaxed) && out.BufferLocation && out.SizeInBytes)capture_frame_constant_input(self,stage,slot,out);}
     } capture_input{self,stage,slot,out};
-    for(const auto& captured:self->captured_constants)if(captured.stage==stage && captured.slot==slot) {
+    if(!packet)for(const auto& captured:self->captured_constants)if(captured.stage==stage && captured.slot==slot) {
         out=captured.image.desc;
         windows.push_back(captured.image.window); // A zero-size marker also covers a range outside the buffer.
         return S_OK;
@@ -4772,7 +4859,7 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
             return S_OK;
         }
     }
-    const bool use_batch_cache=self->replaying && self->draw_batch && self->draw_batch->enabled;
+    const bool use_batch_cache=!packet && self->replaying && self->draw_batch && self->draw_batch->enabled;
     if(use_batch_cache) {
         const auto found=self->draw_batch->constant_cache.find(key);
         if(found!=self->draw_batch->constant_cache.end() && (!self->immediate_snapshot || found->second.proof.unchanged())) {
@@ -4786,7 +4873,21 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
     // share upload pages instead of each materializing a 64-KiB native allocation.
     // Zero only native CBV tail padding and retire prior GPU writes before a canonical map.
     std::shared_ptr<ConstantPage> page;UINT64 at=0;
-    auto hr=allocate_upload_window(self->device,aligned,page,at);if(FAILED(hr))return hr;
+    HRESULT hr=S_OK;
+    auto* cursor=packet ? packet:(use_batch_cache ? &self->draw_batch->constant_cursor:nullptr);
+    if(cursor) {
+        if(aligned>cursor->remaining) {
+            if(packet)return E_UNEXPECTED;
+            // A replay batch can append small CBVs without locking the arena per slot.
+            constexpr UINT chunk=D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT*16;
+            if(aligned>chunk)return E_INVALIDARG;
+            hr=allocate_upload_window(self->device,chunk,cursor->page,cursor->at);if(FAILED(hr))return hr;
+            cursor->remaining=chunk;
+        }
+        page=cursor->page;at=cursor->at;cursor->at+=aligned;cursor->remaining-=aligned;
+    } else {
+        hr=allocate_upload_window(self->device,aligned,page,at);if(FAILED(hr))return hr;
+    }
     void* destination=page->mapped+at;
     if(aligned>bytes)std::memset(static_cast<BYTE*>(destination)+bytes,0,SIZE_T(aligned-bytes));
     TitleGpuBufferToken proof;
@@ -5694,7 +5795,7 @@ struct ReplaySubmission {
     }
 };
 using ConstantImages=std::unordered_map<ConstantCacheKey,Context::CapturedConstant,ConstantCacheKeyHash>;
-struct QueuedConstant {Context* context;UINT stage,slot;Context::CapturedConstant* image;bool first;};
+struct QueuedConstant {Context* context;UINT stage,slot;Context::CapturedConstant* image;UINT charge;};
 struct QueuedBindings {Context* context;Microsoft::WRL::ComPtr<IUnknown>* indirect;};
 constexpr SIZE_T queued_graphics_packet_bytes=8u<<20;
 bool reserve_static_buffer_input(const Buffer& buffer) {
@@ -5758,9 +5859,10 @@ HRESULT prepare_queued_state(Context* state,bool preserve_batch,bool indexed,Buf
         const UINT64 window=first>=width ? 0:(std::min)(width-first,range.count ? UINT64(range.count)*16:UINT64(65536));
         // Map elements stay at stable addresses across rehashes. Charge and populate each image once per packet.
         const auto [image,inserted]=constant_images.try_emplace(ConstantCacheKey{buffer,first,window});
-        if(inserted)bytes+=(window+255)&~SIZE_T(255);
+        const UINT charge=inserted ? UINT((window+255)&~UINT64{255}):0;
+        bytes+=charge;
         if(bytes>queued_graphics_packet_bytes)return over_budget(1);
-        constants.push_back({state,stage,slot,&image->second,inserted});
+        constants.push_back({state,stage,slot,&image->second,charge});
     }
     const auto add=[&](TitleGpuResource* resource,bool write,UINT first_mip=0) {
         if(!resource)return;
@@ -5898,7 +6000,7 @@ HRESULT capture_queued_buffers(std::span<Buffer* const> buffers,std::span<const 
         constexpr UINT ia_flags=D3D11_BIND_VERTEX_BUFFER|D3D11_BIND_INDEX_BUFFER;
         // A single-use IA snapshot is already immutable. Its upload slice can be the native view itself.
         const bool direct_ia=d.BindFlags && !(d.BindFlags&~ia_flags) && !d.MiscFlags && !source->borrowed &&
-            d.ByteWidth<=upload_page_bytes && !graphics_frame_capture_requested.load(std::memory_order_relaxed) &&
+            d.ByteWidth<=upload_block_limit && !graphics_frame_capture_requested.load(std::memory_order_relaxed) &&
             title_gpu_resource_ddr(source->gpu) &&
             // The original ABI also accepts a plain IA buffer as an indirect argument resource.
             std::none_of(bindings.begin(),bindings.end(),[&](const auto& binding) {
@@ -5987,19 +6089,27 @@ HRESULT capture_queued_buffers(std::span<Buffer* const> buffers,std::span<const 
 }
 HRESULT capture_queued_constants(std::span<const QueuedConstant> constants) {
     OperationTiming timing(frame_timing() ? &queued_constant_ticks:nullptr);
-    // A prepared packet has no intervening constant writes. Share equal windows inside it,
-    // while a later ExecuteCommandList always takes a fresh snapshot of its current input.
+    // The packet already has an exact, bounded sum of unique aligned windows.
+    // Carve them together but snapshot each source at its normal ownership gate.
+    ConstantCursor packet;
+    for(const auto& entry:constants)packet.remaining+=entry.charge;
+    if(packet.remaining) {
+        const auto hr=allocate_upload_window(constants.front().context->device,packet.remaining,packet.page,packet.at);
+        if(FAILED(hr))return hr;
+    }
     std::vector<ConstantWindow> windows;
     for(const auto& entry:constants) {
-        if(entry.first) {
+        if(entry.charge) {
             windows.clear();
-            const auto hr=constant_view(entry.context,entry.stage,entry.slot,entry.image->desc,windows);if(FAILED(hr))return hr;
-            if(windows.size()>1)return E_UNEXPECTED;
-            if(!windows.empty())entry.image->window=std::move(windows.front());
+            const auto hr=constant_view(entry.context,entry.stage,entry.slot,entry.image->desc,windows,nullptr,nullptr,&packet);
+            if(FAILED(hr))return hr;
+            if(windows.size()!=1 || windows.front().size!=entry.charge)return E_UNEXPECTED;
+            entry.image->window=std::move(windows.front());
         }
+        // Zero-length windows retain a null marker. Duplicates retain the same immutable slice.
         entry.context->captured_constants.push_back({entry.stage,entry.slot,*entry.image});
     }
-    return S_OK;
+    return packet.remaining ? E_UNEXPECTED:S_OK;
 }
 template<class Run> void post_queued_graphics(GraphicsCallStream* stream,Run operation,std::shared_ptr<void> reservation,bool preserve_batch,LONGLONG started,SIZE_T payload_bytes) {
     const bool measure=started!=0;

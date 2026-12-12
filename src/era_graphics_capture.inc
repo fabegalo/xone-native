@@ -497,9 +497,10 @@ void capture_frame_constant_input(Context* context,UINT stage,UINT slot,const D3
         const auto width=UINT64(buffer->desc.standard.ByteWidth);
         if(!entry.constant_valid || first>=width){entry.constant_missing=true;return;}
         const UINT64 bytes=(std::min)(width-first,range.count ? UINT64(range.count)*16:UINT64(65536));
-        std::lock_guard lock(context->device->constant_pages_mutex);
-        for(const auto& page:context->device->constant_pages)if(desc.BufferLocation>=page->address && desc.BufferLocation-page->address<(4u<<20) &&
-            desc.SizeInBytes<=(4u<<20)-(desc.BufferLocation-page->address)) {
+        auto& arena=*context->device->constant_arena;
+        std::lock_guard lock(arena.mutex);
+        for(const auto& page:arena.pages)if(desc.BufferLocation>=page->address && desc.BufferLocation-page->address<page->capacity &&
+            desc.SizeInBytes<=page->capacity-(desc.BufferLocation-page->address)) {
             if(desc.SizeInBytes!=((bytes+255)&~UINT64{255})){frame.constant_mismatch=true;return;}
             const auto* actual=page->mapped+SIZE_T(desc.BufferLocation-page->address);
             if(std::memcmp(actual,entry.constant_input.data()+SIZE_T(first),SIZE_T(bytes))) {

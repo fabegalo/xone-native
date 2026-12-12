@@ -3272,13 +3272,13 @@ int main(int argc, char** argv) {
                                             retirement.written=CreateEventW(nullptr,TRUE,FALSE,nullptr);
                                             if(!retirement.arena || !retirement.entered || !retirement.ready || !retirement.written)return 1;
                                             std::memset(retirement.arena,0x5a,65536);queued_retirement_fixture=&retirement;hooks(queued_arena_allocate,queued_arena_free);
-                                            const char* sampled_source="cbuffer Value:register(b0){float amount;}Buffer<uint> input:register(t0);float4 main():SV_Target{return (input.Load(107)*amount).xxxx;}";
+                                            const char* sampled_source="cbuffer Value:register(b0){float amount;}cbuffer Window:register(b1){float extra;}Buffer<uint> input:register(t0);float4 main():SV_Target{return (input.Load(107)*amount+abs(amount-.75f)+abs(extra-.25f)).xxxx;}";
                                             Microsoft::WRL::ComPtr<ID3DBlob> sampled_code;void* sampled_shader=nullptr;
                                             if(FAILED(compile(sampled_source,std::strlen(sampled_source),nullptr,nullptr,nullptr,"main","ps_5_0",0,0,&sampled_code,nullptr)) ||
                                                 reinterpret_cast<CreateShader>(vt(device)[15])(device,sampled_code->GetBufferPointer(),sampled_code->GetBufferSize(),nullptr,&sampled_shader)!=S_OK)return 1;
                                             const BatchBufferDesc input_desc{{216,D3D11_USAGE_DEFAULT,D3D11_BIND_VERTEX_BUFFER|D3D11_BIND_INDEX_BUFFER|D3D11_BIND_SHADER_RESOURCE,0,0,0},0};
                                             const BatchBufferDesc constant_desc{{65536,D3D11_USAGE_DEFAULT,D3D11_BIND_CONSTANT_BUFFER,0,0,0},0};
-                                            std::array<FLOAT,16384> values{};values[0]=.75f;
+                                            std::array<FLOAT,16384> values{};values[0]=.75f;values[4]=.25f;
                                             const D3D11_SUBRESOURCE_DATA constant_data{values.data(),0,0};void* shared_constant=nullptr;
                                             if(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[3])(
                                                 device,&constant_desc,&constant_data,&shared_constant)!=S_OK)return 1;
@@ -3299,9 +3299,13 @@ int main(int argc, char** argv) {
                                                     if(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**)>(vt(device)[7])(device,input,&desc,&srv)!=S_OK)return 1;
                                                     reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(producer)[9])(producer,0,1,&srv);
                                                     reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(producer)[17])(producer,0,1,&shared_constant);
+                                                    // Same source, distinct immutable CBVs. The second begins one constant into the buffer.
+                                                    const UINT first_extra=1,extra_count=7;
+                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*,const UINT*)>(vt(producer)[123])(
+                                                        producer,1,1,&shared_constant,&first_extra,&extra_count);
                                                     std::memcpy(state+0x188,&sampled_shader,sizeof sampled_shader);
                                                     reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,void*,UINT)>(vt(producer)[20])(producer,0,input,0);
-                                                    // One 64-KiB constant image is shared by all 128 draw snapshots.
+                                                    // All 128 draws share a 64-KiB image and one independently padded seven-constant slice.
                                                     for(UINT draw=0;draw<(packet==1 ? 128u:1u);++draw)
                                                         reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT64,INT)>(vt(producer)[13])(producer,UINT64(3)<<32,0);
                                                     reinterpret_cast<Count>(vt(srv)[2])(srv);

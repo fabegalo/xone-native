@@ -1195,6 +1195,18 @@ template<class T> volatile LONG* counter(T* self) {
     else device = self->device;
     return reinterpret_cast<volatile LONG*>(device->legacy ? &self->flags : &self->refcount);
 }
+// A cache lookup can acquire a new reference under ownership. Only the final
+// decrement needs that lock. Never dereference self after the successful CAS.
+template<class T> ULONG release_nonfinal(T* self) {
+    auto* refs=counter(self);
+    LONG current=ReadNoFence(refs);
+    while(current>1) {
+        const LONG observed=InterlockedCompareExchange(refs,current-1,current);
+        if(observed==current)return ULONG(current-1);
+        current=observed;
+    }
+    return 0;
+}
 void retain_device(Device* device);
 template<class T> ULONG add_ref(T* self) {
     const ULONG count = InterlockedIncrement(counter(self));
@@ -1824,6 +1836,7 @@ HRESULT STDMETHODCALLTYPE depth_state_query(DepthState* self, REFIID iid, void**
 ULONG STDMETHODCALLTYPE depth_state_add_ref(DepthState* self) { return add_ref(self); }
 ULONG STDMETHODCALLTYPE depth_state_release(DepthState* self) {
     OperationTiming timing(frame_timing() ? &cached_release_ticks:nullptr);
+    if(const auto left=release_nonfinal(self))return left;
     auto* device = self->device;
     std::unique_lock lock(device->ownership);
     const ULONG left = InterlockedDecrement(counter(self));
@@ -1893,6 +1906,7 @@ HRESULT STDMETHODCALLTYPE sampler_query(Sampler* self, REFIID iid, void** out) {
 ULONG STDMETHODCALLTYPE sampler_add_ref(Sampler* self) { return add_ref(self); }
 ULONG STDMETHODCALLTYPE sampler_release(Sampler* self) {
     OperationTiming timing(frame_timing() ? &cached_release_ticks:nullptr);
+    if(const auto left=release_nonfinal(self))return left;
     auto* device = self->device;
     std::unique_lock lock(device->ownership);
     const ULONG left = InterlockedDecrement(counter(self));
@@ -2050,6 +2064,7 @@ HRESULT STDMETHODCALLTYPE blend_state_query(BlendState* self, REFIID iid, void**
 ULONG STDMETHODCALLTYPE blend_state_add_ref(BlendState* self) { return add_ref(self); }
 ULONG STDMETHODCALLTYPE blend_state_release(BlendState* self) {
     OperationTiming timing(frame_timing() ? &cached_release_ticks:nullptr);
+    if(const auto left=release_nonfinal(self))return left;
     auto* device = self->device;
     std::unique_lock lock(device->ownership);
     const ULONG left = InterlockedDecrement(counter(self));
@@ -2138,6 +2153,7 @@ HRESULT STDMETHODCALLTYPE raster_state_query(RasterState* self, REFIID iid, void
 ULONG STDMETHODCALLTYPE raster_state_add_ref(RasterState* self) { return add_ref(self); }
 ULONG STDMETHODCALLTYPE raster_state_release(RasterState* self) {
     OperationTiming timing(frame_timing() ? &cached_release_ticks:nullptr);
+    if(const auto left=release_nonfinal(self))return left;
     auto* device = self->device;
     std::unique_lock lock(device->ownership);
     const ULONG left = InterlockedDecrement(counter(self));
@@ -2331,13 +2347,7 @@ HRESULT STDMETHODCALLTYPE buffer_query(Buffer* self, REFIID iid, void** out) {
 ULONG STDMETHODCALLTYPE buffer_add_ref(Buffer* self) { return add_ref(self); }
 ULONG STDMETHODCALLTYPE buffer_release(Buffer* self) {
     OperationTiming timing(frame_timing() ? &buffer_release_ticks:nullptr);
-    auto* refs=counter(self);
-    LONG current=InterlockedCompareExchange(refs,0,0);
-    while(current>1) {
-        const LONG observed=InterlockedCompareExchange(refs,current-1,current);
-        if(observed==current)return ULONG(current-1);
-        current=observed;
-    }
+    if(const auto left=release_nonfinal(self))return left;
     // Only the last release can invalidate a placement-constant lookup under ownership.
     auto* device=self->device;
     std::unique_lock lock(device->ownership);
@@ -5878,6 +5888,13 @@ HRESULT refresh_graphics_bindings(Context* self) {
     }
     for(UINT stage=0;stage<3;++stage) {
         if(!shaders[stage]) continue;
+        // A bound shader is pinned by the context. Only a new inline pointer
+        // needs a cross-boundary read. Still check the public type and stage.
+        if(shaders[stage]==self->shaders[stage]) {
+            const auto* bound=self->shaders[stage];
+            if(bound->vtable!=shader_vtable().data() || bound->device!=self->device || bound->stage!=stage)return E_INVALIDARG;
+            continue;
+        }
         struct Prefix { const void* table; UINT refs,flags; Device* device; void* private_data; UINT native_flags,stage; } prefix{};
         static_assert(sizeof prefix==offsetof(Shader,code));
         SIZE_T read=0;
@@ -5886,7 +5903,9 @@ HRESULT refresh_graphics_bindings(Context* self) {
     }
     InputLayout* layout=nullptr;
     std::memcpy(&layout,self->inline_state.data()+0x178-32,sizeof layout);
-    if(layout) {
+    if(layout && layout==self->input_layout) {
+        if(layout->vtable!=input_layout_vtable().data() || layout->device!=self->device)return E_INVALIDARG;
+    } else if(layout) {
         struct Prefix { const void* table; UINT refs,flags; Device* device; void* private_data; } prefix{};
         SIZE_T read=0;
         if(!ReadProcessMemory(GetCurrentProcess(),layout,&prefix,sizeof prefix,&read) || read!=sizeof prefix ||
@@ -5901,6 +5920,8 @@ HRESULT refresh_graphics_bindings(Context* self) {
 }
 HRESULT refresh_compute_shader(Context* self) {
     auto* shader=self->device->legacy && (self->inline_state[0x370]&2) ? self->compute_shader : context_state<Shader*,0x1f0>(self);
+    if(shader && shader==self->compute_shader)
+        return shader->vtable==shader_vtable().data() && shader->device==self->device && shader->stage==5 ? S_OK:E_INVALIDARG;
     struct Prefix {const void* table;UINT refs,flags;Device* device;void* data;UINT native_flags,stage;} prefix{};
     SIZE_T read=0;
     if(!shader || !ReadProcessMemory(GetCurrentProcess(),shader,&prefix,sizeof prefix,&read) || read!=sizeof prefix ||

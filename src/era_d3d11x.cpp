@@ -808,7 +808,7 @@ struct DxgiObject : GraphicsObject {
     UINT64 diagnostic_list_sequence = 0;
     UINT diagnostic_present_budget = 32, diagnostic_present_count = 0;
     ULONGLONG capture_tick = 0;
-    LONGLONG timing_tick = 0;
+    LONGLONG timing_tick = 0, previous_present_tick = 0;
     UINT64 timing_frame = 0;
     UINT timing_samples = 0;
     Microsoft::WRL::Wrappers::FileHandle present_timer;
@@ -4005,6 +4005,11 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
     if(present_started)self->device->timing.present+=timing_tick()-present_started;
     if(hr==S_OK && frame_timing_level() && self->timing_samples<512) {
         const auto now=timing_tick();
+        if(frame_timing()) {
+            if(self->previous_present_tick)
+                std::fprintf(stderr,"xone-era: timing-interval frame=%llu ms=%.3f\n",value,timing_ms(now-self->previous_present_tick));
+            self->previous_present_tick=now;
+        }
         if(self->timing_tick && (value%(value<=1800 ? 30 : 300)==0 || timing_ms(now-self->timing_tick)>=5000)) {
             std::fprintf(stderr,"xone-era: timing frame=%llu fps=%.2f interval=%u\n",value,
                 double(value-self->timing_frame)*1000/timing_ms(now-self->timing_tick),interval);

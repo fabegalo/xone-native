@@ -1162,8 +1162,8 @@ template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_
             }
             return std::forward<F>(operation)();
         };
-        if(!measure)return stream->invoke(call);
-        auto result=stream->submit(call);OperationTiming waiting(&graphics_wait_ticks[SIZE_T(reason)]);return result.get();
+        std::optional<OperationTiming> waiting;
+        return stream->invoke(call,[&]() noexcept {if(measure)waiting.emplace(&graphics_wait_ticks[SIZE_T(reason)]);});
     } catch(const std::bad_alloc&) {
     } catch(const std::system_error& error) {
         std::fprintf(stderr,"xone-era: graphics worker failed: %s\n",error.what());failure=E_FAIL;

@@ -450,6 +450,22 @@ int main(int argc, char** argv) {
             try {stream.post([]() noexcept {},GraphicsCallStream::payload_capacity+1);}catch(const std::length_error&){refused=true;}
             check(refused,"posted work observes the same payload limit");
         }
+        {
+            GraphicsCallStream stream;
+            std::vector<UINT> packets;
+            struct alignas(64) Wide {UINT payload[96]{};};
+            Wide wide;wide.payload[95]=1234;
+            for(UINT i=0;i<2049;++i) {
+                if(i%257==0)stream.post([&packets,wide,i]() noexcept {packets.push_back(i+wide.payload[95]-1234);});
+                else stream.post([&packets,value=std::make_unique<UINT>(i)]() noexcept {packets.push_back(*value);});
+            }
+            auto result=stream.invoke([&]{return std::make_unique<SIZE_T>(packets.size());});
+            bool ordered=*result==2049;
+            for(UINT i=0;i<packets.size();++i)ordered=ordered && packets[i]==i;
+            check(ordered,"packet chunks wrap in order with aligned, oversized and move-only inputs");
+            check(&stream.invoke([&]() -> UINT& {return packets.front();})==packets.data(),
+                  "synchronous stream sequences preserve reference identity");
+        }
         std::atomic<UINT> drains{0};std::atomic<bool> drain_thread{true};
         {
             GraphicsCallStream stream([&] {++drains;if(std::this_thread::get_id()==producer)drain_thread=false;});

@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
-#include <deque>
+#include <cstdint>
+#include <exception>
+#include <optional>
 #include <future>
 #include <functional>
 #include <memory>
@@ -40,17 +44,7 @@ public:
     // Packets whose errors are handled by the worker need no promise or future.
     template<class F> void post(F&& operation,std::size_t payload_bytes=0) {
         static_assert(std::is_nothrow_invocable_v<std::decay_t<F>&>);
-        if(payload_bytes>payload_capacity)throw std::length_error("graphics payload exceeds stream capacity");
-        Call call{std::forward<F>(operation),payload_bytes};
-        bool wake;
-        {
-            std::unique_lock lock(mutex_);
-            space_.wait(lock,[this,payload_bytes] {return closing_ || (calls_.size()<256 && payload_bytes<=payload_capacity-payload_bytes_);});
-            if(closing_)throw std::runtime_error("graphics stream is closing");
-            wake=calls_.empty();
-            calls_.push_back(std::move(call));payload_bytes_+=payload_bytes;
-        }
-        if(wake)ready_.notify_one();
+        enqueue(std::forward<F>(operation),payload_bytes,false);
     }
     template<class F> auto submit(F&& operation,std::size_t payload_bytes=0) -> std::future<std::invoke_result_t<F>> {
         using Result=std::invoke_result_t<F>;
@@ -60,39 +54,106 @@ public:
         return result;
     }
     template<class F> auto invoke(F&& operation) -> std::invoke_result_t<F> {
+        return invoke(std::forward<F>(operation),[]() noexcept {});
+    }
+    template<class F,class Ready> auto invoke(F&& operation,Ready&& on_published) -> std::invoke_result_t<F> {
+        static_assert(std::is_nothrow_invocable_v<Ready&>);
         if(on_worker())return std::forward<F>(operation)();
-        return submit(std::forward<F>(operation)).get();
+        using Result=std::invoke_result_t<F>;
+        using Storage=std::conditional_t<std::is_void_v<Result>,unsigned char,
+            std::conditional_t<std::is_reference_v<Result>,std::add_pointer_t<Result>,Result>>;
+        std::optional<Storage> result;
+        std::exception_ptr error;
+        // The producer's result and callable stay live through the consumer's
+        // release of this sequence, including destruction of the packet.
+        const auto target=enqueue([&]() noexcept {
+            try {
+                if constexpr(std::is_void_v<Result>)std::forward<F>(operation)();
+                else if constexpr(std::is_reference_v<Result>) {
+                    auto&& value=std::forward<F>(operation)();
+                    result.emplace(std::addressof(value));
+                } else result.emplace(std::forward<F>(operation)());
+            } catch(...) {error=std::current_exception();}
+        },0,true);
+        on_published();
+        for(auto done=completed_.load(std::memory_order_acquire);done<target;done=completed_.load(std::memory_order_acquire))
+            completed_.wait(done,std::memory_order_acquire);
+        if(error)std::rethrow_exception(error);
+        if constexpr(std::is_reference_v<Result>)return static_cast<Result>(**result);
+        else if constexpr(!std::is_void_v<Result>)return std::move(*result);
     }
 private:
-    struct Call {std::function<void()> operation;std::size_t bytes=0;};
+    // 1401bf540/1401bf790/1401bf9e0: ordered packets in reusable 64 KiB
+    // chunks. Fixed host slots keep the consumer's in-flight object stable
+    // while the next 256 packets are admitted, including across wraparound.
+    struct alignas(16) Packet {
+        alignas(16) std::byte storage[240];
+        void (*consume)(void*) noexcept;
+        std::uint32_t bytes;
+        bool synchronous;
+    };
+    static constexpr std::size_t capacity=256;
+    using Chunk=std::array<Packet,capacity>;
+    static_assert(sizeof(Chunk)==65536);
+    std::unique_ptr<Chunk[]> chunks_{new Chunk[2]};
+    Packet& packet(std::uint64_t index) noexcept {return chunks_[(index/capacity)%2][index%capacity];}
+    template<class F> std::uint64_t enqueue(F&& operation,std::size_t bytes,bool synchronous) {
+        using Task=std::decay_t<F>;
+        if(bytes>payload_capacity)throw std::length_error("graphics payload exceeds stream capacity");
+        if constexpr(sizeof(Task)>sizeof(Packet::storage) || alignof(Task)>alignof(Packet) ||
+                     !std::is_nothrow_constructible_v<Task,F&&>) {
+            auto owned=std::make_unique<Task>(std::forward<F>(operation));
+            return enqueue([task=std::move(owned)]() noexcept {(*task)();},bytes,synchronous);
+        } else {
+            std::unique_lock lock(mutex_);
+            space_.wait(lock,[&] {return closing_ || (published_-taken_<capacity && bytes<=payload_capacity-payload_bytes_);});
+            if(closing_)throw std::runtime_error("graphics stream is closing");
+            const bool wake=published_==taken_;
+            auto& slot=packet(published_);
+            std::construct_at(reinterpret_cast<Task*>(slot.storage),std::forward<F>(operation));
+            slot.consume=[](void* data) noexcept {
+                auto* task=static_cast<Task*>(data);
+                (*task)();
+                std::destroy_at(task);
+            };
+            slot.bytes=static_cast<std::uint32_t>(bytes);
+            slot.synchronous=synchronous;
+            payload_bytes_+=bytes;
+            const auto target=++published_;
+            lock.unlock();
+            if(wake)ready_.notify_one();
+            return target;
+        }
+    }
     void run() {
         worker_thread_=true;
         for(;;) {
-            Call call;
-            bool drain=false,done=false;
+            Packet* call=nullptr;
+            bool done=false;
             {
                 std::unique_lock lock(mutex_);
-                ready_.wait(lock,[this] {return closing_ || drain_requested_ || !calls_.empty();});
-                if(drain_requested_) {drain_requested_=false;drain=true;}
-                else if(!calls_.empty()) {call=std::move(calls_.front());calls_.pop_front();}
-                else {drain=true;done=true;}
+                ready_.wait(lock,[this] {return closing_ || drain_requested_ || taken_!=published_;});
+                if(drain_requested_)drain_requested_=false;
+                else if(taken_!=published_)call=&packet(taken_++);
+                else done=true;
             }
+            if(!call) {if(drain_)drain_();if(done)return;continue;}
             space_.notify_one();
-            if(drain) {if(drain_)drain_();if(done)return;}
-            else {
-                call.operation();
-                call.operation={}; // Release captured inputs before admitting another large payload.
-                if(call.bytes) {
-                    {std::lock_guard lock(mutex_);payload_bytes_-=call.bytes;}
-                    space_.notify_all();
-                }
+            call->consume(call->storage);
+            if(call->bytes) {
+                {std::lock_guard lock(mutex_);payload_bytes_-=call->bytes;}
+                space_.notify_all();
             }
+            // 1401c11c0: a single consumer retires commands in issue order.
+            completed_.store(taken_,std::memory_order_release);
+            if(call->synchronous)completed_.notify_all();
         }
     }
     std::mutex mutex_;
     inline static thread_local bool worker_thread_=false;
     std::condition_variable ready_,space_;
-    std::deque<Call> calls_;
+    std::uint64_t published_=0,taken_=0;
+    std::atomic<std::uint64_t> completed_{0};
     std::size_t payload_bytes_=0;
     bool closing_=false;
     bool drain_requested_=false;

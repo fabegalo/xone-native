@@ -446,7 +446,7 @@ int large_buffer_ingress(ID3D12Device* device) {
         const auto owner=std::make_shared<int>(19);const TitleGpuQueuedAccess access[]{ {&srv,false} };
         double compare_ms=0,guarded_ms=0;UINT guarded_passes=0;
         TitleGpuBufferToken token;
-        for(UINT pass=0;pass<8;++pass) {
+        for(UINT pass=0;pass<10;++pass) {
             if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)))return 1;
             if(pass==3)guarded[bytes/2]^=0x3f; // A title write faults on the guard kept after the last lease.
             if(pass==5)storage[8]=0x77; // Allocator metadata on the shared first page: compare once, no upload.
@@ -454,14 +454,16 @@ int large_buffer_ingress(ID3D12Device* device) {
                 if(prepare_title_cpu_access(guarded+12288,64,true)!=S_OK)return 1;
                 guarded[12300]^=0x55;
             }
-            if(pass)check(token.unchanged()==(pass!=3 && pass!=5 && pass!=7),
-                "title, allocator and host writes invalidate a guarded batch token before the next draw");
+            if(pass)check(token.unchanged()==(pass!=3 && pass!=5 && pass!=7 && pass!=9),
+                "only a leased read with unchanged pages retains its batch token");
+            // A synchronous read between queued packets must neither replace the guard nor borrow its lease.
             std::shared_ptr<void> reservation;
-            if(reserve_title_gpu_access(access,owner,[](void*){},nullptr,reservation)!=S_OK)return 1;
+            if(pass!=8 && reserve_title_gpu_access(access,owner,[](void*){},nullptr,reservation)!=S_OK)return 1;
             UINT64 uploaded=UINT64_MAX,cycles=0,cycle_end=0;const auto started=std::chrono::steady_clock::now();
             if(!QueryThreadCycleTime(GetCurrentThread(),&cycles))return 1;
             if(begin_title_gpu_buffer(srv,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true,queue.Get(),true,&uploaded,&token)!=S_OK)return 1;
-            check(token.unchanged() && token.fault_seq,"sealed DDR reads can stay open across draws with a live generation");
+            if(pass==8)check(!token.unchanged(),"idle page protection does not grant an open batch");
+            else check(token.unchanged() && token.fault_seq,"sealed DDR reads can stay open across draws with a live generation");
             const double begin_ms=ms(started);if(!QueryThreadCycleTime(GetCurrentThread(),&cycle_end))return 1;
             list->CopyBufferRegion(output.Get(),0,srv.resource,0,bytes);
             if(end_title_gpu_buffer(srv,list.Get())!=S_OK)return 1;
@@ -484,7 +486,7 @@ int large_buffer_ingress(ID3D12Device* device) {
         std::cout<<"guarded-buffer compare_ms="<<compare_ms<<" guarded_mean_ms="<<guarded_ms/guarded_passes<<'\n';
         check(std::all_of(storage,storage+8,[](BYTE b){return b==0x5a;}) && storage[8]==0x77 &&
             std::all_of(guarded+bytes,guarded+bytes+16,[](BYTE b){return b==0x5a;}),"guarded input preserves neighbouring bytes");
-        if(release_title_gpu_resource(srv,fence.Get(),17)!=S_OK)return 1;
+        if(release_title_gpu_resource(srv,fence.Get(),19)!=S_OK)return 1;
         check(!token.unchanged(),"detaching the guard invalidates the last open-buffer token");
         release(storage,graphics_attributes);
     }

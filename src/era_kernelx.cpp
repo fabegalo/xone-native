@@ -3310,14 +3310,15 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
     if (FAILED(hr)) return hr;
     if(!read_only)window->capture_input.clear();
     const auto* guard=window->queued_guard.get();
-    const bool leased=guard && guard->queued && guard->tracked && guard->watch_complete;
+    const bool registered=guard && guard->tracked && guard->watch_complete;
+    const bool leased=registered && guard->queued;
+    const bool sealed=registered && guard->sealed && guard->sealed_access!=PAGE_READWRITE && guard->guard_writes;
     // The claim fixes the physical page set until this window is released.
     const bool ddr_read=read_only && ordered_queue && (cache_input || open_token) &&
         std::none_of(window->physical_pages.begin(),window->physical_pages.end(),[](bool present){return present;});
     const auto guarded_token=[&] {
         // The next draw may keep the native state only while the same protected DDR bytes are current.
-        if(!open_token || !ddr_read || !leased || !guard->sealed ||
-           guard->sealed_access==PAGE_READWRITE || !guard->guard_writes)return;
+        if(!open_token || !ddr_read || !leased || !sealed)return;
         open_token->owner=guard->guard_writes;
         open_token->fault_seq=guard->guard_writes.get();
         open_token->clean_seq=open_token->fault_seq->load(std::memory_order_relaxed);
@@ -3367,7 +3368,9 @@ HRESULT begin_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandLi
         }
         if(updated==E_OUTOFMEMORY){release_physical(*window,&buffer,false);window->active=nullptr;window->list.Reset();return updated;}
     }
-    bool try_arm=tracked_input && !leased; // A live guard cannot yield its pages to a dirty tracker.
+    // A synchronous read between packets can still use the sealed generation. Arming
+    // a second tracker here would detach that guard and lose the proof twice.
+    bool try_arm=tracked_input && !leased && !sealed;
     if(try_arm && window->dirty_backoff) {
         if(hr!=S_FALSE)--window->dirty_backoff;
         try_arm=false;

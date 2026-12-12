@@ -106,6 +106,7 @@ std::atomic<UINT64> graphics_capture_draws{0};
 std::atomic<SIZE_T> graphics_capture_layout_bytes{0};
 void capture_frame_marker(struct DxgiObject*,struct Texture*,UINT64,UINT64);
 struct RecordedCommand;
+struct QueuedDrawPool;
 HRESULT capture_frame_immediate(Context*,std::shared_ptr<RecordedCommand>,std::function<HRESULT()>,bool);
 void capture_frame_boundary(struct Device*);
 void capture_frame_unrepresented(struct Device*,const char*);
@@ -454,6 +455,7 @@ struct Device : GraphicsObject {
     std::mutex ownership;
     std::recursive_mutex list_execution;
     std::unique_ptr<GraphicsCallStream> call_stream;
+    std::shared_ptr<QueuedDrawPool> queued_draw_pool;
     // Reference 1401c1410: immediate calls append without a context lock. Publish immutable worker identity once.
     std::atomic<GraphicsCallStream*> published_call_stream{nullptr};
     std::deque<GraphicsSubmission> submissions;
@@ -586,6 +588,9 @@ struct alignas(64) Context : GraphicsObject {
     HRESULT recording_error = S_OK;
     bool replaying = false;
     bool immediate_snapshot = false;
+    // Private copies for queued lists borrow CB bindings from the retained
+    // command list, the inherited state and the execution's rename table.
+    bool packet_constants = false;
     struct CapturedConstant {D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};ConstantWindow window;};
     struct ConstantBinding {UINT stage,slot;CapturedConstant image;};
     std::vector<ConstantBinding> captured_constants;
@@ -682,6 +687,13 @@ struct RecordedCommand {
     void* destination=nullptr; // write_value target; count holds the value.
     std::shared_ptr<void> destination_owner; // Opt-in replay/capture retains the canonical allocation through publication.
     ~RecordedCommand();
+};
+// Only the worker's private draw/dispatch copies belong here. Idle entries have
+// no guest references, GPU inputs or device ownership. Keep at most 64 Contexts.
+struct QueuedDrawPool {
+    std::mutex lock;
+    std::array<std::shared_ptr<RecordedCommand>,64> idle{};
+    SIZE_T count=0;
 };
 struct CommandList : GraphicsObject {
     Device* device = nullptr;
@@ -1272,6 +1284,7 @@ std::atomic<UINT64> graphics_queued_lists{0},graphics_large_lists{0},graphics_co
 std::atomic<UINT64> queued_prepare_ticks{0},queued_constant_ticks{0},queued_buffer_ticks{0},queued_reserve_ticks{0};
 std::atomic<UINT64> queued_prepare_sync{0},queued_buffer_sync{0},queued_reserve_sync{0},queued_buffer_copies{0},queued_buffer_bytes{0};
 std::atomic<UINT64> queued_ia_uploads{0},queued_ia_bytes{0};
+std::atomic<UINT64> queued_draw_reuses{0};
 std::atomic<UINT64> queued_buffer_reuses{0},queued_buffer_recycles{0},queued_snapshot_recycles{0},queued_placement_inputs{0},queued_placement_reads{0},queued_writable_inputs{0},queued_writable_reads{0};
 std::array<std::atomic<UINT64>,SIZE_T(TitleGpuQueuedFallback::count)> queued_reserve_fallbacks{};
 std::atomic<UINT64> queued_budget_sync{0},queued_layout_sync{0},queued_alias_sync{0},queued_busy_sync{0};
@@ -1285,6 +1298,7 @@ template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_
         if(!stream) {
             std::lock_guard lock(device->ownership);
             if(!device->call_stream) {
+                device->queued_draw_pool=std::make_shared<QueuedDrawPool>();
                 device->call_stream=std::make_unique<GraphicsCallStream>([] {drain_title_gpu_batch();});
                 device->published_call_stream.store(device->call_stream.get(),std::memory_order_release);
                 if(GetEnvironmentVariableW(L"XONE_ERA_DIAG_GPU_WAIT",nullptr,0))
@@ -4739,7 +4753,10 @@ void clear_context_bindings(Context* self,bool preserve_layout=false) {
     self->srv_inheritance.clear();
     self->constant_inheritance.clear();
     self->constant_ranges={};
-    for (UINT s=0;s<self->constants.size();++s) release_masked_slots(self->constants[s],self->cb_bound_mask[s],buffer_release);
+    if(self->packet_constants) {
+        self->constants={};self->cb_bound_mask={};self->packet_constants=false;
+    } else for (UINT s=0;s<self->constants.size();++s)
+        release_masked_slots(self->constants[s],self->cb_bound_mask[s],buffer_release);
     release_masked_slots(self->vertex_buffers,self->vb_bound_mask,buffer_release);
     if (self->index_buffer) buffer_release(self->index_buffer); self->index_buffer=nullptr;
 }
@@ -5396,10 +5413,10 @@ void STDMETHODCALLTYPE context_get_scissors(Context* self,UINT* count,D3D11_RECT
     *count=self->scissor_count;
 }
 // Capture the same state consumed by execute_draw, retaining objects rather than pixel copies.
-std::unique_ptr<Context> capture_draw_state(Context* self) {
+std::unique_ptr<Context> capture_draw_state(Context* self,std::unique_ptr<Context> state={},bool recorded=false) {
     if(frame_timing())++snapshot_calls;
     OperationTiming timing(frame_timing() ? &snapshot_ticks:nullptr);
-    auto state=std::make_unique<Context>();
+    if(!state)state=std::make_unique<Context>();
     state->device=self->device;
     state->inline_state=self->inline_state;
     const auto retain=[](auto* object) { if(object) add_ref(object);return object; };
@@ -5410,8 +5427,10 @@ std::unique_ptr<Context> capture_draw_state(Context* self) {
             out[i]=retain(in[i]);
         }
     };
-    std::unique_lock versions(renamed_buffers,std::defer_lock);if(!self->deferred)versions.lock();
-    const bool has_versions=!self->buffer_versions.empty();
+    // A recorded draw already retained the deferred versions. Its snapshot has
+    // no live rename table. Immediate versions are applied after inheritance.
+    std::unique_lock versions(renamed_buffers,std::defer_lock);if(!recorded && !self->deferred)versions.lock();
+    const bool has_versions=!recorded && !self->buffer_versions.empty();
     const auto retain_buffer=[&](Buffer* buffer) {
         if(!buffer)return buffer;
         if(has_versions) {
@@ -5445,11 +5464,12 @@ std::unique_ptr<Context> capture_draw_state(Context* self) {
     }
     state->srv_inheritance=self->srv_inheritance;
     state->constant_inheritance=self->constant_inheritance;
+    state->packet_constants=recorded;
     state->cb_bound_mask=self->cb_bound_mask;
     for(UINT s=0;s<state->constants.size();++s) {
         for(UINT16 m=self->cb_bound_mask[s];m;m&=m-1) {
             const UINT j=UINT(std::countr_zero(m));
-            state->constants[s][j]=retain_buffer(self->constants[s][j]);
+            state->constants[s][j]=recorded ? self->constants[s][j]:retain_buffer(self->constants[s][j]);
             state->constant_ranges[s][j]=self->constant_ranges[s][j];
         }
     }
@@ -5502,7 +5522,8 @@ void inherit_unset_bindings(Context& to,const Context& from) {
         for(UINT16 m=UINT16(to.cb_bound_mask[stage]|from.cb_bound_mask[stage]);m;m&=m-1) {
             const UINT i=UINT(std::countr_zero(m));
             if(unset(&to.constants[stage][i])) {
-                take(to.constants[stage][i],from.constants[stage][i],buffer_release);
+                if(to.packet_constants)to.constants[stage][i]=from.constants[stage][i];
+                else take(to.constants[stage][i],from.constants[stage][i],buffer_release);
                 set_mask_bit(to.cb_bound_mask[stage],i,to.constants[stage][i]!=nullptr);
                 to.constant_ranges[stage][i]=from.constant_ranges[stage][i];
             }
@@ -8254,7 +8275,8 @@ void resolve_command_bindings(Context& state,const Context& inherited) {
     for(const auto& [stage,slot,source_stage,source_slot]:state.constant_inheritance) {
         auto* buffer=inherited.constants[source_stage][source_slot];
         auto*& bound=state.constants[stage][slot];
-        if(buffer!=bound) {if(buffer)add_ref(buffer);if(bound)buffer_release(bound);bound=buffer;}
+        if(state.packet_constants)bound=buffer;
+        else if(buffer!=bound) {if(buffer)add_ref(buffer);if(bound)buffer_release(bound);bound=buffer;}
         set_mask_bit(state.cb_bound_mask[stage],slot,bound!=nullptr);
         state.constant_ranges[stage][slot]=inherited.constant_ranges[source_stage][source_slot];
     }
@@ -8263,10 +8285,10 @@ using CurrentVersions=std::unordered_map<Buffer*,Microsoft::WRL::ComPtr<IUnknown
 template<class F> void visit_renamable_bindings(Context& state,F&& apply) {
     for(UINT stage=0;stage<state.constants.size();++stage)
         for(UINT16 mask=state.cb_bound_mask[stage];mask;mask&=mask-1)
-            apply(state.constants[stage][std::countr_zero(mask)]);
+            apply(state.constants[stage][std::countr_zero(mask)],state.packet_constants);
     for(UINT32 mask=state.vb_bound_mask;mask;mask&=mask-1)
-        apply(state.vertex_buffers[std::countr_zero(mask)]);
-    if(state.index_buffer)apply(state.index_buffer);
+        apply(state.vertex_buffers[std::countr_zero(mask)],false);
+    if(state.index_buffer)apply(state.index_buffer,false);
 }
 HRESULT capture_command_list(Context*,CommandList*,const std::shared_ptr<Context>&,const std::shared_ptr<CurrentVersions>&);
 HRESULT execute_command_list(Context* self,CommandList* list,const Context& inherited,const CurrentVersions& versions);
@@ -8276,6 +8298,55 @@ bool recorded_gpu_barrier(const RecordedCommand& command) {
     return command.kind==RecordedCommand::gpu_wait || command.kind==RecordedCommand::cache_flush ||
         (command.kind==RecordedCommand::gpu_event && (command.count==0x407 || command.count==0x80000001u));
 }
+// A reservation can keep the packet alive past the call. Return its private
+// copies at final destruction, with a pool that can outlive the device.
+struct QueuedDrawList final : CommandList {
+    std::shared_ptr<QueuedDrawPool> pool;
+    // Keep every source of a constant pointer alive through the last reservation.
+    // Capture and synchronous replay still own each binding independently.
+    std::shared_ptr<const Context> inherited_owner;
+    std::shared_ptr<const CurrentVersions> version_owners;
+    QueuedDrawList(CommandList* source,const std::shared_ptr<Context>& inherited,const std::shared_ptr<CurrentVersions>& versions):
+        pool(source->device->queued_draw_pool),inherited_owner(inherited),version_owners(versions) {
+        device=source->device;context_flags=source->context_flags;queued_snapshot=true;
+        references.emplace_back(reinterpret_cast<IUnknown*>(source));
+        commands.resize(source->commands.size());
+        std::lock_guard guard(pool->lock);
+        for(SIZE_T i=0;i<commands.size() && pool->count;++i)
+            if(!recorded_gpu_barrier(*source->commands[i]))commands[i]=std::move(pool->idle[--pool->count]);
+    }
+    ~QueuedDrawList() {
+        SIZE_T saved=0;
+        for(auto& command:commands) {
+            if(saved==pool->idle.size())break;
+            if(!command || !command->state || command.use_count()!=1)continue;
+            auto& state=*command->state;
+            // ReplaySubmission must have returned every submission object.
+            if(state.replaying || state.draw_batch || state.command_allocator || state.command_list ||
+                state.submission_fence || !state.buffer_versions.empty())continue;
+            if(state.device) {
+                // Never release resources under the pool mutex. A release can
+                // invoke guest allocation callbacks or retire another packet.
+                {
+                    OperationTiming timing(frame_timing() ? &state_release_ticks:nullptr);
+                    clear_context_bindings(&state);
+                }
+                command->indirect_buffer.Reset();
+                state.captured_buffer_inputs.clear();state.captured_constants.clear();
+                state.captured_resident_mips.clear();
+                state.captured_constant_copies=state.captured_recording_copies=0;
+                state.vertex_strides={};state.vertex_offsets={};
+                state.immediate_snapshot=false;state.device=nullptr;
+                // capture_draw_state replaces the whole inline cache, binding
+                // flags, viewport/scissor arrays, scalar state and active masks.
+            }
+            commands[saved++].swap(command);
+        }
+        std::lock_guard guard(pool->lock);
+        for(SIZE_T i=0;i<saved && pool->count<pool->idle.size();++i)
+            pool->idle[pool->count++]=std::move(commands[i]);
+    }
+};
 HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr<Context>& inherited,const std::shared_ptr<CurrentVersions>& versions) {
     if(!self->device->legacy || self->device->suspended)return S_FALSE;
     if(list->commands.size()>queued_graphics_packet_bytes/sizeof(Context)) {
@@ -8295,29 +8366,31 @@ HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr
         auto* stream=self->device->published_call_stream.load(std::memory_order_acquire);
         if(!stream) {graphics_call(self->device,[] {});stream=self->device->published_call_stream.load(std::memory_order_acquire);}
         if(!stream)return E_FAIL;
-        auto prepared=std::make_shared<CommandList>();prepared->device=self->device;prepared->context_flags=list->context_flags;prepared->queued_snapshot=true;
-        prepared->references.emplace_back(reinterpret_cast<IUnknown*>(list));
-        prepared->commands.reserve(list->commands.size());
+        auto prepared=std::make_shared<QueuedDrawList>(list,inherited,versions);SIZE_T reused=0;
         std::vector<TitleGpuQueuedAccess> access;std::vector<QueuedConstant> constants;std::vector<Buffer*> buffers;
         ConstantImages constant_images;
         std::vector<QueuedBindings> bindings;bindings.reserve(list->commands.size());SIZE_T bytes=0;
-        const auto version=[&](Buffer*& slot) {
+        const auto version=[&](Buffer*& slot,bool borrowed) {
             const auto found=versions->find(slot);if(found==versions->end())return;
             auto* current=reinterpret_cast<Buffer*>(found->second.Get());if(current==slot)return;
-            if(current)add_ref(current);if(slot)buffer_release(slot);slot=current;
+            if(!borrowed) {if(current)add_ref(current);if(slot)buffer_release(slot);}
+            slot=current;
         };
-        for(const auto& original:list->commands) {
+        for(SIZE_T i=0;i<list->commands.size();++i) {
+            const auto& original=list->commands[i];auto& command=prepared->commands[i];
             if(recorded_gpu_barrier(*original)) {
-                prepared->commands.push_back(original); // Immutable, no resources or inherited state.
+                command=original; // Immutable, no resources or inherited state.
                 bytes+=sizeof(RecordedCommand);
                 if(bytes>queued_graphics_packet_bytes)return S_FALSE;
                 continue;
             }
-            auto command=std::make_shared<RecordedCommand>();command->kind=original->kind;
+            if(command)++reused;else command=std::make_shared<RecordedCommand>();
+            command->kind=original->kind;
             command->count=original->count;command->first=original->first;command->base=original->base;
             command->instances=original->instances;command->first_instance=original->first_instance;
             command->indirect_buffer=original->indirect_buffer;command->indirect_offset=original->indirect_offset;
-            command->state=capture_draw_state(original->state.get());auto* state=command->state.get();
+            command->state=capture_draw_state(original->state.get(),std::move(command->state),true);
+            auto* state=command->state.get();
             resolve_command_bindings(*state,*inherited);
             if(!versions->empty())visit_renamable_bindings(*state,version);
             const bool draw=command->kind!=RecordedCommand::dispatch;
@@ -8325,14 +8398,11 @@ HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr
             if(!draw && FAILED(refresh_compute_shader(state)))return S_FALSE;
             auto* indirect=reinterpret_cast<Buffer*>(command->indirect_buffer.Get());
             bytes+=sizeof(Context);
-            if(draw && ((!indirect && (!command->count || !command->instances)) || !state->viewport_count)) {
-                prepared->commands.push_back(std::move(command));continue;
-            }
+            if(draw && ((!indirect && (!command->count || !command->instances)) || !state->viewport_count))continue;
             const auto ready=prepare_queued_state(state,draw,command->kind==RecordedCommand::draw_indexed,indirect,access,constants,buffers,bytes,constant_images);
             if(ready!=S_OK){if(ready==S_FALSE && started)++queued_prepare_sync;return ready;}
             // WRL's overloaded operator& is an output operation that releases the current argument.
             bindings.push_back({state,std::addressof(command->indirect_buffer)});
-            prepared->commands.push_back(std::move(command));
         }
         // A later draw may read a constant image written earlier inside this list. Such lists
         // must retain execution-time capture, rather than snapshot that dependency prematurely.
@@ -8351,8 +8421,11 @@ HRESULT queue_command_list(Context* self,CommandList* list,const std::shared_ptr
             return result;
         }();
         if(reserved!=S_OK){if(reserved==S_FALSE && started)++queued_reserve_sync;return reserved;}
-        post_queued_graphics(stream,[self,prepared,inherited,versions] {return execute_command_list(self,prepared.get(),*inherited,*versions);},
+        post_queued_graphics(stream,[self,prepared] {
+            return execute_command_list(self,prepared.get(),*prepared->inherited_owner,*prepared->version_owners);
+        },
             std::move(reservation),true,started,bytes);
+        if(reused)queued_draw_reuses.fetch_add(reused,std::memory_order_relaxed);
         if(frame_timing())++graphics_queued_lists;
         return S_OK;
     } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
@@ -8476,7 +8549,7 @@ HRESULT execute_command_list(Context* self,CommandList* list,const Context& inhe
                         ~Versioned() {for(const auto& [slot,original]:replaced)*slot=original;}
                     } versioned;
                     if(!list->queued_snapshot && !versions.empty()) {
-                        visit_renamable_bindings(*command.state,[&](Buffer*& slot){versioned.use(slot,versions);});
+                        visit_renamable_bindings(*command.state,[&](Buffer*& slot,bool){versioned.use(slot,versions);});
                     }
                     ReplaySubmission submission(self,command.state.get());
                     auto* indirect=reinterpret_cast<Buffer*>(command.indirect_buffer.Get());
@@ -9447,6 +9520,7 @@ UINT64 graphics_dma_drain_signals(void* context) {
     return dma->engine->drained;
 }
 UINT64 graphics_queued_ia_uploads() {return queued_ia_uploads.load(std::memory_order_relaxed);}
+UINT64 graphics_queued_draw_reuses() {return queued_draw_reuses.load(std::memory_order_relaxed);}
 UINT64 graphics_queued_snapshot_recycles() {return queued_snapshot_recycles.load(std::memory_order_relaxed);}
 UINT64 graphics_queued_placement_inputs() {return queued_placement_inputs.load(std::memory_order_relaxed);}
 UINT64 graphics_queued_writable_inputs() {return queued_writable_inputs.load(std::memory_order_relaxed);}

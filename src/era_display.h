@@ -55,6 +55,7 @@ void set_graphics_diagnostics(bool enabled, bool warp = false);
 UINT64 graphics_descriptor_materializations(); // Process total of new immutable sampler tables and typed null descriptors.
 UINT64 graphics_dma_drain_signals(void* context); // Existing private fence sequence of a live DMA context.
 UINT64 graphics_queued_ia_uploads(); // Private vertex/index snapshots written directly to fenced upload pages.
+UINT64 graphics_queued_draw_reuses(); // Private draw/dispatch copies reused by successfully posted lists.
 UINT64 graphics_queued_snapshot_recycles(); // Process total of pooled private queued-input versions reused.
 UINT64 graphics_queued_placement_inputs(); // Process total of DDR placement inputs read under the queued lease.
 UINT64 graphics_queued_writable_inputs(); // Process total of UAV-bindable buffer reads under the queued lease.

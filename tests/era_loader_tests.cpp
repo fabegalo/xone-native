@@ -3268,19 +3268,36 @@ int main(int argc, char** argv) {
                                         {
                                             // Reuse one small list without observing GPU output between submissions.
                                             reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);
-                                            void* queued_producer=nullptr;void* queued_list=nullptr;
+                                            void* queued_producer=nullptr;void* queued_list=nullptr;void* null_list=nullptr;
                                             if(reinterpret_cast<Deferred>(vt(device)[27])(device,0,&queued_producer)!=S_OK || !queued_producer)return 1;
-                                            bind_targets(queued_producer,1,&queued_view,nullptr);
-                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(queued_producer)[44])(queued_producer,1,&viewport);
-                                            auto* queued_state=static_cast<char*>(queued_producer);queued_state[0x390]=1;
-                                            std::memcpy(queued_state+0x170,&topology,sizeof topology);std::memcpy(queued_state+0x178,&empty_layout,sizeof empty_layout);
-                                            std::memcpy(queued_state+0x180,&shaders[0],sizeof(void*));std::memcpy(queued_state+0x188,&batch_shader,sizeof batch_shader);
-                                            const UINT first_constant=168,constant_count=7;
-                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*,const UINT*)>(vt(queued_producer)[123])(
-                                                queued_producer,0,1,&batch_constants,&first_constant,&constant_count);
-                                            draw(queued_producer,3,0);
-                                            if(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**)>(vt(queued_producer)[114])(queued_producer,FALSE,&queued_list)!=S_OK || !queued_list)return 1;
+                                            for(auto** out:{&queued_list,&null_list}) {
+                                                bind_targets(queued_producer,1,&queued_view,nullptr);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(queued_producer)[44])(queued_producer,1,&viewport);
+                                                auto* queued_state=static_cast<char*>(queued_producer);queued_state[0x390]=1;
+                                                std::memcpy(queued_state+0x170,&topology,sizeof topology);std::memcpy(queued_state+0x178,&empty_layout,sizeof empty_layout);
+                                                std::memcpy(queued_state+0x180,&shaders[0],sizeof(void*));std::memcpy(queued_state+0x188,&batch_shader,sizeof batch_shader);
+                                                const UINT first_constant=168,constant_count=7;
+                                                void* bound=out==&queued_list ? batch_constants:nullptr;
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*,const UINT*)>(vt(queued_producer)[123])(
+                                                    queued_producer,0,1,&bound,&first_constant,&constant_count);
+                                                draw(queued_producer,3,0);
+                                                if(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**)>(vt(queued_producer)[114])(queued_producer,FALSE,out)!=S_OK || !*out)return 1;
+                                            }
                                             reinterpret_cast<Count>(vt(queued_producer)[2])(queued_producer);
+                                            // Retire each packet before the next, alternating a live b0, explicit null and a changed image.
+                                            const auto before_reuse=graphics_queued_draw_reuses();
+                                            for(UINT pass=0;pass<3;++pass) {
+                                                const FLOAT amount=pass ? .75f:.25f;
+                                                std::memcpy(batch_canonical+168*16,&amount,4);
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,pass==1 ? null_list:queued_list,FALSE);
+                                                const auto readback=pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr);
+                                                const BYTE expected=pass==0 ? 64 : pass==1 ? 0 : 191;
+                                                check(SUCCEEDED(readback) && std::all_of(linear.begin(),linear.end(),[&](auto value){return value==expected;}),
+                                                    "queued draw reuse clears the old constant binding and captures the new image on rebind");
+                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[111])(context);
+                                            }
+                                            check(graphics_queued_draw_reuses()>=before_reuse+2,"both following draws used retired packet storage");
+                                            reinterpret_cast<Count>(vt(null_list)[2])(null_list);
                                             for(const FLOAT amount:{.25f,.75f,.375f}) {
                                                 std::memcpy(batch_canonical+168*16,&amount,4);
                                                 reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,queued_list,FALSE);

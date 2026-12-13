@@ -6,8 +6,6 @@
 #include "../src/era_memory.h"
 #include "../src/era_display.h"
 #include "../src/era_graphics_stream.h"
-#include "../src/era_graphics_capture.h"
-#include "../src/era_capture_file.h"
 #include "../src/era_shader_translation.h"
 #include "xboxone_native/appmodel.h"
 #include "xboxone_native/inventory.h"
@@ -225,82 +223,9 @@ std::vector<std::uint8_t> read(const char* path) {
     std::ifstream in(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(in), {}};
 }
-HRESULT capture_window_fixture(const std::filesystem::path& capture,const std::function<HRESULT(IInspectable*)>& render) {
-    using namespace xboxone::era;
-    const auto package=capture.parent_path()/L"frame-package";const auto manifest=package/L"AppxManifest.xml";
-    if(!CreateDirectoryW(package.c_str(),nullptr))return HRESULT_FROM_WIN32(GetLastError());
-    {std::ofstream out(manifest,std::ios::binary);out<<"<Package xmlns=\"http://schemas.microsoft.com/appx/2010/manifest\"><Applications><Application Id=\"App\" Executable=\"fixture.exe\" EntryPoint=\"Frame.Fixture\"/></Applications></Package>";}
-    const auto previous=title_package_root();set_title_package_root(package.wstring());
-    struct Inspectable : IInspectable {
-        GUID iid;ULONG refs=1;
-        explicit Inspectable(GUID value):iid(value){}
-        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID requested,void** out) override {
-            if(!out)return E_POINTER;*out=nullptr;
-            if(requested!=__uuidof(IUnknown) && requested!=__uuidof(IInspectable) && requested!=iid)return E_NOINTERFACE;
-            *out=this;AddRef();return S_OK;
-        }
-        ULONG STDMETHODCALLTYPE AddRef() override {return InterlockedIncrement(&refs);}
-        ULONG STDMETHODCALLTYPE Release() override {return InterlockedDecrement(&refs);}
-        HRESULT STDMETHODCALLTYPE GetIids(ULONG* count,IID** out) override {if(!count || !out)return E_POINTER;*count=0;*out=nullptr;return S_OK;}
-        HRESULT STDMETHODCALLTYPE GetRuntimeClassName(HSTRING* out) override {return WindowsCreateString(L"Frame.Fixture",13,out);}
-        HRESULT STDMETHODCALLTYPE GetTrustLevel(TrustLevel* out) override {if(!out)return E_POINTER;*out=BaseTrust;return S_OK;}
-    };
-    struct View : Inspectable {
-        const std::function<HRESULT(IInspectable*)>& render;IInspectable* window=nullptr;
-        explicit View(const std::function<HRESULT(IInspectable*)>& value):Inspectable({0xfaab5cd0,0x8924,0x45ac,{0xad,0x0f,0xa0,0x8f,0xae,0x5d,0x03,0x24}}),render(value){}
-        virtual HRESULT STDMETHODCALLTYPE Initialize(IInspectable*){return S_OK;}
-        virtual HRESULT STDMETHODCALLTYPE SetWindow(IInspectable* value){window=value;return S_OK;}
-        virtual HRESULT STDMETHODCALLTYPE Load(HSTRING){return S_OK;}
-        virtual HRESULT STDMETHODCALLTYPE Run(){return render(window);}
-        virtual HRESULT STDMETHODCALLTYPE Uninitialize(){return S_OK;}
-    } view(render);
-    struct Source : Inspectable {
-        View& view;
-        explicit Source(View& value):Inspectable({0xcd770614,0x65c4,0x426c,{0x94,0x94,0x34,0xfc,0x43,0x55,0x48,0x62}}),view(value){}
-        virtual HRESULT STDMETHODCALLTYPE CreateView(IInspectable** out){if(!out)return E_POINTER;*out=&view;view.AddRef();return S_OK;}
-    } source(view);
-    const auto initialized=RoInitialize(RO_INIT_MULTITHREADED);HRESULT result=initialized;
-    if(SUCCEEDED(initialized)) {
-        constexpr GUID application{0x0aacf7a4,0x5e1d,0x49df,{0x80,0x34,0xfb,0x6a,0x68,0xbc,0x5e,0xd1}};
-        IInspectable* app=nullptr;result=core_application_factory(application,reinterpret_cast<void**>(&app));
-        if(SUCCEEDED(result)) {
-            result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,IUnknown*)>((*reinterpret_cast<void***>(app))[13])(app,&source);app->Release();
-        }
-        RoUninitialize();
-    }
-    check(source.refs==1 && view.refs==1,"frame capture fixture retires its real CoreWindow application callbacks");
-    set_title_package_root(previous);DeleteFileW(manifest.c_str());RemoveDirectoryW(package.c_str());return result;
-}
 } // namespace
 
 int main(int argc, char** argv) {
-    const bool capture_frame_fixture=argc>=4 && std::string(argv[argc-2])=="--capture-frame";
-    const bool capture_fixture=capture_frame_fixture || (argc>=4 && std::string(argv[argc-2])=="--capture");
-    std::filesystem::path capture_fixture_path;
-    if(capture_fixture) {
-        const auto path=std::filesystem::u8path(argv[argc-1]);
-        capture_fixture_path=path;
-        if(FAILED(xboxone::era::configure_graphics_capture(path.wstring(),0,capture_frame_fixture ? 1:40,{},{},capture_frame_fixture)))return 1;
-        argc-=2;
-    }
-    if(argc==3 && std::string(argv[1])=="--capture-file") {
-        using namespace xboxone::era::capture;
-        const auto path=std::filesystem::u8path(argv[2]);
-        Writer out;out.pod(UINT(17));out.string("fixture");const std::array<BYTE,3> payload{1,2,3};out.blob(payload);
-        save(path,out.bytes);auto bytes=load(path);Reader in{bytes};
-        const auto number=in.pod<UINT>();const auto label=in.string();const auto actual=in.blob();
-        check(number==17 && label=="fixture" && std::equal(actual.begin(),actual.end(),payload.begin(),payload.end()),"capture primitive roundtrip");
-        in.end();bool refused=false;try{save(path,out.bytes);}catch(const xboxone::era::capture::Error&){refused=true;}
-        check(refused && load(path)==bytes,"capture publication preserves an existing valid file");
-        refused=false;try{Reader short_input{std::span<const BYTE>(bytes).first(2)};(void)short_input.pod<UINT>();}catch(const xboxone::era::capture::Error&){refused=true;}
-        check(refused,"capture reader rejects truncated fields");
-        Writer oversized;oversized.pod(UINT64(byte_limit)+1);refused=false;try{Reader bad{oversized.bytes};(void)bad.blob();}catch(const xboxone::era::capture::Error&){refused=true;}
-        check(refused,"capture reader refuses unbounded allocations before reading payload");
-        auto damaged=read(argv[2]);damaged.back()^=1;{std::ofstream file(path,std::ios::binary|std::ios::trunc);file.write(reinterpret_cast<const char*>(damaged.data()),std::streamsize(damaged.size()));}
-        refused=false;try{(void)load(path);}catch(const xboxone::era::capture::Error&){refused=true;}
-        check(refused,"capture integrity detects changed memory bytes");std::filesystem::remove(path);
-        return failures ? 1:0;
-    }
     SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
     SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* exception)->LONG {
         const auto* record=exception->ExceptionRecord;
@@ -3037,25 +2962,6 @@ int main(int argc, char** argv) {
                                         std::memcpy(batch_data+0x170,&topology,sizeof topology);std::memcpy(batch_data+0x178,&empty_layout,sizeof empty_layout);
                                         std::memcpy(batch_data+0x180,&shaders[0],sizeof(void*));
                                         std::memcpy(batch_data+0x188,&batch_shader,sizeof batch_shader);
-                                        if(capture_fixture) {
-                                            const FLOAT capture_clear[]{.125f,.25f,.5f,1};
-                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(batch_producer)[50])(batch_producer,queued_view,capture_clear);
-                                            // FH2 retains volume/1D bindings even when the selected shader does not read them.
-                                            struct VolumeDesc {D3D11_TEXTURE3D_DESC standard;std::array<UINT,2> extension;};
-                                            const VolumeDesc volume{{4,4,4,1,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE,0,0},{}};
-                                            const D3D11_TEXTURE1D_DESC line{8,2,1,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE,0,0};
-                                            void* resources[2]{};void* views[2]{};
-                                            const auto volume_hr=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const VolumeDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[6])(device,&volume,nullptr,&resources[0]);
-                                            const auto line_hr=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const D3D11_TEXTURE1D_DESC*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[4])(device,&line,nullptr,&resources[1]);
-                                            check(volume_hr==S_OK && line_hr==S_OK,"capture fixture creates shared volume and 1D resources");
-                                            if(FAILED(volume_hr) || FAILED(line_hr))return 1;
-                                            for(UINT i=0;i<2;++i) {
-                                                const auto hr=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**)>(vt(device)[7])(device,resources[i],nullptr,&views[i]);
-                                                check(hr==S_OK && views[i],"capture fixture creates dimension-specific SRVs");if(FAILED(hr) || !views[i])return 1;
-                                            }
-                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(batch_producer)[25])(batch_producer,100,2,views);
-                                            for(UINT i=0;i<2;++i){reinterpret_cast<Count>(vt(views[i])[2])(views[i]);reinterpret_cast<Count>(vt(resources[i])[2])(resources[i]);}
-                                        }
                                         for(UINT i=0;i<43;++i) {
                                             const D3D11_VIEWPORT stripe{FLOAT(i%32),0,1,16,0,1};
                                             reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(batch_producer)[44])(batch_producer,1,&stripe);
@@ -3064,217 +2970,10 @@ int main(int argc, char** argv) {
                                                 batch_producer,0,1,&batch_constants,&first_constant,&constant_count);
                                             draw(batch_producer,3,0);
                                         }
-                                        if(capture_fixture) {
-                                            void* copied_texture=nullptr;
-                                            const auto made=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const Desc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[5])(device,&color,nullptr,&copied_texture);
-                                            if(FAILED(made) || !copied_texture)return 1;
-                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,void*)>(vt(batch_producer)[47])(batch_producer,copied_texture,queued_texture);
-                                            const D3D11_BOX capture_box{0,0,0,4,16,1};
-                                            reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT,UINT,UINT,UINT,void*,UINT,const D3D11_BOX*)>(vt(batch_producer)[46])(
-                                                batch_producer,copied_texture,0,1,0,0,queued_texture,0,&capture_box);
-                                            reinterpret_cast<Count>(vt(copied_texture)[2])(copied_texture);
-                                        }
                                         if(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**)>(vt(batch_producer)[114])(batch_producer,FALSE,&batch_list)!=S_OK || !batch_list)return 1;
                                         BYTE* batch_canonical=nullptr;std::memcpy(&batch_canonical,static_cast<BYTE*>(batch_constants)+48,sizeof batch_canonical);
                                         reinterpret_cast<Count>(vt(batch_producer)[2])(batch_producer);
                                         reinterpret_cast<Count>(vt(batch_constants)[2])(batch_constants);reinterpret_cast<Count>(vt(batch_shader)[2])(batch_shader);
-                                        if(capture_frame_fixture) {
-                                            const auto framed=capture_window_fixture(capture_fixture_path,[&](IInspectable* window) -> HRESULT {
-                                                using Query=HRESULT(STDMETHODCALLTYPE*)(void*,REFIID,void**);
-                                                SetWindowTextW(core_window_hwnd(window),L"ERA synthetic replay frame");
-                                                const GUID device_iid=__uuidof(IDXGIDevice1),factory2_iid=__uuidof(IDXGIFactory2);
-                                                void* handles[21]{};
-                                                auto* cpu_label=static_cast<UINT*>(allocate(65536,0x04034000));if(!cpu_label)return E_OUTOFMEMORY;
-                                                struct FreeLabel {void* pointer;Free release;~FreeLabel(){release(pointer,0x04034000);}} free_label{cpu_label,free_memory};
-                                                *cpu_label=0xabcdef01;
-                                                auto* alias_label=reinterpret_cast<UINT*>(batch_canonical+64);*alias_label=0x10203040;
-                                                using WriteLabel=void(STDMETHODCALLTYPE*)(void*,void*,UINT);
-                                                struct Retire {void** handles;~Retire(){for(UINT i=21;i--;)if(handles[i])reinterpret_cast<IUnknown*>(handles[i])->Release();}} retire{handles};
-                                                const BatchBufferDesc alias_desc{{256,D3D11_USAGE_DEFAULT,D3D11_BIND_CONSTANT_BUFFER,0,0,0},0};
-                                                auto placed=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,void*,void**)>(vt(device)[62])(
-                                                    device,&alias_desc,batch_canonical+64,&handles[13]);if(FAILED(placed))return placed;
-                                                const UINT alias_first=0,alias_count=16;
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*,const UINT*)>(vt(context)[123])(
-                                                    context,1,1,&handles[13],&alias_first,&alias_count);
-                                                const BatchBufferDesc small_desc{{32,D3D11_USAGE_DYNAMIC,D3D11_BIND_CONSTANT_BUFFER,D3D11_CPU_ACCESS_WRITE,0,0},0};
-                                                const std::array<FLOAT,8> small_values{.25f};const D3D11_SUBRESOURCE_DATA small_initial{small_values.data(),0,0};
-                                                auto small_result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[3])(
-                                                    device,&small_desc,&small_initial,&handles[14]);if(FAILED(small_result))return small_result;
-                                                auto unused_desc=small_desc;unused_desc.standard.ByteWidth=16;
-                                                small_result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[3])(
-                                                    device,&unused_desc,&small_initial,&handles[15]);if(FAILED(small_result))return small_result;
-                                                const UINT unused_first=0,unused_count=1;
-                                                const BatchBufferDesc index_desc{{36,D3D11_USAGE_DEFAULT,D3D11_BIND_INDEX_BUFFER,0,0,0},0};
-                                                const std::array<UINT16,18> index_values{0,1,2};const D3D11_SUBRESOURCE_DATA index_initial{index_values.data(),0,0};
-                                                small_result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[3])(
-                                                    device,&index_desc,&index_initial,&handles[16]);if(FAILED(small_result))return small_result;
-                                                const BatchBufferDesc counter_desc{{64,D3D11_USAGE_DEFAULT,D3D11_BIND_UNORDERED_ACCESS,0,D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,4},0};
-                                                const std::array<UINT,16> counter_zero{};const D3D11_SUBRESOURCE_DATA counter_initial{counter_zero.data(),0,0};
-                                                small_result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[3])(
-                                                    device,&counter_desc,&counter_initial,&handles[17]);if(FAILED(small_result))return small_result;
-                                                D3D11_UNORDERED_ACCESS_VIEW_DESC counter_view{};counter_view.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;
-                                                counter_view.Buffer.NumElements=16;counter_view.Buffer.Flags=D3D11_BUFFER_UAV_FLAG_COUNTER;
-                                                small_result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_UNORDERED_ACCESS_VIEW_DESC*,void**)>(vt(device)[8])(
-                                                    device,handles[17],&counter_view,&handles[18]);if(FAILED(small_result))return small_result;
-                                                const char* counter_source="RWStructuredBuffer<uint> output:register(u0);[numthreads(1,1,1)]void main(){uint i=output.IncrementCounter();output[i]=i+7;}";
-                                                Microsoft::WRL::ComPtr<ID3DBlob> counter_code;
-                                                small_result=compile(counter_source,std::strlen(counter_source),nullptr,nullptr,nullptr,"main","cs_5_0",0,0,&counter_code,nullptr);if(FAILED(small_result))return small_result;
-                                                small_result=reinterpret_cast<CreateShader>(vt(device)[18])(device,counter_code->GetBufferPointer(),counter_code->GetBufferSize(),nullptr,&handles[19]);if(FAILED(small_result))return small_result;
-                                                const auto bind_counter=[&](void* target,UINT initial) {
-                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(target)[69])(target,handles[19]);
-                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(target)[68])(target,0,1,&handles[18],&initial);
-                                                };
-                                                bind_counter(context,3);
-                                                const BatchBufferDesc count_desc{{16,D3D11_USAGE_DEFAULT,0,0,0,0},0};
-                                                std::array<UINT,4> count_values;count_values.fill(0xa5a5a5a5);const D3D11_SUBRESOURCE_DATA count_initial{count_values.data(),0,0};
-                                                small_result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const BatchBufferDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[3])(
-                                                    device,&count_desc,&count_initial,&handles[20]);if(FAILED(small_result))return small_result;
-                                                auto result=reinterpret_cast<Query>(vt(device)[0])(device,device_iid,&handles[0]);if(FAILED(result))return result;
-                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void**)>(vt(handles[0])[8])(handles[0],&handles[1]);if(FAILED(result))return result;
-                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,REFIID,void**)>(vt(handles[1])[7])(handles[1],factory2_iid,&handles[2]);if(FAILED(result))return result;
-                                                DXGI_SWAP_CHAIN_DESC1 desc{32,16,DXGI_FORMAT_B8G8R8A8_UNORM,FALSE,{1,0},DXGI_USAGE_RENDER_TARGET_OUTPUT,2,DXGI_SCALING_STRETCH,DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,DXGI_ALPHA_MODE_IGNORE,0x200000};
-                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,IUnknown*,const DXGI_SWAP_CHAIN_DESC1*,void*,void**)>(vt(handles[2])[17])(
-                                                    handles[2],device,window,&desc,nullptr,&handles[3]);if(FAILED(result))return result;
-                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,UINT,REFIID,void**)>(vt(handles[3])[10])(handles[3],0,__uuidof(ID3D11Texture2D),&handles[4]);if(FAILED(result))return result;
-                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_RENDER_TARGET_VIEW_DESC*,void**)>(vt(device)[9])(device,handles[4],nullptr,&handles[5]);if(FAILED(result))return result;
-                                                struct DepthDesc {D3D11_TEXTURE2D_DESC standard;UINT extra[2]{};} depth_desc{};
-                                                depth_desc.standard={32,16,1,1,DXGI_FORMAT_D32_FLOAT,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_DEPTH_STENCIL,0,0};
-                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const DepthDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[5])(device,&depth_desc,nullptr,&handles[6]);if(FAILED(result))return result;
-                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_DEPTH_STENCIL_VIEW_DESC*,void**)>(vt(device)[10])(device,handles[6],nullptr,&handles[7]);if(FAILED(result))return result;
-                                                const auto clear_depth=reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT,FLOAT,UINT8)>(vt(context)[53]);
-                                                clear_depth(context,handles[7],D3D11_CLEAR_DEPTH,.875f,0);
-                                                const FLOAT initial_color[]{.125f,.25f,.5f,1};
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,handles[5],initial_color);
-                                                DepthDesc mip_desc{};
-                                                mip_desc.standard={4,4,3,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,
-                                                    D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET,0,D3D11_RESOURCE_MISC_GENERATE_MIPS};
-                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,const DepthDesc*,const D3D11_SUBRESOURCE_DATA*,void**)>(vt(device)[5])(device,&mip_desc,nullptr,&handles[8]);if(FAILED(result))return result;
-                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**)>(vt(device)[7])(device,handles[8],nullptr,&handles[9]);if(FAILED(result))return result;
-                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_RENDER_TARGET_VIEW_DESC*,void**)>(vt(device)[9])(device,handles[8],nullptr,&handles[10]);if(FAILED(result))return result;
-                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,UINT,void**)>(vt(device)[27])(device,0,&handles[11]);if(FAILED(result))return result;
-                                                const auto generate=reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(context)[54]);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,FLOAT)>(vt(handles[11])[223])(handles[11],handles[9],2.0f);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(handles[11])[54])(handles[11],handles[9]);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT)>(vt(handles[11])[197])(handles[11],0x407);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT)>(vt(handles[11])[197])(handles[11],0x80000001u);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT)>(vt(handles[11])[153])(handles[11],0);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,void*,SIZE_T)>(vt(handles[11])[152])(handles[11],0x400000,nullptr,0);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(handles[11])[151])(handles[11]);
-                                                const UINT32 mip_white=0xffffffff;
-                                                reinterpret_cast<WriteLabel>(vt(handles[11])[214])(handles[11],cpu_label,0x12345678);
-                                                reinterpret_cast<WriteLabel>(vt(handles[11])[214])(handles[11],alias_label,0x87654321);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT,const D3D11_BOX*,const void*,UINT,UINT)>(vt(handles[11])[48])(handles[11],handles[8],2,nullptr,&mip_white,4,4);
-                                                bind_counter(handles[11],UINT_MAX);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT)>(vt(handles[11])[41])(handles[11],1,1,1);
-                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,BOOL,void**)>(vt(handles[11])[114])(handles[11],FALSE,&handles[12]);if(FAILED(result))return result;
-                                                const FLOAT mip_green[]{0,1,0,1},mip_blue[]{0,0,1,1};
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,handles[10],mip_green);
-                                                struct PresentParameters {UINT reserved[2]{};RECT source{};POINT destination{};FLOAT scale[2]{1,1};UINT64 cookie{};UINT flags{},tail{};} parameters;
-                                                parameters.scale[0]=0;parameters.cookie=UINT64_MAX;
-                                                result=present_array(0,20,0,1,&handles[3],&parameters);if(result!=S_OK)return FAILED(result) ? result:E_FAIL;
-                                                bind_counter(context,UINT_MAX);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT)>(vt(context)[41])(context,1,1,1);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,FLOAT)>(vt(context)[223])(context,handles[9],1.0f);
-                                                generate(context,handles[9]);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT)>(vt(context)[197])(context,0x407);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT)>(vt(context)[197])(context,0x80000001u);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT)>(vt(context)[153])(context,0);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,handles[10],mip_blue);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,handles[12],FALSE);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT,void*)>(vt(context)[49])(context,handles[20],4,handles[18]);
-                                                BYTE* count_canonical=nullptr;std::memcpy(&count_canonical,static_cast<BYTE*>(handles[20])+48,sizeof count_canonical);
-                                                std::array<UINT,4> count_actual{};count_values[1]=5;
-                                                check(copy_title_cpu_memory(count_actual.data(),count_canonical,16)==S_OK && count_actual==count_values,
-                                                    "captured structure count preserves both GPU increments before the later reset and every destination guard byte");
-                                                const UINT32 mip_red[4]{0xff0000ff,0xff0000ff,0xff0000ff,0xff0000ff};
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT,const D3D11_BOX*,const void*,UINT,UINT)>(vt(context)[48])(context,handles[8],1,nullptr,mip_red,8,16);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,batch_list,FALSE);
-                                                std::array<UINT,64> alias_update;alias_update.fill(0x6a6a6a6a);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,UINT,const D3D11_BOX*,const void*,UINT,UINT)>(vt(context)[48])(
-                                                    context,handles[13],0,nullptr,alias_update.data(),256,256);
-                                                clear_depth(context,handles[7],D3D11_CLEAR_DEPTH,.375f,0);
-                                                const FLOAT changed=.375f,original=.25f;
-                                                std::memcpy(batch_canonical+168*16,&changed,4);std::memcpy(batch_canonical+160*16,&changed,4);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,batch_list,FALSE);
-                                                bind_counter(context,7);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT)>(vt(context)[41])(context,1,1,1);
-                                                BYTE* counter_canonical=nullptr;std::memcpy(&counter_canonical,static_cast<BYTE*>(handles[17])+48,sizeof counter_canonical);
-                                                std::array<UINT,16> counter_actual{},counter_expected{};counter_expected[3]=10;counter_expected[4]=11;counter_expected[7]=14;
-                                                check(copy_title_cpu_memory(counter_actual.data(),counter_canonical,64)==S_OK && counter_actual==counter_expected,
-                                                    "captured UAV counter preserves nonzero initial state, immediate/deferred increments and an ordered reset");
-                                                const UINT cpu_after_gpu=0x12345678;std::memcpy(counter_canonical+60,&cpu_after_gpu,4);
-                                                void* no_compute=nullptr;
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*)>(vt(context)[68])(context,0,1,&no_compute,nullptr);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*)>(vt(context)[69])(context,nullptr);
-                                                bind_targets(context,1,&queued_view,nullptr);
-                                                const D3D11_VIEWPORT frame_viewport{0,0,32,16,0,1};
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,const D3D11_VIEWPORT*)>(vt(context)[44])(context,1,&frame_viewport);
-                                                auto* front=static_cast<char*>(context);front[0x390]=1;
-                                                std::memcpy(front+0x170,&topology,sizeof topology);std::memcpy(front+0x178,&empty_layout,sizeof empty_layout);
-                                                std::memcpy(front+0x180,&shaders[0],sizeof(void*));std::memcpy(front+0x188,&batch_shader,sizeof(void*));
-                                                const UINT small_first=0,small_count=2;
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*,const UINT*)>(vt(context)[123])(
-                                                    context,0,1,&handles[14],&small_first,&small_count);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*,const UINT*,const UINT*)>(vt(context)[123])(
-                                                    context,2,1,&handles[15],&unused_first,&unused_count);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,void*,UINT)>(vt(context)[20])(context,0,handles[16],0);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT64,INT)>(vt(context)[13])(context,UINT64(3)<<32,0);
-                                                const auto copied=pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr);
-                                                check(SUCCEEDED(copied) && std::all_of(linear.begin(),linear.end(),[](BYTE value){return value==64;}),
-                                                    "captured frame CPU read retires an immediate draw through the actual resource fence");
-                                                // Keep the cross-adapter reference away from the UNORM half-integer rounding boundary.
-                                                reinterpret_cast<WriteLabel>(vt(context)[214])(context,cpu_label,0x2468ace0);
-                                                reinterpret_cast<WriteLabel>(vt(context)[214])(context,alias_label,0x13579bdf);
-                                                const auto label_deadline=GetTickCount64()+5000;
-                                                while((*static_cast<volatile UINT*>(cpu_label)!=0x2468ace0 || *static_cast<volatile UINT*>(alias_label)!=0x13579bdf) && GetTickCount64()<label_deadline)Sleep(1);
-                                                check(*cpu_label==0x2468ace0 && *alias_label==0x13579bdf,"captured immediate/deferred CPU labels publish real fence values and preserve resource aliases");
-                                                const FLOAT final_color[]{.25f,128.f/255.f,.75f,1};
-                                                clear_depth(context,handles[7],D3D11_CLEAR_DEPTH,.75f,0);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,handles[5],final_color);
-                                                parameters.scale[0]=1;parameters.scale[1]=0;parameters.cookie=7;
-                                                result=present_array(0,20,0,1,&handles[3],&parameters);
-                                                void* no_alias=nullptr;
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(context)[17])(context,1,1,&no_alias);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(context)[17])(context,0,1,&no_alias);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,UINT,void* const*)>(vt(context)[17])(context,2,1,&no_alias);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,UINT,void*,UINT)>(vt(context)[20])(context,0,nullptr,0);
-                                                std::memcpy(batch_canonical+168*16,&original,4);std::memcpy(batch_canonical+160*16,&original,4);
-                                                reinterpret_cast<void(STDMETHODCALLTYPE*)(void*)>(vt(context)[110])(context);
-                                                if(result!=S_OK)return FAILED(result) ? result:E_FAIL;
-                                                // The adjacent-frame capture has ended. Exercise the regular Present path,
-                                                // including a protected CPU read, flip-buffer reuse and immediate chain teardown.
-                                                TitleTextureLayout front_layout;
-                                                result=create_xg_texture_layout(32,16,1,1,desc.Format,UINT_MAX,front_layout,D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE);
-                                                if(result!=S_OK || !front_layout.copy)return FAILED(result) ? result:E_FAIL;
-                                                void* front_srv=nullptr;
-                                                result=reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*,void*,const D3D11_SHADER_RESOURCE_VIEW_DESC*,void**)>(vt(device)[7])(
-                                                    device,handles[4],nullptr,&front_srv);
-                                                if(result!=S_OK || !front_srv)return FAILED(result) ? result:E_FAIL;
-                                                void* front_bytes=nullptr;std::memcpy(&front_bytes,static_cast<BYTE*>(front_srv)+80,sizeof front_bytes);
-                                                reinterpret_cast<Count>(vt(front_srv)[2])(front_srv);
-                                                if(!front_bytes)return E_FAIL;
-                                                parameters.source={0,0,31,16};
-                                                check(present_array(1,20,0,1,&handles[3],&parameters)==DXGI_ERROR_UNSUPPORTED,
-                                                    "a cropped source is refused without consuming the next flip");
-                                                parameters.source={0,0,32,16};parameters.scale[0]=0;
-                                                std::array<UINT32,32*16> front_pixels{};
-                                                for(const UINT32 word:{UINT32(0xffffffffu),UINT32(0)}) {
-                                                    const FLOAT component=word ? 1.0f:0.0f;
-                                                    const FLOAT rgba[]{component,component,component,component};
-                                                    reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,const FLOAT*)>(vt(context)[50])(context,handles[5],rgba);
-                                                    result=present_array(1,20,0,1,&handles[3],&parameters);
-                                                    if(result!=S_OK)return FAILED(result) ? result:E_FAIL;
-                                                    check(front_layout.copy(front_layout.context.get(),false,front_pixels.data(),front_bytes,0,32*4,32*16*4,nullptr)==S_OK &&
-                                                        std::all_of(front_pixels.begin(),front_pixels.end(),[word](UINT32 pixel){return pixel==word;}),
-                                                        "ordered Present preserves every title pixel across flips and default scale axes");
-                                                }
-                                                result=present_array(0,0,0,1,&handles[3],nullptr);
-                                                return result==S_OK ? S_OK:FAILED(result) ? result:E_FAIL;
-                                            });
-                                            check(framed==S_OK && std::filesystem::is_regular_file(capture_fixture_path),
-                                                "whole frame records real adjacent Presents, CPU writes/readbacks and the native display transfer");
-                                            if(FAILED(framed))return 1;
-                                        }
                                         for(UINT pass=0;pass<2;++pass) {
                                             reinterpret_cast<void(STDMETHODCALLTYPE*)(void*,void*,BOOL)>(vt(context)[58])(context,batch_list,FALSE);
                                             const auto copied=pixels.copy(pixels.context.get(),false,linear.data(),queued_base,0,32,512,nullptr);

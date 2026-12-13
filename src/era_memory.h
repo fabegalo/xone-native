@@ -108,35 +108,6 @@ struct TitleGpuQueuedAccess {TitleGpuResource* resource=nullptr;bool write=false
 // S_FALSE if an in-packet writer changes the snapshot, or a retained guard shares its allocator page.
 // Constants retain their original binding and only need the writer check.
 HRESULT check_title_gpu_snapshot(const TitleGpuResource& input,std::span<const TitleGpuQueuedAccess> access,bool shared_pages);
-// Opt-in capture: current canonical bytes and the actual DDR/ESRAM mappings, after retirement.
-// Region is an opaque identity; replay allocates fresh addresses and retains shared physical aliases.
-struct TitleGpuCaptureSpan {
-    UINT64 region=0,region_bytes=0,attributes=0,offset=0,mapping_offset=0,mapping_bytes=0;
-    UINT esram_page=UINT_MAX;
-    bool graphics=false,xmem=false,host_shadow=false;
-    std::vector<std::uint8_t> bytes;
-};
-HRESULT snapshot_title_gpu_capture(TitleGpuResource& resource,UINT first_mip,std::vector<TitleGpuCaptureSpan>& spans,SIZE_T byte_budget);
-struct TitleGpuCaptureWatch {std::shared_ptr<void> state;};
-// owner retains the resource until the watch retires. CPU write access changes the generation;
-// GPU publication and clean CPU reads do not. Remap/decommit invalidates the watch explicitly.
-HRESULT observe_title_gpu_capture(TitleGpuResource& resource,UINT first_mip,std::shared_ptr<void> owner,TitleGpuCaptureWatch& watch);
-HRESULT title_gpu_capture_cpu_generation(const TitleGpuCaptureWatch& watch,UINT64& generation);
-HRESULT title_gpu_capture_cpu_epochs(const TitleGpuCaptureWatch& watch,UINT64& writes,UINT64& publications);
-// Compare the observed committed pages, including resident mip tails and distinct ESRAM virtual aliases.
-HRESULT title_gpu_capture_shared_pages(const TitleGpuCaptureWatch& first,const TitleGpuCaptureWatch& second,bool& shared);
-// A represented CPU writer temporarily unprotects its pages; rearm after its ownership interval ends.
-HRESULT rearm_title_gpu_capture(const TitleGpuCaptureWatch& watch);
-struct TitleGpuCaptureWriter {DWORD thread=0;const void* instruction=nullptr;const void* address=nullptr;std::array<void*,8> stack{};};
-HRESULT title_gpu_capture_writer(const TitleGpuCaptureWatch& watch,TitleGpuCaptureWriter& writer);
-// Snapshot under the existing queued read lease, so the returned generation and bytes agree.
-HRESULT snapshot_title_gpu_capture_observed(const TitleGpuCaptureWatch& watch,std::vector<TitleGpuCaptureSpan>& spans,SIZE_T byte_budget,UINT64& generation,UINT64* publications=nullptr);
-// Diagnostic proof of the immutable bytes actually copied into a small read-only native buffer.
-// S_FALSE means no complete upload proof is available; canonical RAM is never a substitute.
-HRESULT snapshot_title_gpu_buffer_input(const TitleGpuResource& resource,std::vector<std::uint8_t>& bytes);
-// Linear native rows exclude XG tiling and D3D row padding; false retains legacy capture hashes.
-HRESULT snapshot_title_gpu_capture_image(TitleGpuResource& resource,std::string& sha256,UINT64& bytes,bool linear_pixels=false);
-void* allocate_title_gpu_capture_region(const TitleGpuCaptureSpan& region);
 enum class TitleGpuQueuedFallback { none, source_unavailable, cpu_owner, texture_coherence, allocator_callback,
     active_buffer, streaming, page_budget, worker_mismatch, tracking_busy, mixed_alias, placement_remapped, count };
 // Reserve canonical pages before enqueue. owner retains the actual resource handles; releasing

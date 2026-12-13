@@ -6,7 +6,12 @@ if(NOT (WIN32 AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
     return()
 endif()
 
-add_library(xboxone_era STATIC ${PROJECT_SOURCE_DIR}/src/era_loader.cpp ${PROJECT_SOURCE_DIR}/src/era_kernelx.cpp
+add_library(xboxone_era STATIC
+            ${PROJECT_SOURCE_DIR}/src/graphics/xg/layout.cpp
+            ${PROJECT_SOURCE_DIR}/src/graphics/synchronization/value_writes.cpp
+            ${PROJECT_SOURCE_DIR}/src/graphics/memory/upload.cpp
+            ${PROJECT_SOURCE_DIR}/src/graphics/descriptors/heaps.cpp
+            ${PROJECT_SOURCE_DIR}/src/era_loader.cpp ${PROJECT_SOURCE_DIR}/src/era_kernelx.cpp
             ${PROJECT_SOURCE_DIR}/src/era_host.cpp ${PROJECT_SOURCE_DIR}/src/era_etwplus.cpp
             ${PROJECT_SOURCE_DIR}/src/era_d3d11x.cpp ${PROJECT_SOURCE_DIR}/src/era_shader_translation.cpp ${PROJECT_SOURCE_DIR}/src/era_display.cpp ${PROJECT_SOURCE_DIR}/src/era_winrt.cpp
             ${PROJECT_SOURCE_DIR}/src/era_xbox_services.cpp ${PROJECT_SOURCE_DIR}/src/era_winrt_object.cpp
@@ -17,7 +22,7 @@ target_link_libraries(xboxone_era PRIVATE xboxone_inspection d3d12 dxgi dxguid r
 target_link_libraries(xboxone_era PRIVATE xboxone_systemos)
 # Diagnostic vtable thunks need /bigobj to stay within COFF section limits.
 set_source_files_properties(${PROJECT_SOURCE_DIR}/src/era_d3d11x.cpp PROPERTIES COMPILE_OPTIONS /bigobj)
-target_include_directories(xboxone_era PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_include_directories(xboxone_era PRIVATE ${PROJECT_SOURCE_DIR}/src PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_compile_features(xboxone_era PUBLIC cxx_std_20)
 target_compile_options(xboxone_era PRIVATE /W4 /permissive-)
 
@@ -90,8 +95,6 @@ if(XBOXONE_NATIVE_BUILD_TESTS)
     add_executable(xboxone_era_loader_tests ${PROJECT_SOURCE_DIR}/tests/era_loader_tests.cpp)
     add_dependencies(xboxone_era_loader_tests era_module_component era_tls_module_component)
     target_link_libraries(xboxone_era_loader_tests PRIVATE xboxone_era)
-    add_test(NAME era_capture_file_regressions COMMAND xboxone_era_loader_tests --capture-file "${CMAKE_CURRENT_BINARY_DIR}/era-capture-test.bin")
-    set_tests_properties(era_capture_file_regressions PROPERTIES TIMEOUT 15 LABELS "windows;synthetic;era;graphics")
     add_test(NAME era_graphics_stream_regressions COMMAND xboxone_era_loader_tests --graphics-stream)
     add_test(NAME era_transport_regressions COMMAND xboxone_era_loader_tests --game-transport)
     set_tests_properties(era_transport_regressions PROPERTIES TIMEOUT 15 LABELS "windows;synthetic;era;hle")
@@ -131,8 +134,6 @@ if(XBOXONE_NATIVE_BUILD_TESTS)
     add_test(NAME era_check_cli COMMAND xone-era check $<TARGET_FILE:era_component>)
     set_tests_properties(era_check_cli PROPERTIES TIMEOUT 10 PASS_REGULAR_EXPRESSION "resolved 2, unresolved 0")
     if(Python3_Interpreter_FOUND)
-        add_test(NAME era_capture_statistics COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/era_replay_ab.py" --self-test)
-        set_tests_properties(era_capture_statistics PROPERTIES TIMEOUT 15 LABELS "windows;synthetic;era;graphics")
         add_test(NAME era_diagnostic_cli
             COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/era_cli_tests.py"
                     $<TARGET_FILE:xone-era> $<TARGET_FILE:era_component> $<TARGET_FILE:xboxone_era_loader_tests>)

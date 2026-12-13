@@ -37,28 +37,6 @@ UINT queued_free_calls=0;
 void WINAPI queued_metadata_free(void*,ULONGLONG) {
     *queued_free_metadata=0x79;++queued_free_calls;
 }
-struct SynchronousCaptureCallback {
-    TitleGpuResource* resource=nullptr;
-    std::shared_ptr<void> owner;
-    TitleGpuCaptureWatch* watch=nullptr;
-    std::vector<TitleGpuCaptureSpan>* spans=nullptr;
-    UINT64 generation=0;
-    BYTE* write_after=nullptr;
-    HRESULT read=E_PENDING,write=E_PENDING,observed=E_PENDING,snapshot=E_PENDING,rearmed=E_PENDING,copied=E_PENDING;
-    TitleGpuQueuedFallback read_reason{},write_reason{};
-};
-SynchronousCaptureCallback* synchronous_capture_callback=nullptr;
-void WINAPI synchronous_capture_free(void*,ULONGLONG) {
-    auto& f=*synchronous_capture_callback;std::shared_ptr<void> lease;
-    const TitleGpuQueuedAccess read[]{ {f.resource,false} },write[]{ {f.resource,true} };
-    f.read=reserve_title_gpu_access(read,f.owner,[](void*){},nullptr,lease,&f.read_reason);
-    f.write=reserve_title_gpu_access(write,f.owner,[](void*){},nullptr,lease,&f.write_reason);
-    f.observed=f.watch->state ? S_OK:observe_title_gpu_capture(*f.resource,0,f.owner,*f.watch);
-    if(f.observed!=S_OK)return;
-    f.snapshot=snapshot_title_gpu_capture_observed(*f.watch,*f.spans,f.resource->size,f.generation);
-    f.rearmed=rearm_title_gpu_capture(*f.watch);
-    if(f.write_after){const BYTE value=0x7a;f.copied=copy_title_cpu_memory(f.write_after,&value,1);}
-}
 void* WINAPI cycle_allocate(SIZE_T,ULONGLONG) {
     auto& state=*allocation_hook_cycle;
     SetEvent(state.entered);
@@ -1437,59 +1415,31 @@ int main(int argc, char** argv) {
     {
         constexpr UINT64 graphics_attributes=0x64804000;
         auto* canonical=static_cast<BYTE*>(allocate(65536,graphics_attributes));if(!canonical)return 1;
-        std::memset(canonical,0x37,65536);TitleGpuResource input;TitleGpuCaptureWatch observation;
-        if(acquire_title_gpu_buffer(canonical,4096,device.Get(),input,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK ||
-            observe_title_gpu_capture(input,0,std::make_shared<int>(1),observation)!=S_OK)return 1;
-        UINT64 before=0,after=0;std::array<BYTE,64> copied{};TitleGpuBufferToken proof;
-        if(title_gpu_capture_cpu_generation(observation,before)!=S_OK)return 1;
-        bool shared=false;TitleGpuCaptureWatch missing_watch;
-        check(title_gpu_capture_shared_pages(observation,observation,shared)==S_OK && shared &&
-            title_gpu_capture_shared_pages(observation,missing_watch,shared)==E_INVALIDARG && !shared,
-            "capture page sharing requires live observations, including the same canonical view");
+        std::memset(canonical,0x37,65536);TitleGpuResource input;
+        if(acquire_title_gpu_buffer(canonical,4096,device.Get(),input,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+        std::array<BYTE,64> copied{};TitleGpuBufferToken proof;
         check(title_graphics_cpu_writable(canonical+17,4) && !title_graphics_cpu_writable(canonical+65534,4) && !title_graphics_cpu_writable(nullptr,4),
-            "canonical graphics writability survives capture protection without granting access outside the allocation");
+            "canonical graphics writability respects the allocation without granting access outside the allocation");
         check(copy_title_gpu_batch_input(input,0,copied.size(),copied.data(),&proof)==S_OK &&
-            std::all_of(copied.begin(),copied.end(),[](BYTE b){return b==0x37;}),"a recorder can snapshot bytes while capture owns their page observation");
-        check(title_gpu_capture_cpu_generation(observation,after)==S_OK && before==after && !proof.unchanged(),
-            "snapshot dirty tracking preserves an active capture observer instead of detaching its guard");
-        canonical[17]=0x7a;
-        check(title_gpu_capture_cpu_generation(observation,after)==S_OK && after>before,
-            "the preserved capture guard still observes an actual subsequent CPU write");
-        before=after;
-        if(rearm_title_gpu_capture(observation)!=S_OK)return 1;
-        canonical[18]=0x7b;
-        check(title_gpu_capture_cpu_generation(observation,after)==S_OK && after>before,
-            "rearming after a represented writer detects a later CPU write on the same page");
-        TitleGpuCaptureWriter writer;
-        check(title_gpu_capture_writer(observation,writer)==S_OK && writer.thread==GetCurrentThreadId() && writer.instruction && writer.address==canonical+18,
-            "a capture CPU generation identifies the actual faulting writer without walking its exception stack");
-        TitleGpuResource constant_slice;TitleGpuCaptureWatch small_watch;
-        if(acquire_title_gpu_buffer(canonical+128,32,device.Get(),constant_slice,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK ||
-            observe_title_gpu_capture(constant_slice,0,std::make_shared<int>(2),small_watch)!=S_OK)return 1;
-        std::array<BYTE,32> before_small{},after_small{};UINT64 small_before=0,small_after=0;
-        if(copy_title_gpu_batch_input(constant_slice,0,32,before_small.data())!=S_OK || title_gpu_capture_cpu_generation(small_watch,small_before)!=S_OK ||
-            rearm_title_gpu_capture(small_watch)!=S_OK)return 1;
+            std::all_of(copied.begin(),copied.end(),[](BYTE b){return b==0x37;}),"a recorder can snapshot bytes from the canonical allocation");
+        TitleGpuResource constant_slice;
+        if(acquire_title_gpu_buffer(canonical+128,32,device.Get(),constant_slice,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
+        std::array<BYTE,32> before_small{},after_small{};
+        if(copy_title_gpu_batch_input(constant_slice,0,32,before_small.data())!=S_OK)return 1;
         canonical[256]=0x79; // An allocator header outside this constant shares its physical page.
-        check(title_gpu_capture_cpu_generation(small_watch,small_after)==S_OK && small_after>small_before &&
+        check(
             copy_title_gpu_batch_input(constant_slice,0,32,after_small.data())==S_OK && before_small==after_small,
-            "a neighboring CPU write changes the page epoch while the exact constant input remains unchanged");
-        if(rearm_title_gpu_capture(small_watch)!=S_OK)return 1;
+            "a neighboring CPU write leaves adjacent bytes intact while the exact constant input remains unchanged");
         canonical[128]=0x7a;
         check(copy_title_gpu_batch_input(constant_slice,0,32,after_small.data())==S_OK && before_small!=after_small,
             "a write inside the constant changes the consumed bytes instead of receiving a neighbor-write exemption");
         ComPtr<ID3D12Fence> small_retired;
         if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&small_retired))))return 1;
-        std::vector<std::uint8_t> native_input;
-        check(snapshot_title_gpu_buffer_input(constant_slice,native_input)==S_FALSE && native_input.empty(),
-            "canonical bytes alone never establish an immutable native input proof");
         for(UINT pass=0;pass<4;++pass) {
             if(pass==2)canonical[256]=0x6b;
             if(pass==3){canonical[128]=0x6c;after_small[0]=0x6c;}
             if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),nullptr)) ||
                 begin_title_gpu_buffer(constant_slice,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,true,queue.Get())!=S_OK)return 1;
-            check(snapshot_title_gpu_buffer_input(constant_slice,native_input)==S_OK &&
-                native_input.size()==after_small.size() && !std::memcmp(native_input.data(),after_small.data(),after_small.size()),
-                "small read-only proof follows actual uploads, native reuse, neighboring writes and changed data");
             list->CopyBufferRegion(readback.Get(),0,constant_slice.resource,constant_slice.offset,32);
             if(end_title_gpu_buffer(constant_slice,list.Get())!=S_OK || FAILED(list->Close()))return 1;
             queue->ExecuteCommandLists(1,lists);
@@ -1499,9 +1449,8 @@ int main(int argc, char** argv) {
             check(!std::memcmp(result,after_small.data(),32),"immutable input evidence matches every byte read by the real GPU");
             const D3D12_RANGE no_write{0,0};readback->Unmap(0,&no_write);
         }
-        small_watch.state.reset();
         if(release_title_gpu_resource(constant_slice,small_retired.Get(),4)!=S_OK)return 1;
-        observation.state.reset();ComPtr<ID3D12Fence> retired;
+        ComPtr<ID3D12Fence> retired;
         if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&retired))) ||
             release_title_gpu_resource(input,retired.Get(),0)!=S_OK)return 1;
         release(canonical,graphics_attributes);
@@ -1613,28 +1562,12 @@ int main(int argc, char** argv) {
             remapped[13]=0x41;TitleGpuResource span;
             if(acquire_title_gpu_buffer(remapped+13,bytes,device.Get(),span,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK ||
                 !read(span,0x41,bytes))return 1;
-            TitleGpuCaptureWatch remapped_watch;auto remapped_owner=std::make_shared<int>(1);
-            if(observe_title_gpu_capture(span,0,remapped_owner,remapped_watch)!=S_OK)return 1;
             check(virtual_free(remapped,65536,MEM_DECOMMIT)!=FALSE,"an idle cached buffer permits decommitting its graphics span");
             check(!title_graphics_cpu_writable(remapped+13,4),"decommitted labels never inherit the reservation's former writable protection");
-            UINT64 remapped_generation=UINT64_MAX;std::vector<TitleGpuCaptureSpan> remapped_snapshot;
-            bool shared_remap=true;
-            check(title_gpu_capture_shared_pages(remapped_watch,remapped_watch,shared_remap)==HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) && !shared_remap,
-                "page sharing never revives an observation invalidated by decommit");
-            check(rearm_title_gpu_capture(remapped_watch)==HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH),"rearm rejects a decommitted capture observation");
-            check(title_gpu_capture_cpu_generation(remapped_watch,remapped_generation)==HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) &&
-                snapshot_title_gpu_capture_observed(remapped_watch,remapped_snapshot,65536,remapped_generation)==HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) &&
-                remapped_generation==UINT64_MAX && remapped_snapshot.empty(),
-                "decommit invalidates capture tokens before publishing a generation or any bytes");
             check(FAILED(can_begin_title_gpu_resource(span,list.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,queue.Get())),
                 "a cached input never makes an uncommitted buffer usable");
             if(virtual_allocate(remapped,65536,0x30001000,PAGE_READWRITE)!=remapped)return 1;
             remapped[13]=0x92;
-            check(title_gpu_capture_cpu_generation(remapped_watch,remapped_generation)==HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) &&
-                observe_title_gpu_capture(span,0,remapped_owner,remapped_watch)==S_OK &&
-                title_gpu_capture_cpu_generation(remapped_watch,remapped_generation)==S_OK,
-                "recommit requires a fresh capture observation instead of reviving the old physical mapping");
-            remapped_watch.state.reset();
             check(read(span,0x92,bytes),"recommitting buffer pages invalidates their old native image and write-watch generations");
             if(release_title_gpu_resource(span,tracking_fence.Get(),tracking_fence->GetCompletedValue())!=S_OK ||
                 !virtual_free(remapped,0,MEM_RELEASE))return 1;
@@ -1657,20 +1590,14 @@ int main(int argc, char** argv) {
             // One queued registration spans two virtual copies of the same physical page.
             auto* repeated=static_cast<BYTE*>(virtual_allocate(nullptr,2*65536,0x30002000,PAGE_READWRITE));
             const UINT duplicate[]{physical_page,physical_page};
-            TitleGpuCaptureWatch repeated_watch;
-            auto repeated_owner=std::make_shared<int>(0);
-            UINT64 old_epoch=0,new_epoch=0;
             if(!repeated || map_title_esram(1,repeated,2,duplicate)!=S_OK ||
-                acquire_title_gpu_buffer(repeated,2*65536,device.Get(),span,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK ||
-                observe_title_gpu_capture(span,0,repeated_owner,repeated_watch)!=S_OK ||
-                title_gpu_capture_cpu_generation(repeated_watch,old_epoch)!=S_OK)return 1;
+                acquire_title_gpu_buffer(repeated,2*65536,device.Get(),span,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
             const BYTE prior=alias[0];
             *static_cast<volatile BYTE*>(alias)=BYTE(prior^0xff);
-            check(title_gpu_capture_cpu_generation(repeated_watch,new_epoch)==S_OK && new_epoch==old_epoch+1 &&
+            check(
                 repeated[0]==BYTE(prior^0xff) && repeated[65536]==repeated[0],
-                "one CPU edit increments a repeated physical page's generation exactly once");
+                "one CPU edit is visible at both mappings of a repeated physical page");
             alias[0]=prior;
-            repeated_watch.state.reset();
             if(release_title_gpu_resource(span,tracking_fence.Get(),tracking_fence->GetCompletedValue())!=S_OK ||
                 !virtual_free(repeated,0,MEM_RELEASE))return 1;
             if(!virtual_free(mixed,0,MEM_RELEASE) || !virtual_free(alias,0,MEM_RELEASE))return 1;
@@ -2120,8 +2047,6 @@ int main(int argc, char** argv) {
                     release(input,0x64804000);
                     check(reserve_title_gpu_access(full_access,owner,[](void*){},nullptr,refused)==S_FALSE && !refused,
                         "a queued full image still refuses the uncommitted top mip");
-                    TitleGpuCaptureWatch mip_watch;UINT64 mip_generation=UINT64_MAX;
-                    if(observe_title_gpu_capture(texture,1,owner,mip_watch)!=S_OK)return false;
                     check(reserve_title_gpu_access(tail_access,owner,[](void* p){SetEvent(p);},requested,lease)==S_OK && lease,
                         "a queued streaming reader reserves only its committed mip tail");
                     if(!lease)return false;
@@ -2137,8 +2062,6 @@ int main(int argc, char** argv) {
                     const auto alias_released=release_title_gpu_resource(cpu_alias,ready_fence.Get(),value);
                     if(FAILED(alias_released)){std::fprintf(stderr,"queued mip CPU alias release 0x%08lX\n",alias_released);return false;}
                     ResetEvent(requested);
-                    check(title_gpu_capture_cpu_generation(mip_watch,mip_generation)==S_OK,
-                        "capture observation covers the original-XG committed mip tail without requiring missing mips");
                     auto removing=std::async(std::launch::async,[&] {
                         const auto removed=virtual_free(canonical+tail,bytes-tail,MEM_DECOMMIT);
                         return std::pair{removed,GetLastError()};
@@ -2147,9 +2070,6 @@ int main(int argc, char** argv) {
                         "decommit requests consumption and waits while the mip reservation owns its pages");
                     lease.reset();const auto removed=removing.get();CloseHandle(requested);
                     check(removed.first,"queued mip pages decommit only after reservation retirement and the real GPU fence");
-                    check(title_gpu_capture_cpu_generation(mip_watch,mip_generation)==HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH),
-                        "decommitting an observed original-XG mip tail invalidates its capture token");
-                    mip_watch.state.reset();
                     if(!removed.first || virtual_allocate(canonical+tail,bytes-tail,0x30001000,PAGE_READWRITE)!=canonical+tail){std::fprintf(stderr,"queued mip recommit Win32 %lu\n",GetLastError());return false;}
                     std::memcpy(canonical+tail,source.data()+tail,streamed.bytes-tail);
                     if(!read_mip(1,1))return false;
@@ -4169,80 +4089,21 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             check(reserve_title_gpu_access(read_access,owner,[](void*){},nullptr,refused_reservation,&reason)==S_FALSE &&
                 !refused_reservation && reason==TitleGpuQueuedFallback::allocator_callback,
                 "pending allocator callbacks also stop new static buffer readers");
-            TitleGpuCaptureWatch pending_capture;
-            check(observe_title_gpu_capture(read_input,0,owner,pending_capture)==S_FALSE && !pending_capture.state && !queued_free_calls,
-                "capture cannot drain an allocator callback while a real reader still owns its pages");
             auto* read_alias=physical ? alias+128:canonical+128;
             const BYTE observed=*read_alias;
             auto writer=std::async(std::launch::async,[&]{*static_cast<volatile BYTE*>(read_alias)=0x61;});
             const bool read_excludes_write=writer.wait_for(std::chrono::milliseconds(20))==std::future_status::timeout;
             reservation.reset();writer.get();
-            check(observe_title_gpu_capture(read_input,0,owner,pending_capture)==S_OK && pending_capture.state,
-                "capture drains retired allocation callbacks before acquiring its observation guard");
+            drain_title_gpu_allocation_callbacks();
             check(observed==0x42 && read_excludes_write && canonical[128]==0x61 && queued_free_calls==1,
                 "DDR and ESRAM static read leases allow CPU reads, exclude alias writes and release callbacks after handoff");
-            pending_capture.state.reset();
-            {
-                TitleGpuCaptureWatch callback_watch;std::vector<TitleGpuCaptureSpan> callback_spans;
-                auto callback_owner=std::make_shared<int>(2);std::weak_ptr<void> callback_lifetime=callback_owner;
-                SynchronousCaptureCallback callback;callback.resource=&read_input;callback.owner=callback_owner;callback.watch=&callback_watch;callback.spans=&callback_spans;
-                synchronous_capture_callback=&callback;hooks(nullptr,reinterpret_cast<void*>(&synchronous_capture_free));
-                void* cpu=nullptr;if(map_title_gpu_resource(read_input,&cpu,false,false)!=S_OK)return 1;
-                release_title_gpu_allocation(canonical+512,attributes,false);
-                check(callback.observed==S_FALSE && !callback_watch.state,
-                    "an active allocator callback cannot observe a CPU-mapped resource or alias");
-                if(unmap_title_gpu_resource(read_input)!=S_OK)return 1;
-                if(reserve_title_gpu_access(read_access,owner,[](void*){},nullptr,reservation)!=S_OK)return 1;
-                release_title_gpu_allocation(canonical+512,attributes,false);
-                check(callback.observed==S_FALSE && !callback_watch.state,
-                    "an active callback still refuses capture while any buffer access remains enqueued");
-                reservation.reset();
-                callback.write_after=physical ? alias+16:canonical+16;
-                release_title_gpu_allocation(canonical+512,attributes,false);
-                UINT64 changed=0;
-                check(callback.read==S_FALSE && callback.write==S_FALSE && callback.read_reason==TitleGpuQueuedFallback::allocator_callback &&
-                    callback.write_reason==TitleGpuQueuedFallback::allocator_callback && callback.observed==S_OK && callback.snapshot==S_OK &&
-                    callback.rearmed==S_OK && callback.copied==S_OK && callback_spans.size()==1 && callback_spans[0].bytes[0]==0x61 &&
-                    title_gpu_capture_cpu_generation(callback_watch,changed)==S_OK && changed>callback.generation,
-                    "same-thread allocator capture releases each synchronous lease before callback writes while ordinary reservations stay refused");
-                callback_owner.reset();callback.owner.reset();
-                check(!callback_lifetime.expired(),"the synchronous capture watch retains its owner after all transient leases retire");
-                callback_watch.state.reset();check(callback_lifetime.expired(),"capture retirement releases the retained owner without a queued lease leak");
-                hooks(nullptr,reinterpret_cast<void*>(&queued_metadata_free));synchronous_capture_callback=nullptr;
-            }
             TitleGpuResource watched_input;
             if(acquire_title_gpu_buffer(canonical+128,8192,device.Get(),watched_input,D3D12_RESOURCE_FLAG_NONE,true)!=S_OK)return 1;
-            auto capture_owner=std::make_shared<int>(1);std::weak_ptr<void> capture_lifetime=capture_owner;
-            TitleGpuCaptureWatch capture_watch;
-            if(observe_title_gpu_capture(watched_input,0,capture_owner,capture_watch)!=S_OK)return 1;
-            capture_owner.reset();UINT64 generation=0,clean_generation=0;
-            check(!capture_lifetime.expired() && title_gpu_capture_cpu_generation(capture_watch,clean_generation)==S_OK,
-                "capture observation retains its owner and starts with a valid CPU generation");
-            std::vector<TitleGpuCaptureSpan> captured;
-            if(snapshot_title_gpu_capture_observed(capture_watch,captured,8192,generation)!=S_OK)return 1;
-            const BYTE clean_read=*static_cast<volatile BYTE*>(read_alias);
-            check(clean_read==0x61 && generation==clean_generation && title_gpu_capture_cpu_generation(capture_watch,generation)==S_OK && generation==clean_generation,
-                "clean DDR and ESRAM reads and capture snapshots do not invent CPU write events");
-            *static_cast<volatile BYTE*>(read_alias)=0x62;
-            *static_cast<volatile BYTE*>(read_alias+5000)=0x66;
-            check(title_gpu_capture_cpu_generation(capture_watch,generation)==S_OK && generation>clean_generation &&
-                snapshot_title_gpu_capture_observed(capture_watch,captured,8192,generation)==S_OK && captured.size()==1 &&
-                captured[0].bytes.size()==8192 && captured[0].bytes[0]==0x62 && captured[0].bytes[5000]==0x66,
-                "capture observes raw alias writes after the first fault unseals multiple pages");
-            clean_generation=generation;const auto retained_bytes=captured[0].bytes;UINT64 refused_generation=UINT64_MAX;
-            check(snapshot_title_gpu_capture_observed(capture_watch,captured,8191,refused_generation)==E_OUTOFMEMORY &&
-                refused_generation==UINT64_MAX && captured.size()==1 && captured[0].bytes==retained_bytes,
-                "an insufficient capture budget never publishes partial bytes or a new generation");
             if(reserve_title_gpu_access(read_access,owner,[](void*){},nullptr,reservation)!=S_OK)return 1;
             auto observed_writer=std::async(std::launch::async,[&]{*static_cast<volatile BYTE*>(read_alias)=0x72;});
             const bool observed_blocked=observed_writer.wait_for(std::chrono::milliseconds(20))==std::future_status::timeout;
-            check(observed_blocked && title_gpu_capture_cpu_generation(capture_watch,generation)==S_OK && generation==clean_generation,
-                "capture observation cannot bypass a queued GPU reader or label its blocked CPU writer prematurely");
+            check(observed_blocked,"a queued reader excludes a second alias write");
             reservation.reset();observed_writer.get();
-            if(snapshot_title_gpu_capture_observed(capture_watch,captured,8192,generation)!=S_OK)return 1;
-            check(generation>clean_generation && captured[0].bytes[0]==0x72,
-                "a CPU writer changes the capture generation only after its real ownership handoff");
-            clean_generation=generation;
             const TitleGpuQueuedAccess write_access[]{ {&read_input,true} };
             if(FAILED(input->Map(0,nullptr,&bytes)))return 1;
             std::memset(bytes,0xb6,16);input->Unmap(0,nullptr);
@@ -4255,23 +4116,11 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             queue->ExecuteCommandLists(1,lists);
             if(FAILED(queue->Signal(done.Get(),2)) || publish_title_gpu_submission(submission,queue.Get(),done.Get(),2)!=S_OK){gate->Signal(2);return 1;}
             reservation.reset();
-            check(title_gpu_capture_cpu_generation(capture_watch,generation)==S_OK && generation==clean_generation,
-                "a native GPU writer does not become a CPU publication in the frame trace");
-            SynchronousCaptureCallback callback;callback.resource=&watched_input;callback.owner=owner;callback.watch=&capture_watch;callback.spans=&captured;
-            synchronous_capture_callback=&callback;hooks(nullptr,reinterpret_cast<void*>(&synchronous_capture_free));
-            auto observed_snapshot=std::async(std::launch::async,[&]{release_title_gpu_allocation(canonical+512,attributes,false);return callback.snapshot;});
-            const bool snapshot_waited=observed_snapshot.wait_for(std::chrono::milliseconds(20))==std::future_status::timeout;
-            gate->Signal(2);const auto snapshot_result=observed_snapshot.get();
-            generation=callback.generation;
-            check(snapshot_waited && snapshot_result==S_OK && generation==clean_generation && captured[0].bytes[16]==0xb6 &&
-                captured[0].bytes[0]==0x72 && captured[0].bytes[5000]==0x66 && callback.rearmed==S_OK &&
-                callback.read==S_FALSE && callback.write==S_FALSE,
-                "capture inside an active allocator callback waits for the real GPU fence without a worker/callback deadlock or fabricated CPU writes");
-            hooks(nullptr,reinterpret_cast<void*>(&queued_metadata_free));synchronous_capture_callback=nullptr;
+            auto first_read=std::async(std::launch::async,[&]{return *static_cast<volatile BYTE*>(read_alias+16);});
+            const bool blocked_read=first_read.wait_for(std::chrono::milliseconds(20))==std::future_status::timeout;
+            gate->Signal(2);const auto first_result=first_read.get();
+            check(blocked_read && first_result==0xb6 && read_alias[0]==0x72,"the fence publishes the GPU write without overwriting adjacent CPU bytes");
             submission.reset();
-            UINT64 publications=UINT64_MAX;
-            check(title_gpu_capture_cpu_epochs(capture_watch,generation,publications)==S_OK && publications==0,
-                "diagnostic snapshots do not invent guest CPU readback events");
             if(FAILED(input->Map(0,nullptr,&bytes)))return 1;
             std::memset(bytes,0xc7,16);input->Unmap(0,nullptr);
             if(reserve_title_gpu_access(write_access,owner,[](void*){},nullptr,reservation)!=S_OK || FAILED(allocator->Reset()) ||
@@ -4285,18 +4134,12 @@ TextureCube<float4> image:register(t0);SamplerState point_sampler:register(s0);R
             auto guest_read=std::async(std::launch::async,[&]{return *static_cast<volatile BYTE*>(read_alias+32);});
             const bool read_waited=guest_read.wait_for(std::chrono::milliseconds(20))==std::future_status::timeout;
             gate->Signal(3);const auto read_result=guest_read.get();
-            check(read_waited && read_result==0xc7 && title_gpu_capture_cpu_epochs(capture_watch,generation,publications)==S_OK &&
-                generation==clean_generation && publications>0,
-                "actual CPU reads retain the GPU fence and advance readback epochs without inventing CPU writes");
+            check(read_waited && read_result==0xc7,"a later CPU read still waits for its GPU fence");
             submission.reset();
             if(physical) {
                 const UINT replacement=507;
-                check(map_title_esram(1,alias,1,&replacement)==S_OK &&
-                    title_gpu_capture_cpu_generation(capture_watch,generation)==HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH),
-                    "an ESRAM alias remap invalidates an active capture observation explicitly");
+                check(map_title_esram(1,alias,1,&replacement)==S_OK,"an idle ESRAM alias permits a remap");
             }
-            capture_watch.state.reset();
-            check(capture_lifetime.expired(),"capture observation releases its retained owner exactly at retirement");
             if(physical && map_title_esram(1,alias,1,&page)!=S_OK)return 1;
             if(release_title_gpu_resource(watched_input,done.Get(),3)!=S_OK || release_title_gpu_resource(read_input,done.Get(),3)!=S_OK)return 1;
             hooks(nullptr,nullptr);queued_free_metadata=nullptr;

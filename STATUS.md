@@ -1,11 +1,28 @@
 # STATUS — xone-native
 
-## Estado atual — 2026-12-11
+## Estado atual — 2026-12-13
 
-- ERA leva o FH2 até gameplay em Windows x64/D3D12, a 0,7–1,6 FPS nas janelas pesadas da captura 19; nenhuma captura de frame completo existe, e novas execuções reais aguardam autorização (critério do mantenedor: 10 FPS no replay).
-- `32615c4` reutiliza entradas protegidas por reserva sem comparação completa enquanto a geração da guarda não muda; fixtures, replay real e CTest completo (39/39) passaram em RTX/WARP. No FH2 de 2026-12-11 a comparação caiu de 2,85 para 0,12 GB por janela.
-- Leituras de buffers graváveis por UAV agora usam a reserva aprovada em 2026-12-10, sem snapshot nem fallback síncrono por orçamento; regressões XG e controles negativos passaram em RTX/WARP. No FH2 de 2026-12-11 (medição contaminada por build concorrente e cache de shaders frio) as sincronizações caíram 79%, mas o preparo extra no produtor anulou o ganho: nenhum ganho de FPS comprovado.
-- Medições, decisões, a validação real de 2026-12-11 e a proposta de A/B pareado (aguarda autorização): R0 de [NEXT-TASK.md](docs/NEXT-TASK.md). As seções abaixo são histórico de 2026-11.
+O objetivo é gameplay em Fidelity. A captura offline saiu do runtime em `37da504` após a recusa de um alias misto no FH2. O histórico e o motivo estão em [NEXT-TASK](docs/NEXT-TASK.md). O teste de referência é o título com entrada, som e imagem. A primeira meta de fluidez é superar 5 FPS sustentados. Verificar também a velocidade da simulação.
+
+### Propriedade e dependências
+
+| Área | Responsabilidade e limite |
+| --- | --- |
+| Conteúdo, SystemOS e UI | Catálogo e inspeção identificam originais. AppModel e bootstrap ficam separados da execução ERA. O dashboard local usa o supervisor compartilhado. A apresentação do frontend em `platform` não mede gameplay. |
+| ERA | Loader e TLS mantêm a imagem AMD64. A sessão liga serviços, input e storage. O worker opcional de armazenamento conserva a ordem das gravações. O worker ACP processa áudio e o host fornece a saída. |
+| Memória | O kernel ainda concentra backing, proteção CPU, guards de DDR e aliases de ESRAM. O contrato em `era/memory` liga as reservas do produtor às submissões. A imagem nativa só pode ser reutilizada enquanto a geração e a residência continuarem válidas. |
+| Gráficos | O device possui o stream, o worker, a fila D3D12 e o pool de compilação. O contexto mantém bindings e o lote aberto. Os blocos de upload, descritores e PSOs continuam vivos pela submissão até a fence. A publicação de labels respeita a ordem da fila mesmo com callbacks fora de ordem. |
+| Separação restante | `graphics/device/era_d3d11x.cpp` ainda implementa vtables, draw, dispatch, recursos e parte de Present. XG agora recebe o layout e a dimensão da textura. Não depende do objeto privado de textura. O backend de memória de vídeo ainda cruza o kernel. |
+
+A referência para separar registro e execução é [BatchedContext](https://github.com/microsoft/D3D12TranslationLayer/blob/master/include/BatchedContext.hpp) com [D3D11On12](https://github.com/microsoft/D3D11On12). O [stream do DXVK](https://github.com/doitsujin/dxvk/blob/master/src/dxvk/dxvk_cs.cpp) serve para comparar espera por sequência. [D3D12MA](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) pode administrar heaps do host, mas não cobre os contratos de alias do título. Manter a disciplina de validação por título do [x360-native](https://github.com/fabegalo/x360-native). Nenhuma dependência nova. [WinDurango](https://github.com/WinDurango/WinDurango) e [xvalkyrie](https://github.com/sammwyy/xvalkyrie) foram consultados sem incorporar código.
+
+### Medição do FH2
+
+Windows x64 Release, RTX 4070, FH2 1.0.0.64, XG 11295, saída estéreo 48 kHz e decodificação XMA2 verificada nos logs. Usar storage vazio isolado por execução, `--stop-on-missing-imports`, timing 1, A a cada 1.500 ms e evento de direção a partir de 290 s com uma janela de pelo menos 2.500 draws por quadro. Medir apenas janelas completas com essa carga após o início confirmado da direção e até 380 s. O 1% low usa a média dos piores ⌈N/100⌉ intervalos de Present. Os tempos inclusivos se sobrepõem.
+
+No baseline `c412cf3`, o upload integral de um SRV de 62.128.404 bytes custou 188,945 ms aos 187,55 s. A amostra lenta ocorreu antes da direção. Durante a direção, a espera por respostas do worker inclui a fila anterior. Os contadores históricos somam retornos para o backing e para heaps READBACK. O campo `staged_bytes` separa a segunda parcela. Nenhum desses contadores mede a leitura efetiva pela CPU.
+
+[PIX Timing](https://learn.microsoft.com/windows/pix) registrou 1,825 s após a janela do baseline, com 23.124 amostras de CPU no sistema e zero eventos ETW perdidos. A trilha GPU veio vazia. O controle de apresentação passou em 109 verificações. Com [RenderDoc](https://github.com/baldurk/renderdoc) e [Nsight Graphics](https://developer.nvidia.com/nsight-graphics) surgiram divergências de pixels nesse controle e o Nsight expirou ao conectar. Repetir o perfil GPU com a instrumentação desde o lançamento e conferir a imagem sem instrumentação.
 
 ## 2026-11-07 — AppModel e ponte gráfica: contratos independentes de originais
 

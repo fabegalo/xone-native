@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "era_winrt_classes.h"
 #include "era_winrt_object.h"
-#include "era_session.h"
+#include "../session/era_session.h"
 #include <activation.h>
 #include <xinput.h>
 #include <winstring.h>

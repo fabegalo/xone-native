@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "era_display.h"
-#include "era_session.h"
-#include "era_memory.h"
+#include "../../era/session/era_session.h"
+#include "../../era/memory/era_memory.h"
 #include <d3dcompiler.h>
 #include <cstring>
 #include <climits>

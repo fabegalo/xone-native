@@ -2,9 +2,9 @@
 #include <initguid.h>
 #include "era_audio.h"
 #include "era_xma.h"
-#include "era_memory.h"
-#include "file_path.h"
-#include "sha256.h"
+#include "../memory/era_memory.h"
+#include "../../platform/file_path.h"
+#include "../../content/sha256.h"
 #include "xboxone_native/era_loader.h"
 #include <audioclient.h>
 #include <xaudio2.h>

@@ -3,9 +3,9 @@
 // and GPU compositor. No original system UI or gameplay is claimed.
 #include "xboxone_native/session_supervisor.h"
 #include "xboxone_native/era_loader.h"
-#include "era_session.h"
-#include "era_display.h"
-#include "era_winrt_classes.h"
+#include "../src/era/session/era_session.h"
+#include "../src/graphics/presentation/era_display.h"
+#include "../src/era/services/era_winrt_classes.h"
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <activation.h>

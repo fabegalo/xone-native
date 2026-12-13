@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "era_xma.h"
-#include "file_path.h"
-#include "sha256.h"
+#include "../../platform/file_path.h"
+#include "../../content/sha256.h"
 #include <wrl/wrappers/corewrappers.h>
 #include <array>
 #include <algorithm>

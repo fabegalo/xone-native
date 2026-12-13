@@ -13,7 +13,7 @@
 // ICoreApplicationView 7 add_Activated.
 #include "era_winrt_classes.h"
 #include "era_winrt_object.h"
-#include "era_session.h"
+#include "../session/era_session.h"
 
 #include <activation.h>
 #include <winstring.h>

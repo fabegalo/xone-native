@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "xboxone_native/inspection.h"
-#include "file_path.h"
+#include "../platform/file_path.h"
 
 #include <algorithm>
 #include <array>

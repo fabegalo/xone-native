@@ -3,9 +3,9 @@
 // Imports an owned fixture package, checks it with `xone-era check`, launches it
 // with `xone-era run`, observes its exit and returns; also renders a dashboard
 // frame through the GDI surface. Optional: --capture DIR writes BMP frames.
-#include "dashboard_windows.h"
+#include "../src/dashboard/dashboard_windows.h"
 #include "xboxone_native/title_catalog.h"
-#include "sha256.h"
+#include "../src/content/sha256.h"
 #include "xboxone_native/presentation.h"
 
 #include <objbase.h>

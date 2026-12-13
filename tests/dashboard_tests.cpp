@@ -6,9 +6,9 @@
 #include "xboxone_native/console_state.h"
 #include "xboxone_native/dashboard.h"
 #include "xboxone_native/session_supervisor.h"
-#include "sha256.h"
-#include "dashboard_render.h"
-#include "diagnostic_console.h"
+#include "../src/content/sha256.h"
+#include "../src/dashboard/dashboard_render.h"
+#include "../src/platform/diagnostic_console.h"
 #include <algorithm>
 
 #include <chrono>

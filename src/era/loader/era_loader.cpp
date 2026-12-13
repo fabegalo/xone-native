@@ -6,8 +6,8 @@
 #include <intrin.h>
 
 #include "era_tls_slot.h"
-#include "era_audio.h"
-#include "era_winrt_classes.h"
+#include "../audio/era_audio.h"
+#include "../services/era_winrt_classes.h"
 
 #include <cstring>
 #include <algorithm>

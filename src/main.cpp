@@ -2,7 +2,7 @@
 #include "xboxone_native/inspection.h"
 #include "xboxone_native/inventory.h"
 #include "xboxone_native/dashboard.h"
-#include "diagnostic_console.h"
+#include "platform/diagnostic_console.h"
 
 #include <charconv>
 #include <array>

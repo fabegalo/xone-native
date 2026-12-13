@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "xboxone_native/inventory.h"
-#include "sha256.h"
-#include "file_path.h"
+#include "../src/content/sha256.h"
+#include "../src/platform/file_path.h"
 
 #include <chrono>
 #include <cstdlib>

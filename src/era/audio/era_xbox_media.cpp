@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // GameTransportControls: independently implemented from the observed WinRT ABI.
-#include "era_winrt_classes.h"
-#include "era_winrt_object.h"
+#include "../services/era_winrt_classes.h"
+#include "../services/era_winrt_object.h"
 #include <activation.h>
 #include <eventtoken.h>
 #include <winstring.h>

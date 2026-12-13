@@ -2,8 +2,8 @@
 #include "xboxone_native/era_loader.h"
 #include "layout.h"
 #include "../diagnostics/timing.h"
-#include "file_path.h"
-#include "sha256.h"
+#include "../../platform/file_path.h"
+#include "../../content/sha256.h"
 #include <wrl/wrappers/corewrappers.h>
 #include <d3d11.h>
 #include <algorithm>

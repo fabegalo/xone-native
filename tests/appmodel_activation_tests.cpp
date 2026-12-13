@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Real COM failure only; never registers a package or launches an installed app.
-#include "appmodel_internal.h"
-#include "appmodel_windows.h"
+#include "../src/systemos/appmodel_internal.h"
+#include "../src/systemos/appmodel_windows.h"
 #include <iostream>
 #include <filesystem>
 

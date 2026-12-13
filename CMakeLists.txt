@@ -4,8 +4,8 @@ project(xone_native LANGUAGES CXX)
 option(XBOXONE_NATIVE_BUILD_TESTS "Build M0 regression tests" ON)
 
 add_library(xboxone_inspection STATIC
-    src/inspection.cpp
-    src/inventory.cpp
+    src/content/inspection.cpp
+    src/content/inventory.cpp
 )
 target_include_directories(xboxone_inspection PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -18,9 +18,9 @@ else()
 endif()
 
 add_library(xboxone_presentation STATIC
-    src/presentation.cpp
-    src/presentation_d3d12.cpp
-    src/frame_pipe.cpp
+    src/platform/presentation.cpp
+    src/platform/presentation_d3d12.cpp
+    src/platform/frame_pipe.cpp
 )
 target_include_directories(xboxone_presentation PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -76,11 +76,11 @@ include(cmake/Era.cmake)
 # Shared console state, library catalog, session supervisor and the approved
 # local dashboard front-end (frames: local_recreation, never SystemOS).
 add_library(xboxone_console STATIC
-    src/console_state.cpp
-    src/title_catalog.cpp
-    src/session_supervisor.cpp
-    src/dashboard.cpp
-    src/dashboard_render.cpp
+    src/era/session/console_state.cpp
+    src/content/title_catalog.cpp
+    src/era/session/session_supervisor.cpp
+    src/dashboard/dashboard.cpp
+    src/dashboard/dashboard_render.cpp
 )
 target_include_directories(xboxone_console PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -89,7 +89,7 @@ target_include_directories(xboxone_console PUBLIC
 target_compile_features(xboxone_console PUBLIC cxx_std_20)
 target_link_libraries(xboxone_console PUBLIC xboxone_inspection PRIVATE xboxone_systemos)
 if(WIN32)
-    target_sources(xboxone_console PRIVATE src/dashboard_windows.cpp src/diagnostic_console.cpp)
+    target_sources(xboxone_console PRIVATE src/dashboard/dashboard_windows.cpp src/platform/diagnostic_console.cpp)
     target_link_libraries(xboxone_console PRIVATE xboxone_presentation user32 gdi32 ole32 shell32 windowscodecs winmm)
 endif()
 if(MSVC)

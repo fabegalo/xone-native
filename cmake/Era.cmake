@@ -7,28 +7,42 @@ if(NOT (WIN32 AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
 endif()
 
 add_library(xboxone_era STATIC
-            ${PROJECT_SOURCE_DIR}/src/graphics/xg/layout.cpp
-            ${PROJECT_SOURCE_DIR}/src/graphics/synchronization/value_writes.cpp
-            ${PROJECT_SOURCE_DIR}/src/graphics/memory/upload.cpp
-            ${PROJECT_SOURCE_DIR}/src/graphics/descriptors/heaps.cpp
-            ${PROJECT_SOURCE_DIR}/src/era_loader.cpp ${PROJECT_SOURCE_DIR}/src/era_kernelx.cpp
-            ${PROJECT_SOURCE_DIR}/src/era_host.cpp ${PROJECT_SOURCE_DIR}/src/era_etwplus.cpp
-            ${PROJECT_SOURCE_DIR}/src/era_d3d11x.cpp ${PROJECT_SOURCE_DIR}/src/era_shader_translation.cpp ${PROJECT_SOURCE_DIR}/src/era_display.cpp ${PROJECT_SOURCE_DIR}/src/era_winrt.cpp
-            ${PROJECT_SOURCE_DIR}/src/era_xbox_services.cpp ${PROJECT_SOURCE_DIR}/src/era_winrt_object.cpp
-            ${PROJECT_SOURCE_DIR}/src/era_xbox_system.cpp ${PROJECT_SOURCE_DIR}/src/era_xbox_party.cpp ${PROJECT_SOURCE_DIR}/src/era_xbox_input.cpp ${PROJECT_SOURCE_DIR}/src/era_xbox_deployment.cpp
-            ${PROJECT_SOURCE_DIR}/src/era_core_application.cpp ${PROJECT_SOURCE_DIR}/src/era_audio.cpp ${PROJECT_SOURCE_DIR}/src/era_xbox_media.cpp ${PROJECT_SOURCE_DIR}/src/era_xma.cpp
-            ${PROJECT_SOURCE_DIR}/src/era_session.cpp ${PROJECT_SOURCE_DIR}/src/era_xbox_storage.cpp)
+    src/era/audio/era_audio.cpp
+    src/era/audio/era_xbox_media.cpp
+    src/era/audio/era_xma.cpp
+    src/era/kernel/era_etwplus.cpp
+    src/era/kernel/era_kernelx.cpp
+    src/era/loader/era_loader.cpp
+    src/era/services/era_core_application.cpp
+    src/era/services/era_winrt.cpp
+    src/era/services/era_winrt_object.cpp
+    src/era/services/era_xbox_deployment.cpp
+    src/era/services/era_xbox_input.cpp
+    src/era/services/era_xbox_party.cpp
+    src/era/services/era_xbox_services.cpp
+    src/era/services/era_xbox_system.cpp
+    src/era/session/era_host.cpp
+    src/era/session/era_session.cpp
+    src/era/storage/era_xbox_storage.cpp
+    src/graphics/descriptors/heaps.cpp
+    src/graphics/device/era_d3d11x.cpp
+    src/graphics/memory/upload.cpp
+    src/graphics/presentation/era_display.cpp
+    src/graphics/shaders/era_shader_translation.cpp
+    src/graphics/synchronization/value_writes.cpp
+    src/graphics/xg/layout.cpp
+)
 target_link_libraries(xboxone_era PRIVATE xboxone_inspection d3d12 dxgi dxguid runtimeobject oleaut32 xmllite shlwapi ole32 bcrypt version)
 target_link_libraries(xboxone_era PRIVATE xboxone_systemos)
 # Diagnostic vtable thunks need /bigobj to stay within COFF section limits.
-set_source_files_properties(${PROJECT_SOURCE_DIR}/src/era_d3d11x.cpp PROPERTIES COMPILE_OPTIONS /bigobj)
-target_include_directories(xboxone_era PRIVATE ${PROJECT_SOURCE_DIR}/src PUBLIC ${PROJECT_SOURCE_DIR}/include)
+set_source_files_properties(${PROJECT_SOURCE_DIR}/src/graphics/device/era_d3d11x.cpp PROPERTIES COMPILE_OPTIONS /bigobj)
+target_include_directories(xboxone_era PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_compile_features(xboxone_era PUBLIC cxx_std_20)
 target_compile_options(xboxone_era PRIVATE /W4 /permissive-)
 
 # Static TLS slot for the title; must be deployed next to the launcher executable.
 foreach(tls_helper xone-era-tls xone-era-tls-1 xone-era-tls-2)
-    add_library(${tls_helper} SHARED ${PROJECT_SOURCE_DIR}/src/era_tls_slot.cpp)
+    add_library(${tls_helper} SHARED ${PROJECT_SOURCE_DIR}/src/era/loader/era_tls_slot.cpp)
     target_compile_options(${tls_helper} PRIVATE /W4 /permissive- /GS- /Zl)
     target_link_libraries(${tls_helper} PRIVATE kernel32)
     target_link_options(${tls_helper} PRIVATE /NODEFAULTLIB /ENTRY:era_tls_dll_main /INCLUDE:_tls_used
@@ -39,7 +53,7 @@ foreach(tls_helper xone-era-tls xone-era-tls-1 xone-era-tls-2)
     add_dependencies(xboxone_era ${tls_helper})
 endforeach()
 
-add_executable(xone-era ${PROJECT_SOURCE_DIR}/src/era_main.cpp)
+add_executable(xone-era ${PROJECT_SOURCE_DIR}/src/era/session/era_main.cpp)
 target_link_libraries(xone-era PRIVATE xboxone_era)
 
 if(XBOXONE_NATIVE_BUILD_TESTS)

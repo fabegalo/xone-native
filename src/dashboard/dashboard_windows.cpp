@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Windows x64 host adapter for the local dashboard.
 #include "dashboard_windows.h"
-#include "diagnostic_console.h"
+#include "../platform/diagnostic_console.h"
 #include "xboxone_native/presentation.h"
 
 #include <objbase.h>

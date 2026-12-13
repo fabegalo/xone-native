@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "xboxone_native/appmodel.h"
 #include "xboxone_native/inventory.h"
-#include "sha256.h"
-#include "file_path.h"
+#include "../content/sha256.h"
+#include "../platform/file_path.h"
 #include "appmodel_windows.h"
 #include <algorithm>
 #include <fstream>

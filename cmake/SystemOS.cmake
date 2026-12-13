@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Independent bootstrap; deliberately has no dependency on presentation code.
-add_library(xboxone_compatibility STATIC ${PROJECT_SOURCE_DIR}/src/compatibility.cpp)
+add_library(xboxone_compatibility STATIC ${PROJECT_SOURCE_DIR}/src/systemos/compatibility.cpp)
 target_include_directories(xboxone_compatibility PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_compile_features(xboxone_compatibility PUBLIC cxx_std_20)
 if(MSVC)
@@ -9,11 +9,11 @@ else()
     target_compile_options(xboxone_compatibility PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-add_library(xboxone_systemos STATIC ${PROJECT_SOURCE_DIR}/src/bootstrap.cpp)
+add_library(xboxone_systemos STATIC ${PROJECT_SOURCE_DIR}/src/systemos/bootstrap.cpp)
 target_sources(xboxone_systemos PRIVATE
-    ${PROJECT_SOURCE_DIR}/src/appmodel_manifest.cpp
-    ${PROJECT_SOURCE_DIR}/src/appmodel.cpp
-    ${PROJECT_SOURCE_DIR}/src/appmodel_activation.cpp)
+    ${PROJECT_SOURCE_DIR}/src/systemos/appmodel_manifest.cpp
+    ${PROJECT_SOURCE_DIR}/src/systemos/appmodel.cpp
+    ${PROJECT_SOURCE_DIR}/src/systemos/appmodel_activation.cpp)
 if(WIN32)
     target_link_libraries(xboxone_systemos PRIVATE ole32 shlwapi xmllite uuid)
 endif()
@@ -24,7 +24,7 @@ if(MSVC)
 else()
     target_compile_options(xboxone_systemos PRIVATE -Wall -Wextra -Wpedantic)
 endif()
-add_executable(xboxone-systemos ${PROJECT_SOURCE_DIR}/src/bootstrap_main.cpp)
+add_executable(xboxone-systemos ${PROJECT_SOURCE_DIR}/src/systemos/bootstrap_main.cpp)
 target_link_libraries(xboxone-systemos PRIVATE xboxone_systemos)
 
 if(WIN32 AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND

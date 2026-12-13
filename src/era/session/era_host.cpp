@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "xboxone_native/era_loader.h"
-#include "era_audio.h"
+#include "../audio/era_audio.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

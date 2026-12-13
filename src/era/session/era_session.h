@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
-#include "session_surface_windows.h"
+#include "../../platform/session_surface_windows.h"
 
 namespace xboxone::era {
 bool bind_session_surface(HWND parent);

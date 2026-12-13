@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-#include "../src/era_lz.h"
+#include "../src/era/kernel/era_lz.h"
 #include <iostream>
 #include <string_view>
 

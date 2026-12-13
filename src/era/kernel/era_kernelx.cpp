@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "xboxone_native/era_loader.h"
-#include "era_memory.h"
-#include "era_audio.h"
-#include "era_display.h"
-#include "era_winrt_classes.h"
+#include "../memory/era_memory.h"
+#include "../audio/era_audio.h"
+#include "../../graphics/presentation/era_display.h"
+#include "../services/era_winrt_classes.h"
 #include "xboxone_native/appmodel.h"
-#include "file_path.h"
-#include "sha256.h"
+#include "../../platform/file_path.h"
+#include "../../content/sha256.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

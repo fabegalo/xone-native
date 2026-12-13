@@ -9,7 +9,7 @@
 #include "xboxone_native/inspection.h"
 #include "xboxone_native/appmodel.h"
 #include "xboxone_native/inventory.h"
-#include "file_path.h"
+#include "../../platform/file_path.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

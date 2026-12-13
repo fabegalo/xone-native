@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "xboxone_native/era_loader.h"
-#include "../src/era_memory.h"
-#include "../src/era_display.h"
-#include "../src/era_shader_translation.h"
+#include "../src/era/memory/era_memory.h"
+#include "../src/graphics/presentation/era_display.h"
+#include "../src/graphics/shaders/era_shader_translation.h"
 #include <dxgi1_4.h>
 #include <d3dcompiler.h>
 #include <d3d11.h>

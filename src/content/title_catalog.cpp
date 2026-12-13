@@ -3,7 +3,7 @@
 #include "xboxone_native/appmodel.h"
 #include "xboxone_native/inspection.h"
 #include "xboxone_native/inventory.h"
-#include "file_path.h"
+#include "../platform/file_path.h"
 
 #include <algorithm>
 #include <cwctype>

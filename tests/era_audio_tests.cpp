@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
-#include "../src/era_audio.h"
-#include "../src/era_xma.h"
+#include "../src/era/audio/era_audio.h"
+#include "../src/era/audio/era_xma.h"
 #include "xboxone_native/era_loader.h"
 #include <audioclient.h>
 #include <xaudio2.h>

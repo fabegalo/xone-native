@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "xboxone_native/dashboard.h"
 #include "xboxone_native/title_catalog.h"
-#include "file_path.h"
+#include "../platform/file_path.h"
 
 #include <algorithm>
 #include <cmath>

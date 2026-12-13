@@ -11,13 +11,13 @@
 // D3D11XCreateDeviceX additionally supports the explicitly bound 6.2.11295.0
 // prefix (RefCount at +8); it never aliases the modern object prefix.
 #include "xboxone_native/era_loader.h"
-#include "era_winrt_classes.h"
-#include "era_memory.h"
-#include "era_display.h"
-#include "era_graphics_stream.h"
-#include "era_lz.h"
-#include "file_path.h"
-#include "sha256.h"
+#include "../../era/services/era_winrt_classes.h"
+#include "../../era/memory/era_memory.h"
+#include "../presentation/era_display.h"
+#include "../commands/era_graphics_stream.h"
+#include "../../era/kernel/era_lz.h"
+#include "../../platform/file_path.h"
+#include "../../content/sha256.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <bitset>
@@ -40,7 +40,7 @@
 #include <cstdio>
 #include <utility>
 #include <type_traits>
-#include "era_shader_translation.h"
+#include "../shaders/era_shader_translation.h"
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -56,17 +56,17 @@
 #include <cmath>
 #include <sstream>
 
-#include "graphics/abi/objects.h"
-#include "graphics/xg/layout.h"
-#include "graphics/device/submission.h"
-#include "graphics/context/bindings.h"
-#include "graphics/resources/copy_region.h"
-#include "graphics/synchronization/value_writes.h"
-#include "graphics/d3d12/commands.h"
-#include "graphics/pipeline/compiler.h"
-#include "graphics/diagnostics/timing.h"
-#include "graphics/descriptors/heaps.h"
-#include "graphics/memory/upload.h"
+#include "../abi/objects.h"
+#include "../xg/layout.h"
+#include "submission.h"
+#include "../context/bindings.h"
+#include "../resources/copy_region.h"
+#include "../synchronization/value_writes.h"
+#include "../d3d12/commands.h"
+#include "../pipeline/compiler.h"
+#include "../diagnostics/timing.h"
+#include "../descriptors/heaps.h"
+#include "../memory/upload.h"
 
 namespace xboxone::era {
 using namespace graphics;

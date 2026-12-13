@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "xboxone_native/console_state.h"
-#include "file_path.h"
+#include "../../platform/file_path.h"
 
 #include <array>
 #include <cerrno>
@@ -279,7 +279,7 @@ bool prepare_title_storage(const std::filesystem::path& storage, const Profile& 
     std::error_code ec;
     std::filesystem::create_directories(detail::file_path(storage), ec);
     if (ec) { error = "cannot create title storage: " + ec.message(); return false; }
-    // Layout read by ERA (src/era_xbox_system.cpp ProfileRecord): magic, local id 1, reserved 0, identity.
+    // Layout read by ERA (src/era/services/era_xbox_system.cpp ProfileRecord): magic, local id 1, reserved 0, identity.
     std::array<char, 32> record{'X', 'O', 'N', 'E', 'U', 'S', 'R', '1', 1, 0, 0, 0, 0, 0, 0, 0};
     for (std::size_t i = 0; i < 16; ++i)
         record[16 + i] = static_cast<char>(std::stoi(profile.id.substr(i * 2, 2), nullptr, 16));

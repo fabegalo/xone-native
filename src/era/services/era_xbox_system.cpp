@@ -12,8 +12,8 @@
 // emulated offline ID, never a provisioned Xbox services identity.
 #include "era_winrt_classes.h"
 #include "era_winrt_object.h"
-#include "file_path.h"
-#include "sha256.h"
+#include "../../platform/file_path.h"
+#include "../../content/sha256.h"
 
 #include <activation.h>
 #include <asyncinfo.h>

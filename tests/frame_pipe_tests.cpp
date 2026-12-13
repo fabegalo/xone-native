@@ -2,7 +2,7 @@
 // Two owned desktop processes, hidden WARP output; no Xbox code or deployment.
 #include "xboxone_native/frame_pipe.h"
 #include "xboxone_native/inventory.h"
-#include "frame_pipe_protocol.h"
+#include "../src/platform/frame_pipe_protocol.h"
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

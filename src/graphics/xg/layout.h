@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
 
-#include "era_memory.h"
+#include "../../era/memory/era_memory.h"
 #include <array>
 
 namespace xboxone::era::graphics {

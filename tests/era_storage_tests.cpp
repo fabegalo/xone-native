@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
-#include "../src/era_winrt_classes.h"
+#include "../src/era/services/era_winrt_classes.h"
 #include "xboxone_native/era_loader.h"
-#include "../src/file_path.h"
-#include "../src/sha256.h"
+#include "../src/platform/file_path.h"
+#include "../src/content/sha256.h"
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Storage.Streams.h>

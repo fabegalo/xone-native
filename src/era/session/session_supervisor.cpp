@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "xboxone_native/session_supervisor.h"
-#include "file_path.h"
+#include "../../platform/file_path.h"
 
 #include <chrono>
 #include <cstdio>
@@ -14,7 +14,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include "session_surface_windows.h"
+#include "../../platform/session_surface_windows.h"
 #endif
 
 namespace xboxone::session {

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include <winsock2.h>
 #include "xboxone_native/era_loader.h"
-#include "../src/era_winrt_classes.h"
-#include "../src/era_winrt_object.h"
-#include "../src/era_memory.h"
-#include "../src/era_display.h"
-#include "../src/era_graphics_stream.h"
-#include "../src/era_shader_translation.h"
+#include "../src/era/services/era_winrt_classes.h"
+#include "../src/era/services/era_winrt_object.h"
+#include "../src/era/memory/era_memory.h"
+#include "../src/graphics/presentation/era_display.h"
+#include "../src/graphics/commands/era_graphics_stream.h"
+#include "../src/graphics/shaders/era_shader_translation.h"
 #include "xboxone_native/appmodel.h"
 #include "xboxone_native/inventory.h"
 

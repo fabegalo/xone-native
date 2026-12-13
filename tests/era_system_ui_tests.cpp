@@ -4,7 +4,7 @@
 // its CoreApplication.Suspending registration, on its window thread, and waits
 // for the deferral it took.
 #include "xboxone_native/era_loader.h"
-#include "era_winrt_classes.h"
+#include "../src/era/services/era_winrt_classes.h"
 
 #include <inspectable.h>
 #include <winstring.h>

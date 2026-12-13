@@ -2,10 +2,10 @@
 // Offline ConnectedStorage in the existing profile/title root. No cloud sync.
 // Sonic 16299: 14026afb0 uses GetForUserAsync 6; 140279540 observes IAsyncInfo.
 // Public interface names/IIDs checked against the reference IDL; independent code.
-#include "era_winrt_classes.h"
-#include "era_winrt_object.h"
-#include "file_path.h"
-#include "sha256.h"
+#include "../services/era_winrt_classes.h"
+#include "../services/era_winrt_object.h"
+#include "../../platform/file_path.h"
+#include "../../content/sha256.h"
 #include "era_storage_types.h"
 #include <activation.h>
 #include <asyncinfo.h>

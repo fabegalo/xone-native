@@ -6,15 +6,15 @@
 // the working directory. A watchdog ends the process at the deadline; faults
 // are reported with title-relative addresses.
 #include "xboxone_native/era_loader.h"
-#include "era_display.h"
-#include "era_audio.h"
+#include "../../graphics/presentation/era_display.h"
+#include "../audio/era_audio.h"
 #include "era_session.h"
-#include "sha256.h"
+#include "../../content/sha256.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <intrin.h>
-#include "era_winrt_classes.h"
+#include "../services/era_winrt_classes.h"
 
 #include <array>
 #include <atomic>

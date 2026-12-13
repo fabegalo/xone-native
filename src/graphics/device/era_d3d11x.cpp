@@ -1035,14 +1035,18 @@ void publish_graphics_submission(Context* self,GraphicsSubmission&& retained,UIN
     self->device->submissions.push_back(std::move(retained));
     self->command_allocator.Reset();self->command_list.Reset();
 }
-std::array<std::atomic<UINT64>,12> TMPFIN{};
+enum class BatchEnd { total, constant_map, unbatched, bytes, conflict, capacity, input, requested, command, count };
+std::array<std::atomic<UINT64>,size_t(BatchEnd::count)> batch_ends{};
+void count_batch_end(BatchEnd reason) {
+    if(frame_timing())batch_ends[size_t(reason)].fetch_add(1,std::memory_order_relaxed);
+}
 std::atomic<UINT64> fast_binding_calls{0},fast_binding_ticks{0};
 std::atomic<UINT64> snapshot_calls{0},snapshot_ticks{0},state_release_ticks{0},dma_ticks{0};
 std::atomic<UINT64> list_release_ticks{0},buffer_release_ticks{0},cached_release_ticks{0};
 std::atomic<UINT64> dma_ordered_ops{0},dma_cpu_drains{0},dma_overwrites{0},dma_overwrite_bytes{0};
 void finish_draw_batch(Context* self) {
     OperationTiming timing(frame_timing() ? &self->device->timing.batch:nullptr);
-    if(self->draw_batch && self->draw_batch->draws)++TMPFIN[0];
+    if(self->draw_batch && self->draw_batch->draws)count_batch_end(BatchEnd::total);
     if(!self->draw_batch) {set_title_gpu_batch_drain(nullptr,nullptr);return;}
     auto& batch=*self->draw_batch;
     if(batch.flushing)return;
@@ -3784,7 +3788,7 @@ void diagnose_presented_pixels(Texture* source,UINT64 frame,const char* boundary
             // Bounded diagnostic preview of the title's actual present source, before the local Guide.
             // Packed floating-point targets retain hash diagnostics; their display conversion is not approximated.
             if(packed11 || desc.SampleDesc.Count!=1)std::fputs("xone-era: frame capture requires a normalized single-sample present source\n",stderr);
-            else if(auto* file=_wfopen(capture,L"wb")) {
+            else if(FILE* file=nullptr; !_wfopen_s(&file,capture,L"wb") && file) {
                 for(SIZE_T i=0;i<pixels.size();++i)for(UINT channel=0;channel<3;++channel) {
                     const UINT shift=packed10 ? channel*10:desc.Format==DXGI_FORMAT_B8G8R8A8_UNORM ? (2-channel)*8:channel*8;
                     rgb[i*3+channel]=BYTE(packed10 ? (((pixels[i]>>shift)&1023)*255+511)/1023:(pixels[i]>>shift)&255);
@@ -3999,7 +4003,8 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
                 tmp_batch_request(56),double(tmp_batch_request(57))/1e6,tmp_batch_request(58),double(tmp_batch_request(59))/1e6,
                 tmp_batch_request(60),double(tmp_batch_request(61))/1e6,tmp_batch_request(62),double(tmp_batch_request(63))/1e6);
             std::fprintf(stderr,"xone-era: timing-esram unmapped_views=%llu pending_images=%llu\n",tmp_batch_request(54),tmp_batch_request(55));
-            std::fprintf(stderr,"xone-era: timing-buffer-readback copies=%llu bytes=%llu\n",tmp_batch_request(40),tmp_batch_request(41));
+            std::fprintf(stderr,"xone-era: timing-buffer-readback copies=%llu bytes=%llu staged_copies=%llu staged_bytes=%llu\n",
+                tmp_batch_request(40),tmp_batch_request(41),tmp_batch_request(64),tmp_batch_request(65));
             std::fprintf(stderr,"xone-era: timing-buffer-transport gpu_copies=%llu bytes=%llu\n",tmp_batch_request(49),tmp_batch_request(50));
             std::fprintf(stderr,"xone-era: timing-native-buffer-pool hits=%llu busy=%llu empty=%llu\n",tmp_batch_request(51),tmp_batch_request(52),tmp_batch_request(53));
             std::fprintf(stderr,"xone-era: timing-texture-ingress lock=%.3f claim=%.3f track=%.3f wait=%.3f mirror=%.3f upload=%.3f ms calls=%llu\n",
@@ -4009,7 +4014,7 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
                 t.replay_draws,t.empty_draws,t.batch_scope_draws,t.queueable_draws,t.batch_draws,t.batch_submissions,t.batch_single,t.batch_max,t.constant_copies,t.constant_recording_copies);
             std::fprintf(stderr,"xone-era: TMPCB aligned=%llu bytes=%llu ms=%.1f\n",t.TMPCB_aligned,t.TMPCB_bytes,timing_ms(t.TMPCB_time));
             std::fprintf(stderr,"xone-era: TMPFIN total=%llu cbmap=%llu unbatched=%llu size=%llu canbegin=%llu cap=%llu input=%llu requested=%llu command=%llu\n",
-                TMPFIN[0].exchange(0),TMPFIN[1].exchange(0),TMPFIN[2].exchange(0),TMPFIN[3].exchange(0),TMPFIN[4].exchange(0),TMPFIN[5].exchange(0),TMPFIN[6].exchange(0),TMPFIN[7].exchange(0),TMPFIN[8].exchange(0));
+                batch_ends[size_t(BatchEnd::total)].exchange(0),batch_ends[size_t(BatchEnd::constant_map)].exchange(0),batch_ends[size_t(BatchEnd::unbatched)].exchange(0),batch_ends[size_t(BatchEnd::bytes)].exchange(0),batch_ends[size_t(BatchEnd::conflict)].exchange(0),batch_ends[size_t(BatchEnd::capacity)].exchange(0),batch_ends[size_t(BatchEnd::input)].exchange(0),batch_ends[size_t(BatchEnd::requested)].exchange(0),batch_ends[size_t(BatchEnd::command)].exchange(0));
             std::fprintf(stderr,"xone-era: TMPREQ watched-range=%llu esram=%llu cpu-access=%llu fault=%llu drain=%llu cbcopy=%llu map=%llu\n",tmp_batch_request(1),tmp_batch_request(2),tmp_batch_request(3),tmp_batch_request(4),tmp_batch_request(5),tmp_batch_request(6),tmp_batch_request(7));
             std::fprintf(stderr,"xone-era: TMPING proof=%llu noproof=%llu cmpbytes=%llu hit=%llu full=%llu fullbytes=%llu capture=%llu pages=%llu pagebytes=%llu\n",tmp_batch_request(8),tmp_batch_request(9),tmp_batch_request(10),tmp_batch_request(11),tmp_batch_request(12),tmp_batch_request(13),tmp_batch_request(14),tmp_batch_request(15),tmp_batch_request(16));
             std::fprintf(stderr,"xone-era: TMPINGMS lock=%.0f claim=%.0f compare=%.0f prepare=%.0f total=%.0f\n",tmp_batch_request(17)/1e6,tmp_batch_request(18)/1e6,tmp_batch_request(19)/1e6,tmp_batch_request(20)/1e6,tmp_batch_request(21)/1e6);
@@ -4694,7 +4699,8 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
         else {++self->captured_constant_copies;self->captured_recording_copies+=hr==S_OK;}
     }
     if(hr==S_FALSE) {
-        if(self->draw_batch && self->draw_batch->draws)++TMPFIN[1];finish_draw_batch(self);
+        if(self->draw_batch && self->draw_batch->draws)count_batch_end(BatchEnd::constant_map);
+        finish_draw_batch(self);
         void* source=nullptr;hr=map_title_gpu_resource(buffer->gpu,&source,true,false);
         if(SUCCEEDED(hr)) {
             std::memcpy(destination,static_cast<const BYTE*>(source)+first,SIZE_T(bytes));
@@ -5172,9 +5178,9 @@ HRESULT clear_view(Context* self,BufferView* view,const FLOAT* color,FLOAT depth
     const auto& desc=texture->desc.standard;
     const bool all_aspects=color || view->dsv_desc.Format==DXGI_FORMAT_D32_FLOAT || view->dsv_desc.Format==DXGI_FORMAT_D16_UNORM || (clear_flags&3)==3;
     const bool discard=all_aspects && !texture->volume && desc.MipLevels==1 && desc.ArraySize==1;
-    const auto TMPC0=timing_tick();
+    const auto TMPC0=frame_timing() ? timing_tick():0;
     if(SUCCEEDED(hr)) hr=begin_title_gpu_texture(texture->gpu,self->command_list.Get(),color ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_DEPTH_WRITE,discard,nullptr,false,self->device->queue);
-    const auto TMPC1=timing_tick();
+    const auto TMPC1=TMPC0 ? timing_tick():0;
     if(FAILED(hr)) return hr;
     if(color) self->command_list->ClearRenderTargetView(view->host,color,0,nullptr);
     else self->command_list->ClearDepthStencilView(view->host,static_cast<D3D12_CLEAR_FLAGS>(clear_flags),depth,stencil,0,nullptr);
@@ -5196,7 +5202,7 @@ HRESULT clear_view(Context* self,BufferView* view,const FLOAT* color,FLOAT depth
     if(!asynchronous && SUCCEEDED(hr)) hr=texture->creation_fence->SetEventOnCompletion(value,completed.Get());
     if(!asynchronous && SUCCEEDED(hr) && WaitForSingleObject(completed.Get(),5000)!=WAIT_OBJECT_0) hr=HRESULT_FROM_WIN32(ERROR_TIMEOUT);
     if(FAILED(hr)) default_trap("clear submission retirement",50);
-    const auto TMPC2=timing_tick();
+    const auto TMPC2=TMPC0 ? timing_tick():0;
     if(asynchronous)publish_graphics_submission(self,std::move(retained),value);
     else if(SUCCEEDED(hr))hr=complete_title_gpu_resource(texture->gpu,texture->creation_fence.Get(),value);
     if(frame_timing() && timing_ms(timing_tick()-TMPC0)>=5) {
@@ -6584,7 +6590,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         }
     }
     if(self->draw_batch && self->draw_batch->draws) {
-        if(!batched || snapshot_bytes>batch_input_limit-self->draw_batch->input_bytes){++TMPFIN[batched ? 3:2];finish_draw_batch(self);}
+        if(!batched || snapshot_bytes>batch_input_limit-self->draw_batch->input_bytes){count_batch_end(batched ? BatchEnd::bytes:BatchEnd::unbatched);finish_draw_batch(self);}
         else for(const auto& entry:uses) {
             if(entry.texture) {
                 const auto open=self->draw_batch->open_textures.find(entry.gpu);
@@ -6603,7 +6609,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
                 }
             }
             const auto allowed=can_begin_title_gpu_resource(*entry.gpu,self->command_list.Get(),entry.state,self->device->queue,entry.first_mip);
-            if(FAILED(allowed)) {++TMPFIN[4];finish_draw_batch(self);break;}
+            if(FAILED(allowed)) {count_batch_end(BatchEnd::conflict);finish_draw_batch(self);break;}
         }
     }
     if(!self->submission_fence) hr=self->device->d3d12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&self->submission_fence));
@@ -6840,7 +6846,7 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
         set_title_gpu_batch_drain([](void* p){finish_draw_batch(static_cast<Context*>(p));},self);
         // Reference 1401fdbc0 submits up to 512 draws per batch; a concurrent CPU observer still triggers prompt submission via requested.
         constexpr UINT max_batch_draws=512;
-        if(batch.draws>=max_batch_draws || batch.input_bytes>=batch_input_limit || batch.requested.load()){++TMPFIN[batch.draws>=max_batch_draws ? 5:batch.input_bytes>=batch_input_limit ? 6:7];finish_draw_batch(self);}
+        if(batch.draws>=max_batch_draws || batch.input_bytes>=batch_input_limit || batch.requested.load()){count_batch_end(batch.draws>=max_batch_draws ? BatchEnd::capacity:batch.input_bytes>=batch_input_limit ? BatchEnd::input:BatchEnd::requested);finish_draw_batch(self);}
         submitted=retired=measure ? timing_tick():0;
     } else {
         hr=self->command_list->Close();if(FAILED(hr)) return failed(hr,__LINE__);
@@ -8050,7 +8056,7 @@ HRESULT execute_command_list(Context* self,CommandList* list,const Context& inhe
             }
             continue;
         }
-        if(command.kind!=RecordedCommand::draw && command.kind!=RecordedCommand::draw_indexed && command.kind!=RecordedCommand::execute_list){if(self->draw_batch && self->draw_batch->draws)++TMPFIN[8];finish_draw_batch(self);}
+        if(command.kind!=RecordedCommand::draw && command.kind!=RecordedCommand::draw_indexed && command.kind!=RecordedCommand::execute_list){if(self->draw_batch && self->draw_batch->draws)count_batch_end(BatchEnd::command);finish_draw_batch(self);}
         HRESULT hr=E_OUTOFMEMORY;
         try {
             if(command.kind==RecordedCommand::draw || command.kind==RecordedCommand::draw_indexed || command.kind==RecordedCommand::dispatch || command.kind==RecordedCommand::execute_list) {

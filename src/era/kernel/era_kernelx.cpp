@@ -193,13 +193,13 @@ std::mutex dirty_mutex; // Leaf lock: the fault handler takes only this one.
 std::vector<std::shared_ptr<DirtyPages>> dirty_trackers;
 std::map<std::uintptr_t,DirtyPageVersion> dirty_page_versions; // dirty_mutex; shared by overlapping inputs.
 std::array<std::atomic<UINT64>,8> TMPREQ{};
-std::array<std::atomic<UINT64>,56> TMPING{};
+std::array<std::atomic<UINT64>,58> TMPING{};
 inline UINT64 TMPNS();
 struct MemoryTiming {
     UINT slot,detail;UINT64 start=0;
     static bool enabled() {
         static const bool result=[] {const DWORD error=GetLastError();wchar_t value[2]{};
-            const bool result=GetEnvironmentVariableW(L"XONE_ERA_TIMING",value,2)==1 && value[0]==L'1';SetLastError(error);return result;}();
+            const bool active=GetEnvironmentVariableW(L"XONE_ERA_TIMING",value,2)==1 && value[0]==L'1';SetLastError(error);return active;}();
         return result;
     }
     explicit MemoryTiming(UINT value,UINT secondary=UINT_MAX):slot(value),detail(secondary) {
@@ -226,8 +226,10 @@ struct GpuWindow {
     void(*batch_notify)(void*)=nullptr;
     void* batch_notify_context=nullptr;
     void request_batch(UINT TMPWHY=0) const {
-        if(batch_request && !batch_request->load())++TMPREQ[TMPWHY];
-        if(batch_request && !batch_request->exchange(true) && batch_notify)batch_notify(batch_notify_context);
+        if(batch_request && !batch_request->exchange(true)) {
+            if(MemoryTiming::enabled())TMPREQ[TMPWHY].fetch_add(1,std::memory_order_relaxed);
+            if(batch_notify)batch_notify(batch_notify_context);
+        }
     }
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> recording_uploads;
     std::weak_ptr<BufferInputProof> input_proof; // Eviction only loses an optimization, never native ownership.
@@ -3440,7 +3442,11 @@ HRESULT end_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandList
         gpu_transition(list,buffer.resource,window->state,D3D12_RESOURCE_STATE_COMMON);
         window->copied_back=true;return S_OK;
     }
-    if(MemoryTiming::enabled()){++TMPING[32];TMPING[33]+=buffer.size;}
+    if(MemoryTiming::enabled()) {
+        // Keep the historical total. Only staged targets use a READBACK heap here.
+        ++TMPING[32];TMPING[33]+=buffer.size;
+        if(window->staged_buffer){++TMPING[56];TMPING[57]+=buffer.size;}
+    }
     gpu_transition(list, buffer.resource, window->state, D3D12_RESOURCE_STATE_COPY_SOURCE);
     if (window->staged_buffer) list->CopyBufferRegion(window->readback.Get(), 0, buffer.resource, 0, buffer.size);
     else {

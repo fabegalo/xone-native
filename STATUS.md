@@ -4,6 +4,14 @@
 
 O objetivo é gameplay em Fidelity. A captura offline saiu do runtime em `37da504` após a recusa de um alias misto no FH2. O histórico e o motivo estão em [NEXT-TASK](docs/NEXT-TASK.md). O teste de referência é o título com entrada, som e imagem. A primeira meta de fluidez é superar 5 FPS sustentados. Verificar também a velocidade da simulação.
 
+### Direção e revisão do renderer em 13/12
+
+Em `6e80e19`, o quadro 5648 aos 345,33 s mostrou o Huracán no túnel, HUD a 132, traçado e objetivo. A janela perdeu foco entre 355,22 e 360,62 s. Aos 380,46 s já aparecia o menu. Em `.local/structural-20261213`, `python window.py road4 346 355.218` dá 2,029 FPS em 18 intervalos após a captura. Uma janela completa de 11 quadros teve 4.739 draws por quadro, 160 ms de espera por respostas, 43 ms em barreiras, 42 ms em escrita de labels e 107 ms de ingresso de recursos. Os tempos se sobrepõem. Houve 34 cópias para heaps READBACK, 23.916.404 bytes por quadro. Não há PIX desse recorte, confirmação de velocidade original ou comparação suficiente para atribuir ganho. As médias históricas de menu não servem de baseline de direção.
+
+O relógio pertence à swap chain. Uma amostra de imagem só exige transferência síncrona no quadro solicitado. O cache de PSOs possui as tarefas de compilação e seus dados. O cache de descritores compartilha tabelas pelo identificador dos samplers. A memória ERA controla a reutilização por dispositivo, chave de alocação e fence. A fila de submissões mantém os recursos até a conclusão da GPU. O caminho de texturas agrupa leituras de linhas contíguas sem ler os intervalos de preenchimento.
+
+A [DDI do D3D11On12](https://github.com/microsoft/D3D11On12) separa o adaptador de comandos e o contexto de execução. O [gerenciador de estados da TranslationLayer](https://github.com/microsoft/D3D12TranslationLayer/blob/master/include/ResourceState.hpp) é uma referência MIT para transições e esperas. Integrá-lo diretamente exigiria conciliar a identidade de cada subrecurso com as páginas DDR/ESRAM e as gerações de aliases do KernelX. Nenhum código externo incorporado. Manter uma fila e uma autoridade de memória.
+
 ### Propriedade e dependências
 
 | Área | Responsabilidade e limite |

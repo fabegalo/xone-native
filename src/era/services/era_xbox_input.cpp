@@ -185,6 +185,14 @@ struct HostInput {
         }
         return event;
     }();
+    // An optional auto-reset event requests B on the isolated synthetic pad only.
+    const HANDLE test_back=[this]() -> HANDLE {
+        if(!drive_ready || drive_ready==INVALID_HANDLE_VALUE)return nullptr;
+        wchar_t name[260]{};
+        const auto n=GetEnvironmentVariableW(L"XONE_ERA_TEST_B_EVENT",name,260);
+        return n && n<260 ? OpenEventW(SYNCHRONIZE,FALSE,name):nullptr;
+    }();
+    std::atomic<ULONGLONG> back_until{0};
     const ULONGLONG test_start=GetTickCount64();
     std::atomic<ULONGLONG> drive_start{0};
     std::atomic<bool> menu_press_reported{false};
@@ -214,6 +222,11 @@ struct HostInput {
                 std::fprintf(stderr,"xone-era: scripted pad 0 menu A read elapsed_ms=%llu\n",elapsed);
         }
         if(test_drive && error==ERROR_DEVICE_NOT_CONNECTED && start && elapsed>=start && elapsed<test_drive) {
+            if(test_back && WaitForSingleObject(test_back,0)==WAIT_OBJECT_0) {
+                back_until.store(elapsed+1200);
+                std::fprintf(stderr,"xone-era: synthetic pad B elapsed_ms=%llu\n",elapsed);
+            }
+            if(elapsed<back_until.load())out->Gamepad.wButtons|=XINPUT_GAMEPAD_B;
             const auto phase=(elapsed-start)%16000;
             out->Gamepad.bRightTrigger=phase<8000 || phase>=12000 ? 255:0;
             out->Gamepad.sThumbLX=phase>=6000 && phase<8000 ? 16384:phase>=12000 ? -16384:0;
@@ -239,6 +252,7 @@ struct HostInput {
         return HRESULT_FROM_WIN32(error);
     }
     ~HostInput() {
+        if(test_back)CloseHandle(test_back);
         if(drive_ready && drive_ready!=INVALID_HANDLE_VALUE)CloseHandle(drive_ready);
         if(vibration_work) {WaitForThreadpoolWorkCallbacks(vibration_work,TRUE);CloseThreadpoolWork(vibration_work);}
         if (module) FreeLibrary(module);

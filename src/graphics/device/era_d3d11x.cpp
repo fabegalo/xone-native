@@ -14,6 +14,8 @@
 #include "../../era/services/era_winrt_classes.h"
 #include "../../era/memory/era_memory.h"
 #include "../presentation/era_display.h"
+#include "../presentation/present_clock.h"
+#include "../diagnostics/frame_sample.h"
 #include "../commands/era_graphics_stream.h"
 #include "../../era/kernel/era_lz.h"
 #include "../../platform/file_path.h"
@@ -621,15 +623,13 @@ struct DxgiObject : GraphicsObject {
     bool present_accepted = false;
     UINT64 queued_presents = 0;
     LONGLONG present_reuse_ticks = 0;
-    LONGLONG present_frequency = 0, present_tick = 0;
-    UINT present_fraction = 0;
+    PresentClock clock;
     UINT64 diagnostic_list_sequence = 0;
     UINT diagnostic_present_budget = 32, diagnostic_present_count = 0;
-    ULONGLONG capture_tick = 0;
+    FrameSample samples;
     LONGLONG timing_tick = 0, previous_present_tick = 0;
     UINT64 timing_frame = 0;
     UINT timing_samples = 0;
-    Microsoft::WRL::Wrappers::FileHandle present_timer;
 };
 
 std::atomic<D3D11XTrapHandler> trap_handler{nullptr};
@@ -3730,41 +3730,7 @@ HRESULT STDMETHODCALLTYPE factory_create_for_core_window(DxgiObject* self, void*
     return S_OK;
 }
 
-HRESULT pace_console_present(DxgiObject* self,UINT interval) {
-    if(!interval) {self->present_tick=0;self->present_fraction=0;return S_OK;}
-    LARGE_INTEGER now{},frequency{};
-    if(!QueryPerformanceCounter(&now)) return HRESULT_FROM_WIN32(GetLastError());
-    if(!self->present_frequency) {
-        if(!QueryPerformanceFrequency(&frequency)) return HRESULT_FROM_WIN32(GetLastError());
-        if(frequency.QuadPart<60 || frequency.QuadPart>(LLONG_MAX-59)/4) return E_INVALIDARG;
-        self->present_frequency=frequency.QuadPart;
-    }
-    if(!self->present_tick) {self->present_tick=now.QuadPart;return S_OK;}
-    // Reference 14004cae0 uses 60 Hz. Sonic 16299 140210bf0 advances its clock
-    // by 100/60 each frame; 140214850 requests Present(1,0), also at 60 Hz.
-    const auto numerator=self->present_frequency*interval+self->present_fraction;
-    const auto period=numerator/60;
-    if(self->present_tick>LLONG_MAX-period) return E_INVALIDARG;
-    auto deadline=self->present_tick+period;
-    if(now.QuadPart>deadline && now.QuadPart-deadline>period) deadline=now.QuadPart;
-    while(now.QuadPart<deadline) {
-        const auto remaining=deadline-now.QuadPart;
-        if(remaining>LLONG_MAX/10000000) return E_INVALIDARG;
-        const auto scaled=remaining*10000000;
-        LARGE_INTEGER due{};
-        due.QuadPart=-(scaled/self->present_frequency+(scaled%self->present_frequency ? 1 : 0));
-        if(!self->present_timer.IsValid()) {
-            self->present_timer.Attach(CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS));
-            if(!self->present_timer.IsValid()) return HRESULT_FROM_WIN32(GetLastError());
-        }
-        if(!SetWaitableTimer(self->present_timer.Get(),&due,0,nullptr,nullptr,FALSE)) return HRESULT_FROM_WIN32(GetLastError());
-        const DWORD waited=WaitForSingleObject(self->present_timer.Get(),5000);
-        if(waited!=WAIT_OBJECT_0) return HRESULT_FROM_WIN32(waited==WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError());
-        if(!QueryPerformanceCounter(&now)) return HRESULT_FROM_WIN32(GetLastError());
-    }
-    self->present_tick=deadline;self->present_fraction=UINT(numerator%60);
-    return S_OK;
-}
+
 void diagnose_presented_pixels(Texture* source,UINT64 frame,const char* boundary="presented title",const wchar_t* capture=nullptr) {
     if((!graphics_diagnostics.load() && !capture) || !frame) return;
     const auto& desc=source->desc.standard;
@@ -3927,16 +3893,12 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
     if(FAILED(hr))return hr;
     const auto desc=output->GetDesc();
     if(desc.Width!=source->desc.standard.Width || desc.Height!=source->desc.standard.Height || desc.SampleDesc.Count!=1) return DXGI_ERROR_UNSUPPORTED;
-    static const std::wstring capture_prefix=[] {
-        wchar_t value[32768]{};const DWORD length=GetEnvironmentVariableW(L"XONE_ERA_CAPTURE_PREFIX",value,32768);
-        return length && length<32768 ? std::wstring(value,length):std::wstring{};
-    }();
-    // 0x33 retains the two images. Diagnostic readback requires synchronous completion.
-    const bool ordered=legacy &&
-        !graphics_diagnostics.load() && capture_prefix.empty();
+    const bool sample=self->samples.requested();
+    // Only the sampled image needs a synchronous transfer before readback.
+    const bool ordered=legacy && !graphics_diagnostics.load() && !sample;
     hr=transfer_present_image(self,source,output.Get(),true,ordered);if(FAILED(hr))return hr;
     const auto value=self->present_value;
-    hr=pace_console_present(self,interval);
+    hr=self->clock.pace(interval);
     // Reference 14004d4f0 verifies the buffer selected during recording immediately before the OS flip.
     if(SUCCEEDED(hr) && chain->GetCurrentBackBufferIndex()!=flip_index)hr=DXGI_ERROR_INVALID_CALL;
     if(SUCCEEDED(hr))hr=chain->Present(0,0);
@@ -4047,17 +4009,9 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
             ++self->diagnostic_present_count;diagnose_presented_pixels(source,value);
         }
     }
-    static std::atomic<UINT> capture_count{0};
-    if(hr==S_OK && !capture_prefix.empty() && capture_count.load()<8) {
-        const auto now=GetTickCount64();
-        if(!self->capture_tick)self->capture_tick=now;
-        else if(now-self->capture_tick>=60000) {
-            self->capture_tick=now;const UINT index=capture_count.fetch_add(1);
-            if(index<8) {
-                const auto path=capture_prefix+L"-"+std::to_wstring(index+1)+L".ppm";
-                diagnose_presented_pixels(source,value,"captured title",path.c_str());
-            }
-        }
+    if(hr==S_OK && sample) {
+        const auto path=self->samples.accept();
+        if(!path.empty())diagnose_presented_pixels(source,value,"captured title",path.c_str());
     }
     return hr;
 }

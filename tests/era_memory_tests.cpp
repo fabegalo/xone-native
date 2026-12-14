@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "xboxone_native/era_loader.h"
 #include "../src/era/memory/era_memory.h"
+#include "../src/era/memory/buffer_pool.h"
 #include "../src/graphics/presentation/era_display.h"
 #include "../src/graphics/shaders/era_shader_translation.h"
 #include <dxgi1_4.h>
@@ -652,6 +653,23 @@ int main(int argc, char** argv) {
     if(SUCCEEDED(hr))check(shader_arithmetic(device.Get(),queue.Get(),allocator.Get(),list.Get(),readback.Get()),
                            "reference arithmetic executes through real native compute pipelines");
     if (FAILED(hr)) return 1;
+    {
+        xboxone::era::memory::BufferPool<UINT64> pool;
+        ComPtr<ID3D12Fence> completion;
+        if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&completion))))return 1;
+        pool.keep(desc.Width,{upload,completion,2});
+        bool busy=false;
+        auto candidate=pool.take(desc.Width,device.Get(),&busy);
+        check(!candidate && busy,"pool refuses reuse before the submission fence");
+        if(FAILED(completion->Signal(2)))return 1;
+        check(!pool.take(desc.Width+1,device.Get()),"pool requires an exact key");
+        candidate=pool.take(desc.Width,device.Get(),&busy);
+        check(candidate.Get()==upload.Get() && !busy,"pool returns the completed allocation exactly once");
+        check(!pool.take(desc.Width,device.Get(),&busy) && !busy,"pool differentiates empty and busy entries");
+        pool.keep(desc.Width,{upload,completion,2});
+        pool.forget(device.Get());
+        check(!pool.take(desc.Width,device.Get()),"device shutdown purges its allocations");
+    }
     const bool vertex_control=shader_vertex_ids(device.Get(),queue.Get(),allocator.Get(),list.Get(),readback.Get(),upload.Get());
     check(vertex_control,"native and reference vertex-ID controls complete on the real GPU");if(!vertex_control)return 1;
     const bool resolve_control=native_resolve_rounding(device.Get(),queue.Get(),allocator.Get(),list.Get(),readback.Get());

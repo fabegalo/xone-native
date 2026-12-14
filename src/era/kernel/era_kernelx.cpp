@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "xboxone_native/era_loader.h"
 #include "../memory/era_memory.h"
+#include "../memory/buffer_pool.h"
 #include "../audio/era_audio.h"
 #include "../../graphics/presentation/era_display.h"
 #include "../services/era_winrt_classes.h"
@@ -294,7 +295,7 @@ struct GpuWindow {
     // Only attachment/removal on these physical pages invalidates coherent_aliases().
     std::vector<GpuWindow*> alias_cache,page_alias_cache; bool alias_cache_valid=false;
     // Snapshot uploads still referenced by in-flight submissions, reused once their fence passes.
-    struct SpareUpload { Microsoft::WRL::ComPtr<ID3D12Resource> resource; Microsoft::WRL::ComPtr<ID3D12Fence> fence; UINT64 value = 0; };
+    using SpareUpload=memory::RetiredBuffer;
     std::vector<SpareUpload> spare_uploads;
     std::vector<TextureBackingSpan> segments;
 };
@@ -312,7 +313,7 @@ struct CoherenceReadback {
     UINT64 value = 0;
 };
 // Only synchronous captures share these device-owned commands. GPU-ordered alias transports keep private queues.
-std::map<IUnknown*,std::unique_ptr<CoherenceReadback>> capture_copy_pool;
+std::map<IUnknown*,std::unique_ptr<CoherenceReadback>> coherence_copy_pool;
 struct WatchedPage {
     std::vector<std::uintptr_t> aliases;
     std::vector<GpuWindow*> windows;
@@ -1448,34 +1449,18 @@ std::shared_ptr<BufferInputProof> capture_input_proof(ID3D12Device* device,const
     proof->bytes.assign(static_cast<const BYTE*>(source),static_cast<const BYTE*>(source)+bytes);
     touch_input_proof(proof);return proof;
 }
-std::multimap<UINT64,GpuWindow::SpareUpload> upload_pool; UINT64 upload_pool_bytes=0;
-std::multimap<std::pair<UINT64,UINT>,GpuWindow::SpareUpload> buffer_pool; UINT64 buffer_pool_bytes=0;
-UINT64 pooled_buffer_bytes(ID3D12Resource* resource) {
-    const auto desc=resource->GetDesc();
-    const UINT64 alignment=desc.Alignment ? desc.Alignment:D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    return (desc.Width+alignment-1)&~(alignment-1);
-}
-// shortcut: each pool keeps at most 64 MiB, evicting its largest entries first; deeper transient sets allocate.
-template<class Pool,class Key> void keep_pooled(Pool& pool,UINT64& pool_bytes,const Key& key,GpuWindow::SpareUpload spare) {
-    const auto bytes=pooled_buffer_bytes(spare.resource.Get());
-    if(bytes>(64u<<20))return;
-    while(pool_bytes+bytes>(64u<<20)) {
-        const auto largest=std::prev(pool.end());
-        pool_bytes-=pooled_buffer_bytes(largest->second.resource.Get());pool.erase(largest);
-    }
-    pool.emplace(key,std::move(spare));
-    pool_bytes+=bytes;
-}
+memory::BufferPool<UINT64> upload_pool;
+memory::BufferPool<std::pair<UINT64,UINT>> buffer_pool;
 void recycle_buffer_uploads(GpuWindow& window) {
     const auto keep=[](GpuWindow::SpareUpload spare) {
-        const auto width=spare.resource->GetDesc().Width;keep_pooled(upload_pool,upload_pool_bytes,width,std::move(spare));
+        const auto width=spare.resource->GetDesc().Width;upload_pool.keep(width,std::move(spare));
     };
     if(window.upload)keep({std::move(window.upload),window.queued_fence,window.queued_value});
     for(auto& spare:window.spare_uploads)keep(std::move(spare));
     window.spare_uploads.clear();
     if(window.resource && window.resource->GetDesc().Dimension==D3D12_RESOURCE_DIMENSION_BUFFER) {
         const auto desc=window.resource->GetDesc();
-        keep_pooled(buffer_pool,buffer_pool_bytes,std::make_pair(desc.Width,UINT(desc.Flags)),
+        buffer_pool.keep(std::make_pair(desc.Width,UINT(desc.Flags)),
             GpuWindow::SpareUpload{std::move(window.resource),window.queued_fence,window.queued_value});
     }
 }
@@ -1483,46 +1468,19 @@ void forget_title_gpu_pools(ID3D12Device* device) {
     std::lock_guard lock(memory_mutex);
     Microsoft::WRL::ComPtr<IUnknown> identity;
     if(device && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&identity)))) {
-        const auto found=capture_copy_pool.find(identity.Get());
-        if(found!=capture_copy_pool.end()) {
+        const auto found=coherence_copy_pool.find(identity.Get());
+        if(found!=coherence_copy_pool.end()) {
             const auto done=found->second->fence->GetCompletedValue();
             // A failed capture may still own live commands; retain that bounded entry until its fence retires.
-            if(done==UINT64_MAX || done>=found->second->value)capture_copy_pool.erase(found);
+            if(done==UINT64_MAX || done>=found->second->value)coherence_copy_pool.erase(found);
         }
     }
-    const auto forget=[device](auto& pool,UINT64& pool_bytes) {
-        for(auto at=pool.begin();at!=pool.end();) {
-            Microsoft::WRL::ComPtr<ID3D12Device> owner;at->second.resource->GetDevice(IID_PPV_ARGS(&owner));
-            if(owner.Get()!=device){++at;continue;}
-            pool_bytes-=pooled_buffer_bytes(at->second.resource.Get());at=pool.erase(at);
-        }
-    };
-    forget(upload_pool,upload_pool_bytes);forget(buffer_pool,buffer_pool_bytes);
+    upload_pool.forget(device);
+    buffer_pool.forget(device);
     for(auto at=input_proofs.begin();at!=input_proofs.end();) {
         if((*at)->device!=device){++at;continue;}
         input_proof_bytes-=(*at)->bytes.size();(*at)->cached=false;at=input_proofs.erase(at);
     }
-}
-// Returns a retired buffer whose last queued use has completed on this device, or null.
-Microsoft::WRL::ComPtr<ID3D12Resource> take_pooled(auto& pool,UINT64& pool_bytes,const auto& key,ID3D12Device* device) {
-    // Equal keys retain insertion order; stop at the newest completed candidate.
-    auto [first,end]=pool.equal_range(key);
-    while(first!=end) {
-        const auto at=std::prev(end);
-        Microsoft::WRL::ComPtr<ID3D12Device> owner;at->second.resource->GetDevice(IID_PPV_ARGS(&owner));
-        const auto done=owner.Get()!=device ? UINT64_MAX : at->second.fence ? at->second.fence->GetCompletedValue() : UINT64(0);
-        if(done==UINT64_MAX) { // Removed or foreign device.
-            pool_bytes-=pooled_buffer_bytes(at->second.resource.Get());
-            if(at==first){pool.erase(at);break;}
-            end=pool.erase(at);continue;
-        }
-        if(!at->second.fence || done>=at->second.value) {
-            pool_bytes-=pooled_buffer_bytes(at->second.resource.Get());
-            auto resource=std::move(at->second.resource);pool.erase(at);return resource;
-        }
-        end=at;
-    }
-    return nullptr;
 }
 static HRESULT ensure_native_buffer(GpuWindow& window,ID3D12Device* device,SIZE_T size) {
     if(window.resource)return S_OK;
@@ -1532,9 +1490,10 @@ static HRESULT ensure_native_buffer(GpuWindow& window,ID3D12Device* device,SIZE_
     desc.Width=(size+0xffff)&~UINT64(0xffff);desc.Height=1;desc.DepthOrArraySize=desc.MipLevels=1;
     desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;desc.Flags=window.native_flags;
     const auto key=std::make_pair(desc.Width,UINT(desc.Flags));
-    window.resource=take_pooled(buffer_pool,buffer_pool_bytes,key,device);
+    bool busy=false;
+    window.resource=buffer_pool.take(key,device,&busy);
     // XONE_ERA_TIMING pool outcome: reused, only in-flight entries of this width remain, or none.
-    if(MemoryTiming::enabled())++TMPING[window.resource ? 43:buffer_pool.contains(key) ? 44:45];
+    if(MemoryTiming::enabled())++TMPING[window.resource ? 43:busy ? 44:45];
     if(window.resource)return S_OK;
     const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
     return device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&window.resource));
@@ -2965,7 +2924,7 @@ static HRESULT take_spare_upload(GpuWindow& window,ID3D12Device* device,UINT64 b
         if(done==UINT64_MAX)return DXGI_ERROR_DEVICE_REMOVED;
         if(done>=spare->value){out=std::move(spare->resource);window.spare_uploads.erase(spare);return S_OK;}
     }
-    out=take_pooled(upload_pool,upload_pool_bytes,bytes,device);return S_OK;
+    out=upload_pool.take(bytes,device);return S_OK;
 }
 static HRESULT prepare_staged_buffer(GpuWindow& window,const void* canonical,SIZE_T bytes,bool snapshot=false,bool cache_input=true) {
     if(!bytes || bytes>(1ull<<30))return DXGI_ERROR_UNSUPPORTED;
@@ -3719,14 +3678,14 @@ HRESULT import_gpu_alias(GpuWindow& window,ID3D12CommandQueue* queue) {
 }
 HRESULT capture_gpu_image(GpuWindow& window) {
     auto* backing=gpu_backing(window.tracked_resource);if(!backing)return E_INVALIDARG;
-    auto found=capture_copy_pool.find(backing->device.Get());
-    if(found==capture_copy_pool.end() && capture_copy_pool.size()<8) {
+    auto found=coherence_copy_pool.find(backing->device.Get());
+    if(found==coherence_copy_pool.end() && coherence_copy_pool.size()<8) {
         std::unique_ptr<CoherenceReadback> created;
         const auto hr=create_coherence_copy(window.resource.Get(),created);if(FAILED(hr))return hr;
-        found=capture_copy_pool.emplace(backing->device.Get(),std::move(created)).first;
+        found=coherence_copy_pool.emplace(backing->device.Get(),std::move(created)).first;
     }
     CoherenceReadback* commands=nullptr;
-    if(found!=capture_copy_pool.end()) {
+    if(found!=coherence_copy_pool.end()) {
         const auto done=found->second->fence->GetCompletedValue();
         if(done==UINT64_MAX)return DXGI_ERROR_DEVICE_REMOVED;
         if(done>=found->second->value)commands=found->second.get();
@@ -4298,7 +4257,7 @@ HRESULT publish_title_gpu_submission(const std::shared_ptr<void>& lease,ID3D12Co
             const auto recycle=[&](Microsoft::WRL::ComPtr<ID3D12Resource>& upload) {
                 if(!upload)return;
                 const auto bytes=upload->GetDesc().Width;
-                keep_pooled(upload_pool,upload_pool_bytes,bytes,GpuWindow::SpareUpload{std::move(upload),fence,value});
+                upload_pool.keep(bytes,GpuWindow::SpareUpload{std::move(upload),fence,value});
             };
             recycle(window->upload);
             for(auto& upload:window->recording_uploads)recycle(upload);

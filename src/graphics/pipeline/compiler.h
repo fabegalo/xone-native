@@ -14,9 +14,11 @@ namespace xboxone::era::graphics {
 // need while the worker records its draws in order, waiting only for the pipeline of its next draw.
 class PipelineCompiler {
 public:
-    ~PipelineCompiler() {
+    ~PipelineCompiler() {stop();}
+    void stop() {
         {std::lock_guard lock(mutex_);stopping_=true;}
         wake_.notify_all();for(auto& thread:threads_)thread.join();
+        threads_.clear();tasks_.clear();
     }
     void post(std::function<void()> task) {
         std::lock_guard lock(mutex_);

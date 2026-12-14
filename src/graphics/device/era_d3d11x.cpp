@@ -60,9 +60,10 @@
 
 #include "../abi/objects.h"
 #include "../xg/layout.h"
-#include "submission.h"
+#include "../commands/submission_queue.h"
 #include "../context/bindings.h"
 #include "../resources/copy_region.h"
+#include "../resources/texture_input.h"
 #include "../synchronization/value_writes.h"
 #include "../d3d12/commands.h"
 #include "../pipeline/cache.h"
@@ -137,11 +138,9 @@ struct Device : GraphicsObject {
     std::shared_ptr<QueuedDrawPool> queued_draw_pool;
     // Reference 1401c1410: immediate calls append without a context lock. Publish immutable worker identity once.
     std::atomic<GraphicsCallStream*> published_call_stream{nullptr};
-    std::deque<GraphicsSubmission> submissions;
+    SubmissionQueue submissions;
     DescriptorTables descriptors;
     std::shared_ptr<ValueWrites> value_writes; // Pending writes keep it alive past the device.
-    std::array<GraphicsCommands,128> idle_commands;
-    SIZE_T idle_command_count=0;
     std::shared_ptr<ConstantArena> constant_arena=std::make_shared<ConstantArena>();
     bool suspended = false; // One gate for all contexts and presentation on this device.
     std::atomic<UINT64> diagnostic_list_sequence{0};
@@ -923,34 +922,16 @@ void log_memory_pressure(Device* device) {
         (status.ullTotalPageFile-status.ullAvailPageFile)>>20,status.ullTotalPageFile>>20);
 }
 // Bound on queued immediate submissions (41f72e3); reaching it waits for the oldest, not a full drain.
-constexpr std::size_t graphics_submission_depth=64;
+
 // keep: stop waiting once at most this many submissions remain in flight (0 drains the queue).
 void retire_graphics_submissions(Device* device,bool wait,std::size_t keep=0) {
     OperationTiming timing(frame_timing() ? &device->timing.retirement:nullptr);
-    while(!device->submissions.empty()) {
-        const auto& first=device->submissions.front();
-        const auto completed=first.fence->GetCompletedValue();
-        if(completed==UINT64_MAX)default_trap("graphics stream device removal",0);
-        if(completed<first.value) {
-            if(!wait || device->submissions.size()<=keep)return;
-            Microsoft::WRL::Wrappers::Event event(CreateEventW(nullptr,FALSE,FALSE,nullptr));
-            if(!event.IsValid() || FAILED(first.fence->SetEventOnCompletion(first.value,event.Get())) ||
-                WaitForSingleObject(event.Get(),5000)!=WAIT_OBJECT_0)default_trap("graphics stream retirement",0);
-        }
-        auto retired=std::move(device->submissions.front());
-        device->submissions.pop_front();
-        // A presentation fence participates in WaitUntilIdle. Its command storage belongs to the swap chain.
-        if(retired.allocator && retired.list && device->idle_command_count<device->idle_commands.size()) {
-            auto& idle=device->idle_commands[device->idle_command_count++];
-            idle.allocator=std::move(retired.allocator);idle.list=std::move(retired.list);
-        }
-    }
+    const auto result=device->submissions.retire(wait,keep);
+    if(FAILED(result))default_trap(result==DXGI_ERROR_DEVICE_REMOVED ?
+        "graphics stream device removal":"graphics stream retirement",0);
 }
 void reuse_graphics_commands(Context* self) {
-    if(!self->command_allocator && !self->command_list && self->device->idle_command_count) {
-        auto& idle=self->device->idle_commands[--self->device->idle_command_count];
-        self->command_allocator.Swap(idle.allocator);self->command_list.Swap(idle.list);
-    }
+    self->device->submissions.reuse(self->command_allocator,self->command_list);
 }
 HRESULT prepare_graphics_submission(Context* self,std::span<TitleGpuResource* const> resources,ID3D12Fence* fence,GraphicsSubmission& retained) try {
     const auto hr=prepare_title_gpu_submission(resources,retained.memory);if(hr!=S_OK)return hr;
@@ -961,7 +942,7 @@ void publish_graphics_submission(Context* self,GraphicsSubmission&& retained,UIN
     retained.value=value;
     if(FAILED(publish_title_gpu_submission(retained.memory,self->device->queue,retained.fence.Get(),value)))
         default_trap("graphics queued resource publication",14);
-    self->device->submissions.push_back(std::move(retained));
+    self->device->submissions.publish(std::move(retained));
     self->command_allocator.Reset();self->command_list.Reset();
 }
 enum class BatchEnd { total, constant_map, unbatched, bytes, conflict, capacity, input, requested, command, count };
@@ -2069,31 +2050,6 @@ const std::array<const void*, vtable_slots>& texture_vtable() {
     }();
     return table;
 }
-HRESULT initialize_texture(Device* self,const TitleTextureLayout& layout,const D3D11_SUBRESOURCE_DATA* initial,void* canonical) {
-    const auto& d=layout.resource_desc;
-    const UINT count=d.MipLevels*(d.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : d.DepthOrArraySize);
-    std::vector<D3D11_SUBRESOURCE_DATA> inputs(count); SIZE_T read=0;
-    if (!ReadProcessMemory(GetCurrentProcess(),initial,inputs.data(),inputs.size()*sizeof inputs[0],&read) || read!=inputs.size()*sizeof inputs[0]) return E_INVALIDARG;
-    for (UINT subresource=0;subresource<count;++subresource) {
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{}; UINT rows=0; UINT64 row_bytes=0;
-        self->d3d12->GetCopyableFootprints(&d,subresource,1,0,&footprint,&rows,&row_bytes,nullptr);
-        const auto& source=inputs[subresource];
-        const UINT depth=footprint.Footprint.Depth;
-        const UINT64 slice=row_bytes*rows,total=slice*depth;
-        const UINT64 source_span=UINT64(depth ? depth-1 : 0)*source.SysMemSlicePitch+UINT64(rows ? rows-1 : 0)*source.SysMemPitch+row_bytes;
-        if (!source.pSysMem || !row_bytes || !rows || !depth || row_bytes>UINT_MAX || slice>UINT_MAX || total>layout.bytes ||
-            source.SysMemPitch<row_bytes || (depth>1 && source.SysMemSlicePitch<UINT64(source.SysMemPitch)*rows) ||
-            source_span>UINTPTR_MAX-reinterpret_cast<std::uintptr_t>(source.pSysMem)) return E_INVALIDARG;
-        std::vector<unsigned char> linear(static_cast<SIZE_T>(total));
-        for (UINT z=0;z<depth;++z) for (UINT row=0;row<rows;++row) {
-            const auto* address=static_cast<const unsigned char*>(source.pSysMem)+SIZE_T(z)*source.SysMemSlicePitch+SIZE_T(row)*source.SysMemPitch;
-            if (!ReadProcessMemory(GetCurrentProcess(),address,linear.data()+SIZE_T(z)*SIZE_T(slice)+SIZE_T(row)*SIZE_T(row_bytes),SIZE_T(row_bytes),&read) || read!=row_bytes) return E_INVALIDARG;
-        }
-        const HRESULT hr=layout.copy(layout.context.get(),true,linear.data(),canonical,subresource,UINT(row_bytes),UINT(slice),nullptr);
-        if (FAILED(hr)) return hr;
-    }
-    return S_OK;
-}
 HRESULT make_texture2d(Device* self, const LegacyTexture2DDesc& desc, const TitleTextureLayout& layout, void* base, void** out,
                        UINT esram_offset = UINT_MAX, const D3D11_SUBRESOURCE_DATA* initial = nullptr) {
     if (!out) return S_FALSE;
@@ -2126,7 +2082,7 @@ HRESULT make_texture2d(Device* self, const LegacyTexture2DDesc& desc, const Titl
         if (reinterpret_cast<std::uintptr_t>(texture->canonical) % layout.alignment ||
             reinterpret_cast<std::uintptr_t>(texture->canonical) > 0xffffffffffull) return DXGI_ERROR_UNSUPPORTED;
         if (initial) {
-            hr=initialize_texture(self,layout,initial,texture->canonical);
+            hr=initialize_texture(self->d3d12,layout,initial,texture->canonical);
             if (FAILED(hr)) return hr;
         }
         hr = acquire_title_gpu_texture(texture->canonical, layout, self->d3d12, texture->gpu);
@@ -2200,7 +2156,7 @@ HRESULT create_texture1d(Device* self,const D3D11_TEXTURE1D_DESC* input,const D3
         texture->canonical=placement ? placement:allocate(layout.bytes,texture->allocation_attributes);
         if(!texture->canonical)return E_OUTOFMEMORY;
         if(!placement)texture->allocation_owner=own_graphics_allocation(texture->canonical,texture->allocation_attributes);
-        if(initial) {hr=initialize_texture(self,layout,initial,texture->canonical);if(FAILED(hr))return hr;}
+        if(initial) {hr=initialize_texture(self->d3d12,layout,initial,texture->canonical);if(FAILED(hr))return hr;}
         hr=acquire_title_gpu_texture(texture->canonical,layout,self->d3d12,texture->gpu);
         if(FAILED(hr))return hr;
         texture->gpu.allocation_owner=texture->allocation_owner;
@@ -2397,7 +2353,7 @@ HRESULT create_texture3d(Device* self, const LegacyTexture3DDesc* input,
         if (reinterpret_cast<std::uintptr_t>(texture->canonical) % layout.alignment ||
             reinterpret_cast<std::uintptr_t>(texture->canonical) > 0xffffffffffull) return unsupported(__LINE__);
         if (initial) {
-            hr=initialize_texture(self,layout,initial,texture->canonical);
+            hr=initialize_texture(self->d3d12,layout,initial,texture->canonical);
             if (FAILED(hr)) return hr;
         }
         texture->descriptor = layout.guest_descriptor;
@@ -3138,16 +3094,7 @@ HRESULT wait_dma_prefix(Device* device,DmaEngine& engine) {
     const bool own=engine.tail==Tail::signal;
     auto* fence=own ? engine.fence.Get():engine.drain.Get();
     const UINT64 value=own ? engine.submitted.load():engine.drained;
-    auto completed=fence->GetCompletedValue();
-    if(completed<value) {
-        Microsoft::WRL::Wrappers::Event event(CreateEventW(nullptr,FALSE,FALSE,nullptr));
-        if(!event.IsValid())return HRESULT_FROM_WIN32(GetLastError());
-        const auto hr=fence->SetEventOnCompletion(value,event.Get());if(FAILED(hr))return hr;
-        if(WaitForSingleObject(event.Get(),5000)!=WAIT_OBJECT_0)return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-        completed=fence->GetCompletedValue();
-    }
-    if(completed==UINT64_MAX)return DXGI_ERROR_DEVICE_REMOVED;
-    return completed>=value ? S_OK:E_FAIL;
+    return engine.completion.wait(fence,value);
 }
 HRESULT dma_submit_locked(Dma* self) {
     OperationTiming timing(frame_timing() ? &dma_ticks:nullptr);
@@ -3643,7 +3590,7 @@ HRESULT transfer_present_image(DxgiObject* self,Texture* source,ID3D12Resource* 
     const auto before=frame_timing() && self->present_memory ? timing_tick():0;
     retire_present_transfer(self,true);
     if(before)self->present_reuse_ticks+=timing_tick()-before;
-    if(ordered)retire_graphics_submissions(self->device,true,graphics_submission_depth-1);
+    if(ordered)retire_graphics_submissions(self->device,true,SubmissionQueue::depth-1);
     const auto desc=output->GetDesc();HRESULT hr=S_OK;
     if(!self->present_fence) hr=self->device->d3d12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&self->present_fence));
     if(SUCCEEDED(hr) && !self->present_allocator) hr=self->device->d3d12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&self->present_allocator));
@@ -3703,8 +3650,7 @@ HRESULT transfer_present_image(DxgiObject* self,Texture* source,ID3D12Resource* 
         // Reserve before submitting. If retention is unavailable the synchronous path owns this read.
         if(prepare_title_gpu_submission(resources,memory)==S_OK) {
             try {
-                auto& marker=self->device->submissions.emplace_back();
-                marker.fence=self->present_fence;marker.value=value;
+                self->device->submissions.track_present(self->present_fence.Get(),value);
             } catch(const std::bad_alloc&) {memory.reset();}
         }
     }
@@ -4960,7 +4906,7 @@ HRESULT clear_view(Context* self,BufferView* view,const FLOAT* color,FLOAT depth
     }
     std::unique_lock submission(self->device->list_execution,std::defer_lock);
     if(!self->deferred)submission.lock();
-    if(!self->deferred)retire_graphics_submissions(self->device,true,graphics_submission_depth-1);
+    if(!self->deferred)retire_graphics_submissions(self->device,true,SubmissionQueue::depth-1);
     if(!self->deferred)reuse_graphics_commands(self);
     OperationTiming timing(frame_timing() && !self->deferred ? &self->device->timing.clear:nullptr);
     if(!self->deferred && self->device->suspended) return DXGI_ERROR_INVALID_CALL;
@@ -5208,7 +5154,7 @@ HRESULT clear_uav(Context* self,BufferView* view,const std::array<UINT,4>* input
         self->recording.push_back(std::move(command));return S_OK;
     }
     std::lock_guard submission(self->device->list_execution);
-    retire_graphics_submissions(self->device,true,graphics_submission_depth-1);
+    retire_graphics_submissions(self->device,true,SubmissionQueue::depth-1);
     reuse_graphics_commands(self);
     auto& gpu=buffer ? static_cast<Buffer*>(view->resource)->gpu : static_cast<Texture*>(view->resource)->gpu;
     // Volumes have a separate public description; validate the common native sample descriptor.
@@ -5955,8 +5901,8 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
     if(!self->deferred)submission.lock();
     // Reference 1401c0de0 retires submitted blocks at their real completion boundary.
     // An open batch retains its allocator/resources; reap between batches or at the queue bound.
-    if(!self->deferred && (!self->draw_batch || !self->draw_batch->draws || self->device->submissions.size()>=64))
-        retire_graphics_submissions(self->device,true,graphics_submission_depth-1);
+    if(!self->deferred && (!self->draw_batch || !self->draw_batch->draws || self->device->submissions.size()>=SubmissionQueue::depth))
+        retire_graphics_submissions(self->device,true,SubmissionQueue::depth-1);
     if(!self->deferred)reuse_graphics_commands(self);
     const bool measure=frame_timing() && !self->deferred;
 
@@ -6698,7 +6644,7 @@ HRESULT execute_compute(Context* self,UINT x,UINT y,UINT z,Buffer* indirect=null
     }
     std::unique_lock submission(self->device->list_execution,std::defer_lock);
     if(!self->deferred)submission.lock();
-    if(!self->deferred)retire_graphics_submissions(self->device,true,graphics_submission_depth-1);
+    if(!self->deferred)retire_graphics_submissions(self->device,true,SubmissionQueue::depth-1);
     if(!self->deferred)reuse_graphics_commands(self);
     OperationTiming timing(frame_timing() && !self->deferred ? &self->device->timing.compute:nullptr);
     if(!self->deferred && self->device->suspended) return DXGI_ERROR_INVALID_CALL;
@@ -7919,9 +7865,21 @@ HRESULT STDMETHODCALLTYPE context_resume(Context* self) {
     return hr;
 }
 HRESULT execute_gpu_event(Context* self,UINT event) {
-    if(!self->deferred && !graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_gpu_event(self,event);},false,GraphicsWait::event);
-    // 11295 180017100: CS_PARTIAL_FLUSH EVENT_WRITE / PFP_SYNC_ME, not CPU sleeps.
-    if(event!=0x407 && event!=0x80000001u) return DXGI_ERROR_UNSUPPORTED;
+    // 11295 180017100 emits a GPU ordering point without a CPU result.
+    if(event!=0x407 && event!=0x80000001u)return DXGI_ERROR_UNSUPPORTED;
+    if(!self->deferred && !graphics_worker(self->device)) {
+        auto* device=self->device;
+        auto* stream=device->published_call_stream.load(std::memory_order_acquire);
+        if(stream && device->legacy && self==device->immediate && !graphics_diagnostics.load()) {
+            // A legacy immediate context lives through stream shutdown. The packet
+            // holds no guest pointer or mutable bindings. Drain the open draw batch
+            // in FIFO order before retiring completed work, just as on the worker.
+            post_queued_graphics(stream,[self] {return submit_global_gpu_barrier(self);},
+                {},false,frame_timing() ? timing_tick():0,0);
+            return S_OK;
+        }
+        return graphics_call(device,[=] {return execute_gpu_event(self,event);},false,GraphicsWait::event);
+    }
     if(self->deferred) {
         auto command=std::make_shared<RecordedCommand>();command->kind=RecordedCommand::gpu_event;command->count=event;
         self->recording.push_back(std::move(command));return S_OK;

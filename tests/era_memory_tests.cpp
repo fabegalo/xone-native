@@ -3,6 +3,7 @@
 #include "../src/era/memory/era_memory.h"
 #include "../src/era/memory/buffer_pool.h"
 #include "../src/graphics/presentation/era_display.h"
+#include "../src/graphics/resources/texture_input.h"
 #include "../src/graphics/shaders/era_shader_translation.h"
 #include <dxgi1_4.h>
 #include <d3dcompiler.h>
@@ -669,6 +670,33 @@ int main(int argc, char** argv) {
         pool.keep(desc.Width,{upload,completion,2});
         pool.forget(device.Get());
         check(!pool.take(desc.Width,device.Get()),"device shutdown purges its allocations");
+    }
+    {
+        using namespace xboxone::era;
+        TitleTextureLayout layout;
+        auto& d=layout.resource_desc;
+        d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        d.Width=4;d.Height=2;d.DepthOrArraySize=2;d.MipLevels=1;
+        d.Format=DXGI_FORMAT_R8_UNORM;d.SampleDesc.Count=1;
+        layout.bytes=16;
+        layout.copy=[](void*,bool into,void* linear,void* tiled,UINT index,UINT row,UINT slice,
+                       const TitleGpuClearState*)->HRESULT {
+            if(!into || index || row!=4 || slice!=8)return E_INVALIDARG;
+            std::memcpy(tiled,linear,16);return S_OK;
+        };
+        for(const auto pitch:{4u,7u})for(const auto padding:{0u,5u}) {
+            std::array<BYTE,48> input{};
+            std::array<BYTE,16> result{};
+            const UINT slice=pitch*2+padding;
+            for(UINT i=0;i<16;++i)input[(i/8)*slice+((i/4)%2)*pitch+i%4]=BYTE(i+1);
+            D3D11_SUBRESOURCE_DATA source{input.data(),pitch,slice};
+            check(graphics::initialize_texture(device.Get(),layout,&source,result.data())==S_OK,
+                  "volume upload supports tightly packed and padded rows and slices");
+            for(UINT i=0;i<16;++i)check(result[i]==i+1,"texture input excludes all padding");
+            source.SysMemSlicePitch=2*pitch-1;
+            check(graphics::initialize_texture(device.Get(),layout,&source,result.data())==E_INVALIDARG,
+                  "texture input refuses overlapping slices");
+        }
     }
     const bool vertex_control=shader_vertex_ids(device.Get(),queue.Get(),allocator.Get(),list.Get(),readback.Get(),upload.Get());
     check(vertex_control,"native and reference vertex-ID controls complete on the real GPU");if(!vertex_control)return 1;

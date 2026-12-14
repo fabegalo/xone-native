@@ -2,6 +2,7 @@
 #pragma once
 
 #include <atomic>
+#include "../synchronization/completion.h"
 #include <d3d12.h>
 #include <wrl/client.h>
 
@@ -12,6 +13,7 @@ struct DmaEngine {
     std::atomic<UINT64> issued{0}, submitted{0};
     Microsoft::WRL::ComPtr<ID3D12Fence> drain; // CPU-side packets wait for earlier queue operations here.
     UINT64 drained = 0;
+    FenceCompletion completion;
     // Only the claimed DMA context mutates this queue. Device ownership
     // transfers the tail with the engine, including a trailing Wait.
     enum class Tail {unknown,signal,drain};

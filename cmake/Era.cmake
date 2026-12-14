@@ -24,6 +24,7 @@ add_library(xboxone_era STATIC
     src/era/session/era_host.cpp
     src/era/session/era_session.cpp
     src/era/storage/era_xbox_storage.cpp
+    src/graphics/commands/submission_queue.cpp
     src/graphics/descriptors/heaps.cpp
     src/graphics/descriptors/tables.cpp
     src/graphics/device/era_d3d11x.cpp
@@ -31,6 +32,7 @@ add_library(xboxone_era STATIC
     src/graphics/pipeline/cache.cpp
     src/graphics/presentation/era_display.cpp
     src/graphics/presentation/present_clock.cpp
+    src/graphics/resources/texture_input.cpp
     src/graphics/shaders/era_shader_translation.cpp
     src/graphics/synchronization/value_writes.cpp
     src/graphics/xg/layout.cpp

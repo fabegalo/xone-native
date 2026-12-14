@@ -18,11 +18,34 @@ A referência para separar registro e execução é [BatchedContext](https://git
 
 ### Medição do FH2
 
-Windows x64 Release, RTX 4070, FH2 1.0.0.64, XG 11295, saída estéreo 48 kHz e decodificação XMA2 verificada nos logs. Usar storage vazio isolado por execução, `--stop-on-missing-imports`, timing 1, A a cada 1.500 ms e evento de direção a partir de 290 s com uma janela de pelo menos 2.500 draws por quadro. Medir apenas janelas completas com essa carga após o início confirmado da direção e até 380 s. O 1% low usa a média dos piores ⌈N/100⌉ intervalos de Present. Os tempos inclusivos se sobrepõem.
+Windows x64 Release, RTX 4070, FH2 1.0.0.64, XG 11295, saída estéreo 48 kHz e decodificação XMA2 verificada nos logs. Usar storage vazio isolado por execução, `--stop-on-missing-imports`, timing 1, A a cada 1.500 ms e evento de direção a partir de 290 s com uma janela de pelo menos 2.500 draws por quadro. Medir apenas janelas completas com essa carga após o início da entrada sintética e até 380 s. O 1% low usa a média dos piores ⌈N/100⌉ intervalos de Present. Os tempos inclusivos se sobrepõem.
 
-No baseline `c412cf3`, o upload integral de um SRV de 62.128.404 bytes custou 188,945 ms aos 187,55 s. A amostra lenta ocorreu antes da direção. Durante a direção, a espera por respostas do worker inclui a fila anterior. Os contadores históricos somam retornos para o backing e para heaps READBACK. O campo `staged_bytes` separa a segunda parcela. Nenhum desses contadores mede a leitura efetiva pela CPU.
+No baseline `c412cf3`, o upload integral de um SRV de 62.128.404 bytes custou 188,945 ms aos 187,55 s. A amostra lenta ocorreu antes da entrada sintética. Durante o recorte, a espera por respostas do worker inclui a fila anterior. Os contadores históricos somam retornos para o backing e para heaps READBACK. O campo `staged_bytes` separa a segunda parcela. Nenhum desses contadores mede a leitura efetiva pela CPU.
 
 [PIX Timing](https://learn.microsoft.com/windows/pix) registrou 1,825 s após a janela do baseline, com 23.124 amostras de CPU no sistema e zero eventos ETW perdidos. A trilha GPU veio vazia. O controle de apresentação passou em 109 verificações. Com [RenderDoc](https://github.com/baldurk/renderdoc) e [Nsight Graphics](https://developer.nvidia.com/nsight-graphics) surgiram divergências de pixels nesse controle e o Nsight expirou ao conectar. Repetir o perfil GPU com a instrumentação desde o lançamento e conferir a imagem sem instrumentação.
+
+### Resultados das sessões supervisionadas
+
+Uma execução por revisão, com o código de `c412cf3` e `512fdd1`. O envio de comandos pelo controle sintético começou aos 294,29 e 293,26 s. Os logs e os scripts de cálculo estão em `.local/structural-20261213` na máquina de teste. Rodar `python stats.py baseline candidate` e `python matched.py baseline candidate` nessa pasta.
+
+| Janelas completas com entrada sintética | Intervalos de Present | FPS | 1% low |
+| --- | ---: | ---: | ---: |
+| Referência até 380 s | 131 | 1,584 | 1,041 |
+| Modular até 380 s | 150 | 1,817 | 1,264 |
+| Referência entre 296 e 337 s, carga filtrada | 17 | 1,655 | 1,331 |
+| Modular entre 296 e 337 s, carga filtrada | 51 | 1,903 | 1,558 |
+
+O filtro exige 5.000 a 5.500 draws e menos de 10 ms de pipeline por quadro. Houve compilação externa durante parte da segunda sessão. A amostragem de processos a cada dois segundos não detectou compilador no recorte filtrado. Não há monitoramento equivalente da referência. As amostras são pequenas, com trajetórias, residência e aquecimento dos caches potencialmente diferentes. O 1% low dos recortes representa só o pior intervalo. O evento confirma a injeção de entrada. A presença de controle efetivo pelo jogador segue sem comprovação. A diferença observada não estabelece causalidade.
+
+No recorte filtrado, produtor e worker passaram de 472 e 418 ms para 404 e 359 ms por quadro. A espera por respostas caiu de 239 para 197 ms. Escritas e barreiras passaram de 61,5 e 60,2 para 47,2 e 37,3 ms, enquanto clears subiram de 28 para 45 ms. O lock de ingresso de texturas custou 3,4 ms na segunda execução. Houve 34 cópias para READBACK por quadro, totalizando 23.916.404 bytes por quadro. A média de imagens ESRAM pendentes variou de 19,65 para 88,16. Duas cargas integrais de 62.128.404 bytes no mesmo endereço custaram 89 e 95 ms antes da direção. A identidade do conteúdo não foi verificada.
+
+Nos mesmos 51 intervalos, foram 5.337 draws e 95,8 submissões de lotes de desenho por quadro. A parcela `fence_wait` foi de 0,11 ms. Ela mede o intervalo entre os marcadores de envio e conclusão no caminho de draw, sem incluir as esperas em outras etapas. As 17.308 cópias de constantes registradas por quadro merecem investigação separada dos uploads integrais. O cache de entradas de buffer teve 3.829 acertos por quadro. Comparar 17,66 MB por quadro custou 1,53 ms. As cópias integrais de buffers passaram de 32,65 para 66,27 por quadro, com o volume caindo de 5,34 para 3,63 MB. A contagem isolada é insuficiente para concluir que houve invalidação excessiva.
+
+Priorizar a relação entre cada espera, a sequência do lote, a fence e o primeiro consumidor CPU. Verificar a geração dos aliases antes de reutilizar cópias. Falta isolar o custo do diagnóstico com timing desligado e medir invalidações e sincronização por draw. A captura PIX ainda não permite separar execução GPU da espera na fila. O primeiro alvo de 5 FPS continua aberto.
+
+Sonic Mania apresentou 4.130 intervalos entre 10 e 80 s, média de 59,00 FPS. A captura de 1920 × 1080 mostra Green Hill, personagens e HUD. Faltam comparação visual com referência, validação manual dos controles, sincronismo audiovisual e velocidade da simulação.
+
+O build da Área de Trabalho passou em oito testes focados, no roundtrip CPU e nos metadados gráficos com XG original. Em sessão visual separada de 375 s, o FH2 recebeu entrada sintética aos 293,95 s. A imagem aos 313,89 s mostra o carro na cidade em tomada cinematográfica. Aos 374,39 s aparece o menu Início sobre a cena. As capturas alteram a sincronização e ficaram fora da comparação. Tratar as médias como taxa de apresentação sob carga. Para medir direção jogável, delimitar o trecho por HUD e resposta à entrada, excluindo transições e menus. A correção dos efeitos e objetos ausentes continua em aberto.
 
 ## 2026-11-07 — AppModel e ponte gráfica: contratos independentes de originais
 

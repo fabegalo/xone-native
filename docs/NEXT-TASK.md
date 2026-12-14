@@ -1,6 +1,6 @@
 # Roadmap de implementação — xone-native
 
-Atualizado em **2026-12-10**: o estado ERA vigente e as decisões pendentes estão em R0; a lista de partida abaixo é a base de 2026-11-10. Base inspecionada: `a5e927385aaf21f912f7d6b5cd2805307c4d68d5` e alterações locais concorrentes de CoreApplication/WinRT, ainda sem certificação por esta revisão. Este documento define a sequência técnica de trabalho; não declara os incrementos abaixo concluídos nem aprova escolhas arquiteturais internas.
+Atualizado em **2026-12-13**. As medições vigentes estão em [STATUS](../STATUS.md#resultados-das-sessões-supervisionadas). A próxima investigação deve ligar as esperas de escrita, barreira e limpeza ao lote pendente e ao primeiro consumidor. As seções de novembro preservam a sequência histórica.
 
 ## Estado técnico de partida
 

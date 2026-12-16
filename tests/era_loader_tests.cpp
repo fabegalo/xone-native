@@ -6945,6 +6945,17 @@ int main(int argc, char** argv) {
                     for(auto& producer:producers)producer.join();
                     check(completed==128 && refs(device)==1 && refs(context)==1,
                         "concurrent first graphics calls publish one worker and preserve device/context ownership");
+                    using WriteValue=void(STDMETHODCALLTYPE*)(void*,void*,UINT);
+                    const auto write=reinterpret_cast<WriteValue>(vt(context)[214]);
+                    static volatile LONG labels[3]{};
+                    for(UINT n=1;n<=64;++n) {
+                        write(context,const_cast<LONG*>(&labels[0]),n);
+                        if(n==32)flush(context);
+                    }
+                    write(context,const_cast<LONG*>(&labels[1]),1);
+                    for(UINT i=0;i<500 && !InterlockedCompareExchange(&labels[1],0,0);++i)Sleep(10);
+                    check(labels[1]==1 && labels[0]==64 && !labels[2],
+                        "legacy label writes retire in FIFO order across Flush without touching adjacent memory");
                 }
                 {
                     struct BufferDesc { D3D11_BUFFER_DESC standard; UINT64 extension; } desc{{72, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0}, 0};

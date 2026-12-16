@@ -8082,7 +8082,22 @@ HRESULT execute_write_value(Context* self,void* destination,UINT value) {
         command->destination=destination;command->count=value;
         self->recording.push_back(std::move(command));return S_OK;
     }
-    if(!graphics_worker(self->device))return graphics_call(self->device,[=] {return execute_write_value(self,destination,value);},false,GraphicsWait::write);
+    if(!graphics_worker(self->device)) {
+        auto* device=self->device;
+        auto* stream=device->published_call_stream.load(std::memory_order_acquire);
+        if(stream && device->legacy && self==device->immediate && !graphics_diagnostics.load()) {
+            // Like command 0x27, capture the label address and scalar, never its
+            // contents. The caller owns the label until GPU publication. Validate
+            // again on the worker and drain prior draws before signaling the fence.
+            try {
+                post_queued_graphics(stream,[self,destination,value] {
+                    return execute_write_value(self,destination,value);
+                },{},false,frame_timing() ? timing_tick():0,0);
+                return S_OK;
+            } catch(const std::bad_alloc&) {} // Preserve the synchronous error path.
+        }
+        return graphics_call(device,[=] {return execute_write_value(self,destination,value);},false,GraphicsWait::write);
+    }
     finish_draw_batch(self);
     std::lock_guard submission(self->device->list_execution);
     if(self->device->suspended) return DXGI_ERROR_INVALID_CALL;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "xboxone_native/era_loader.h"
 #include "../memory/era_memory.h"
+#include "../../graphics/synchronization/dependency_trace.h"
 #include "../memory/buffer_pool.h"
 #include "../audio/era_audio.h"
 #include "../../graphics/presentation/era_display.h"
@@ -285,6 +286,7 @@ struct GpuWindow {
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> ordered_queue;
     Microsoft::WRL::ComPtr<ID3D12Fence> queued_fence;
     UINT64 queued_value=0;
+    UINT64 queued_ns=0;
     bool upload_snapshot=false;
     DWORD active_thread = 0;
     TitleGpuResource tracked_resource;
@@ -1866,13 +1868,14 @@ HRESULT protect_watched(WatchedPage& page,DWORD protection) {
     page.protection=protection;
     return S_OK;
 }
-HRESULT wait_gpu_window(GpuWindow& window,bool wait=true) {
+HRESULT wait_gpu_window(GpuWindow& window,bool wait=true,const char* consumer="resource") {
     if(!window.queued_fence)return S_OK;
     auto completed=window.queued_fence->GetCompletedValue();
     if(completed==UINT64_MAX)return DXGI_ERROR_DEVICE_REMOVED;
     if(completed<window.queued_value) {
         if(!wait)return E_PENDING;
         MemoryTiming fence_time(50);
+        const auto start=window.queued_ns ? dependency_ns():0;
         Microsoft::WRL::Wrappers::Event event(CreateEventW(nullptr,FALSE,FALSE,nullptr));
         if(!event.IsValid())return HRESULT_FROM_WIN32(GetLastError());
         const auto hr=window.queued_fence->SetEventOnCompletion(window.queued_value,event.Get());
@@ -1881,6 +1884,18 @@ HRESULT wait_gpu_window(GpuWindow& window,bool wait=true) {
         completed=window.queued_fence->GetCompletedValue();
         if(completed==UINT64_MAX)return DXGI_ERROR_DEVICE_REMOVED;
         if(completed<window.queued_value)return E_PENDING;
+        if(start) {
+            const auto observed=dependency_ns();
+            if(observed-start>=1000000) {
+                static std::atomic<UINT> reports{};
+                const auto& pin=window.tracked_resource;
+                if(dependency_report(reports,"wait"))std::fprintf(stderr,
+                    "xone-era: dependency wait consumer=%s thread=%lu fence=%p value=%llu resource=%p allocation=%p offset=%zu bytes=%zu sequence=%llu queued_ns=%llu start_ns=%llu observed_ns=%llu\n",
+                    consumer,GetCurrentThreadId(),window.queued_fence.Get(),window.queued_value,window.resource.Get(),
+                    pin.allocation,SIZE_T(pin.canonical_offset),SIZE_T(pin.size),window.pending_cpu ? window.pending_sequence:0,
+                    window.queued_ns,start,observed);
+            }
+        }
     }
     window.queued_fence.Reset();window.ordered_queue.Reset();window.queued_value=0;
     return S_OK;
@@ -1953,7 +1968,7 @@ HRESULT access_watched(WatchedPage& page,bool write,bool wait=true) {
         if(window->queued && (write || !window->read_only)) {window->request_queued();return E_PENDING;}
         // Reference 1401ddfa0/1401de320 preserves clean CPU reads; prior GPU writes still need publication.
         if(!write && window->read_only && !window->pending_cpu && !window->completing)continue;
-        const auto retired=wait_gpu_window(*window,wait);if(FAILED(retired))return retired;
+        const auto retired=wait_gpu_window(*window,wait,write ? "cpu-write":"cpu-read");if(FAILED(retired))return retired;
         if(window->active || window->preparing || window->completing) {
             window->request_batch(3);
             return E_PENDING;
@@ -2658,7 +2673,7 @@ HRESULT try_fill_title_gpu_texture(const TitleDmaFill& first,const TitleDmaFill&
     if(window.segments.size()!=1)return S_FALSE;
     const auto& span=window.segments.front();
     if(!span.view || span.logical || (span.offset&3) || span.length!=bytes)return S_FALSE;
-    const auto waited=wait_gpu_window(window);
+    const auto waited=wait_gpu_window(window,true,"clear");
     if(FAILED(waited))return waited;
     auto* out=reinterpret_cast<UINT*>(static_cast<BYTE*>(span.view.get())+span.offset);
     std::fill_n(out,first.dwords,first.pattern);
@@ -2709,7 +2724,7 @@ static HRESULT claim_gpu_window(TitleGpuResource& buffer, ID3D12GraphicsCommandL
         static std::atomic<UINT> n{0};if(texture && total>=5 && n.fetch_add(1)<40)std::fprintf(stderr,"xone-era: TMPCLAIM start=%.1f wait=%.1f engaged=%.1f physical=%.1f tail=%.1f size=%zu\n",d[0],d[1],d[2],d[3],d[4],size);}} TMPCL{TMPC0,{},0,TMPC0,texture,buffer.size};
     if(window->queued_fence && (!ordered_queue || window->ordered_queue.Get()!=ordered_queue || (texture && !window->tracked))) {
         TMPCL.mark(1);
-        const auto retired=wait_gpu_window(*window);if(FAILED(retired))return retired;
+        const auto retired=wait_gpu_window(*window,true,texture ? "texture-ingress":"buffer-ingress");if(FAILED(retired))return retired;
     }
     TMPCL.mark(2);
     // XMemFree rejects new bindings; an already pinned resource retains ownership until its release.
@@ -3667,6 +3682,7 @@ HRESULT import_gpu_alias(GpuWindow& window,ID3D12CommandQueue* queue) {
     // Both images retain the transport fence, including when their last logical owner is released.
     for(auto* image:{source,&window}) {
         image->queued_fence=copy.fence;image->queued_value=copy.value;image->ordered_queue=copy.queue;
+        image->queued_ns=trace_gpu_dependencies() ? dependency_ns():0;
     }
     hr=queue->Wait(copy.fence.Get(),copy.value);if(FAILED(hr))return hr;
     window.imported_sequence=source->pending_sequence;
@@ -3742,7 +3758,7 @@ HRESULT flush_gpu_window(GpuWindow& window,const char* reason) {
     if(MemoryTiming::enabled())detail=!std::strcmp(reason,"cpu-read") ? 24:!std::strcmp(reason,"cpu-write") ? 26:
         !std::strcmp(reason,"alias") ? 28:!std::strcmp(reason,"clear-state") ? 30:22;
     MemoryTiming operation_timing(18,detail);
-    const auto retired=wait_gpu_window(window);if(FAILED(retired))return retired;
+    const auto retired=wait_gpu_window(window,true,reason);if(FAILED(retired))return retired;
     if(!window.pending_cpu)return S_OK;
     MemoryTiming publication_time(window.texture.context ? 52:54);
     if(window.completing)return E_PENDING;
@@ -3754,6 +3770,13 @@ HRESULT flush_gpu_window(GpuWindow& window,const char* reason) {
         if(SUCCEEDED(hr)) {
             publish_mirror(window,mapped);
             const D3D12_RANGE no_write{0,0};window.readback->Unmap(0,&no_write);
+            if(trace_gpu_dependencies()) {
+                static std::atomic<UINT> reports{};
+                if(dependency_report(reports,"mirror"))std::fprintf(stderr,
+                    "xone-era: dependency mirror reason=%s sequence=%llu resource=%p allocation=%p offset=%zu bytes=%zu published_ns=%llu\n",
+                    reason,window.pending_sequence,window.resource.Get(),window.tracked_resource.allocation,
+                    SIZE_T(window.tracked_resource.canonical_offset),SIZE_T(window.tracked_resource.size),dependency_ns());
+            }
             supersede_older_esram_images(window);window.pending_cpu=false;
             hr=seal_tracked_window(window);
         }
@@ -4241,6 +4264,7 @@ HRESULT publish_title_gpu_submission(const std::shared_ptr<void>& lease,ID3D12Co
         if(backing->device.Get()!=queue_device.Get())return DXGI_ERROR_INVALID_CALL;
     }
     retained->fence=fence;retained->value=value;
+    const auto queued_ns=trace_gpu_dependencies() ? dependency_ns():0;
     for(auto& pin:retained->pins) {
         auto* window=gpu_window(pin,gpu_backing(pin));
         if(!window || !window->active || !window->copied_back)return E_INVALIDARG;
@@ -4252,6 +4276,7 @@ HRESULT publish_title_gpu_submission(const std::shared_ptr<void>& lease,ID3D12Co
             window->resident_clear=window->active_clear;window->resident=true;
         }
         window->queued_fence=fence;window->queued_value=value;window->ordered_queue=queue;
+        window->queued_ns=queued_ns;
         if(window->texture.context || (window->read_only && window->upload_snapshot)) {
             // The submission lease owns transfer copies until completion; idle residency owns only the native image.
             const auto recycle=[&](Microsoft::WRL::ComPtr<ID3D12Resource>& upload) {
@@ -4372,7 +4397,7 @@ static HRESULT map_title_gpu_resource_impl(TitleGpuResource& buffer,void** addre
             if (!window) return E_INVALIDARG;
             const bool current_texture_read=!write && window->tracked && window->read_only && !window->pending_cpu && !window->completing;
             if(!current_texture_read && (window->texture.context || !window->read_only || !window->upload_snapshot)) {
-                const auto retired=wait_gpu_window(*window,wait);if(FAILED(retired))return retired;
+                const auto retired=wait_gpu_window(*window,wait,write ? "map-write":"map-read");if(FAILED(retired))return retired;
             }
             const auto synchronized=cpu_memory_access(static_cast<unsigned char*>(buffer.allocation)+buffer.canonical_offset,buffer.size,write,wait,drain_batch,false);
             TMPR=1;if(FAILED(synchronized))return synchronized;

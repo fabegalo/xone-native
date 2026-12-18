@@ -65,6 +65,7 @@
 #include "../resources/copy_region.h"
 #include "../resources/texture_input.h"
 #include "../synchronization/value_writes.h"
+#include "../synchronization/dependency_trace.h"
 #include "../d3d12/commands.h"
 #include "../pipeline/cache.h"
 #include "../diagnostics/timing.h"
@@ -837,8 +838,21 @@ HRESULT STDMETHODCALLTYPE device_query(Device* self, REFIID riid, void** out) {
 std::atomic<UINT64> graphics_calls{0},graphics_call_ticks{0},graphics_work_ticks{0};
 enum class GraphicsWait {other,present,packet,list,clear,copy,update,map,barrier,event,fence,query,write,count};
 std::array<std::atomic<UINT64>,SIZE_T(GraphicsWait::count)> graphics_wait_ticks{};
+constexpr const char* wait_names[]{"other","present","packet","list","clear","copy","update","map","barrier","event","fence","query","write"};
+struct ResponseTrace {
+    GraphicsWait reason;
+    UINT64 published=0,started=0,finished=0;
+    ~ResponseTrace() {
+        if(!published)return;
+        const auto end=dependency_ns();
+        static std::atomic<UINT> reports{};
+        if(end-published>=1000000 && dependency_report(reports,"response"))
+            std::fprintf(stderr,"xone-era: dependency response consumer=%s thread=%lu published_ns=%llu worker_start_ns=%llu worker_end_ns=%llu observed_ns=%llu\n",
+                wait_names[SIZE_T(reason)],GetCurrentThreadId(),published,started,finished,end);
+    }
+};
 double log_graphics_waits() {
-    constexpr const char* names[]{"other","present","packet","list","clear","copy","update","map","barrier","event","fence","query","write"};
+    constexpr auto& names=wait_names;
     static_assert(std::size(names)==graphics_wait_ticks.size());
     LONGLONG total=0;
     std::fputs("xone-era: timing-stream-wait",stderr);
@@ -880,7 +894,16 @@ template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_
         const bool measure=frame_timing() && !stream->on_worker();
         if(measure)++graphics_calls;
         OperationTiming caller(measure ? &graphics_call_ticks:nullptr);
+        // invoke() releases the worker result before the producer reads these timestamps.
+        // The worker may start before the producer returns from enqueue().
+        ResponseTrace response{reason};
+        const bool trace=trace_gpu_dependencies() && !stream->on_worker();
         auto call=[&]() -> Result {
+            struct WorkerEnd {
+                ResponseTrace* trace;
+                ~WorkerEnd(){if(trace)trace->finished=dependency_ns();}
+            } end{trace ? &response:nullptr};
+            if(trace)response.started=dependency_ns();
             OperationTiming worker(measure ? &graphics_work_ticks:nullptr);
             if(!preserve_batch) {
                 drain_title_gpu_batch();
@@ -888,7 +911,10 @@ template<class F> auto graphics_call(Device* device,F&& operation,bool preserve_
             return std::forward<F>(operation)();
         };
         std::optional<OperationTiming> waiting;
-        return stream->invoke(call,[&]() noexcept {if(measure)waiting.emplace(&graphics_wait_ticks[SIZE_T(reason)]);});
+        return stream->invoke(call,[&]() noexcept {
+            if(measure)waiting.emplace(&graphics_wait_ticks[SIZE_T(reason)]);
+            if(trace)response.published=dependency_ns();
+        });
     } catch(const std::bad_alloc&) {
     } catch(const std::system_error& error) {
         std::fprintf(stderr,"xone-era: graphics worker failed: %s\n",error.what());failure=E_FAIL;

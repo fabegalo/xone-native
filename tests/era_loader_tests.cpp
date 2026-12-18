@@ -6935,6 +6935,16 @@ int main(int argc, char** argv) {
                 using Count = ULONG (STDMETHODCALLTYPE*)(void*);
                 using Flags = UINT (STDMETHODCALLTYPE*)(void*);
                 check(refs(device) == 1 && refs(context) == 1, "legacy inline counts match original initial values");
+                using WriteValue=void(STDMETHODCALLTYPE*)(void*,void*,UINT);
+                const auto write_label=reinterpret_cast<WriteValue>(vt(context)[214]);
+                const auto await_label=[](volatile LONG* address,LONG value) {
+                    const auto deadline=GetTickCount64()+5000;
+                    do {
+                        if(InterlockedCompareExchange(address,0,0)==value)return true;
+                        Sleep(1);
+                    } while(GetTickCount64()<deadline);
+                    return false;
+                };
                 {
                     using Flush=void(STDMETHODCALLTYPE*)(void*);
                     const auto flush=reinterpret_cast<Flush>(vt(context)[111]);
@@ -6945,9 +6955,10 @@ int main(int argc, char** argv) {
                     for(auto& producer:producers)producer.join();
                     check(completed==128 && refs(device)==1 && refs(context)==1,
                         "concurrent first graphics calls publish one worker and preserve device/context ownership");
-                    using WriteValue=void(STDMETHODCALLTYPE*)(void*,void*,UINT);
-                    const auto write=reinterpret_cast<WriteValue>(vt(context)[214]);
+                    const auto write=write_label;
                     static volatile LONG labels[3]{};
+                    write(context,const_cast<LONG*>(&labels[0]),0x1234);
+                    check(await_label(labels,0x1234),"immediate CPU polling observes a label without Flush");
                     for(UINT n=1;n<=64;++n) {
                         write(context,const_cast<LONG*>(&labels[0]),n);
                         if(n==32)flush(context);
@@ -6956,6 +6967,29 @@ int main(int argc, char** argv) {
                     for(UINT i=0;i<500 && !InterlockedCompareExchange(&labels[1],0,0);++i)Sleep(10);
                     check(labels[1]==1 && labels[0]==64 && !labels[2],
                         "legacy label writes retire in FIFO order across Flush without touching adjacent memory");
+                    InterlockedExchange(labels,-1);
+                    write(context,const_cast<LONG*>(labels),0x5678);
+                    write(context,const_cast<LONG*>(labels+1),2);
+                    check(await_label(labels+1,2) && labels[0]==0x5678 && !labels[2],
+                        "late CPU consumer sees only the new publication after label address reuse");
+
+                    const HANDLE section=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,4096,nullptr);
+                    auto* first=section ? static_cast<LONG*>(MapViewOfFile(section,FILE_MAP_WRITE,0,0,0)):nullptr;
+                    auto* alias=section ? static_cast<LONG*>(MapViewOfFile(section,FILE_MAP_WRITE,0,0,0)):nullptr;
+                    check(first && alias && first!=alias,"label fixture has two distinct views of one page");
+                    if(first && alias) {
+                        write(context,first+1,11);
+                        write(context,alias+1,22);
+                        write(context,const_cast<LONG*>(labels+1),3);
+                        const bool published=await_label(labels+1,3);
+                        check(published && first[1]==22 && alias[1]==22 && !first[0] && !alias[2],
+                            "ordered writes through aliases update only the addressed DWORD");
+                        // A timed-out callback may still own either address until process exit.
+                        if(!published)first=alias=nullptr;
+                    }
+                    if(first)UnmapViewOfFile(first);
+                    if(alias)UnmapViewOfFile(alias);
+                    if(section)CloseHandle(section);
                 }
                 {
                     struct BufferDesc { D3D11_BUFFER_DESC standard; UINT64 extension; } desc{{72, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0}, 0};
@@ -8132,8 +8166,12 @@ int main(int argc, char** argv) {
                 }
                 ++refs(context);
                 check(reinterpret_cast<Count>(vt(context)[2])(context) == 1, "legacy inline count honoured");
+                static LONG shutdown_labels[64]{};
+                for(UINT i=0;i<64;++i)write_label(context,shutdown_labels+i,i+1);
                 check(reinterpret_cast<Count>(vt(device)[2])(device) == 0, "legacy public device count reaches zero while context lives");
                 check(reinterpret_cast<Count>(vt(context)[2])(context) == 0, "legacy queue retired and objects released");
+                check(await_label(shutdown_labels+63,64),"final label survives immediate release of context and device");
+                for(LONG i=0;i<64;++i)check(shutdown_labels[i]==i+1,"shutdown preserves each queued publication");
             }
         }
         check(FAILED(bind_d3d11x_abi(L"xone-absent-graphics-version.dll")) &&

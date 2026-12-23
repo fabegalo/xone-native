@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "xboxone_native/bootstrap.h"
+#include "xboxone_native/inventory.h"
 
 #include <charconv>
 #include <filesystem>
@@ -17,6 +18,57 @@ std::string escape(std::string_view s) {
         else out += static_cast<char>(c);
     }
     return out;
+}
+
+// Bind a trusted external profile to one private NTFS export. Never search the
+// host for missing modules or read a profile from inside the volume.
+bool bind_volume(xboxone::systemos::Profile& profile, const std::filesystem::path& source,
+                 const std::filesystem::path& root, std::string& error) {
+    namespace fs = std::filesystem;
+    xboxone::inspection::Report info;
+    if (!xboxone::inspection::inspect(source, info, error)) return false;
+    if (info.kind != xboxone::inspection::Kind::xvd || info.xvd.content_type != 2 ||
+        info.xvd.format_version != 3 || !(info.xvd.volume_flags & 2)) {
+        error = "readable SystemOS v3 XVD required";
+        return false;
+    }
+    std::string hash;
+    if (!xboxone::inventory::fingerprint(source, hash, error, 8ULL << 30)) return false;
+    if (hash != profile.source_sha256) {
+        error = "profile source digest differs from XVD";
+        return false;
+    }
+    std::error_code ec;
+    const auto base = fs::canonical(root, ec);
+    if (ec || !fs::is_directory(base, ec)) {
+        error = "missing NTFS export";
+        return false;
+    }
+    for (auto& art : profile.artifacts) {
+        const auto& path = art.path;
+        if (path.empty() || path.has_root_path() || path.generic_u8string().find_first_of(u8":\\") != std::u8string::npos) {
+            error = "volume paths must be relative";
+            return false;
+        }
+        auto candidate = base;
+        for (const auto& part : path) {
+            if (part.empty() || part == ".." || part == ".") {
+                error = "invalid volume path component";
+                return false;
+            }
+            candidate /= part;
+            if (fs::canonical(candidate, ec) != candidate || ec) {
+                error = "missing or redirected volume artifact";
+                return false;
+            }
+        }
+        if (!fs::is_regular_file(candidate, ec) || ec) {
+            error = "volume artifact must be a regular file";
+            return false;
+        }
+        art.path = candidate;
+    }
+    return true;
 }
 
 void print(const xboxone::systemos::Report& r) {
@@ -134,6 +186,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::filesystem::path(argv[1]) == "--help") {
         std::cout << "SystemOS bootstrap (no renderer)\n"
                      "  xboxone-systemos prepare <manifest>\n"
+                     "  xboxone-systemos prepare-volume|run-volume <external-profile> <xvd> <ntfs-export>\n"
                      "  xboxone-systemos run <manifest> [timeout-ms: 1..60000, default 5000]\n"
                      "Win32 console or audited packaged desktop contract; no Xbox activation.\n"
                      "desktop_gui_audit <evidence> prepares GUI profiles without authorizing host execution.\n"
@@ -141,9 +194,11 @@ int main(int argc, char** argv) {
                      "AppModel run never registers packages. Its timeout bounds observation after synchronous COM activation.\n";
         return 0;
     }
-    if (argc < 3 || argc > 4) { std::cerr << "invalid arguments; use --help\n"; return 2; }
+    if (argc < 3 || argc > 5) { std::cerr << "invalid arguments; use --help\n"; return 2; }
     const auto command = std::filesystem::path(argv[1]).string();
-    if ((command != "prepare" && command != "run") || (command == "prepare" && argc != 3)) {
+    const bool volume = command == "prepare-volume" || command == "run-volume";
+    if (volume ? argc != 5 : ((command != "prepare" && command != "run") ||
+                              (command == "prepare" ? argc != 3 : argc > 4))) {
         std::cerr << "invalid command; use --help\n";
         return 2;
     }
@@ -162,9 +217,13 @@ int main(int argc, char** argv) {
         std::cerr << "invalid manifest: " << error << '\n';
         return 2;
     }
+    if (volume && !bind_volume(profile, argv[3], argv[4], error)) {
+        std::cerr << "invalid volume binding: " << error << '\n';
+        return 2;
+    }
     xboxone::systemos::Session session;
     bool ok = session.prepare(profile);
-    if (ok && command == "run") ok = session.run(timeout);
+    if (ok && (command == "run" || command == "run-volume")) ok = session.run(timeout);
     print(session.report());
     return ok ? 0 : 1;
 }

@@ -2,6 +2,34 @@
 
 Estágio máximo demonstrado em **2026-12-04**: código original Alpha 8422 executado no Windows AMD64; launcher e factory original alcançados, ativação da instância bloqueada no estabelecimento de RPC. **Nenhuma dashboard inicializada; zero frames autênticos.** Retail permanece separado e inacessível pelo caminho XVD examinado.
 
+## 2026-12-16 — Provedor de disco do extrator
+
+O extrator externo agora separa a abertura do disco da leitura de partições e NTFS por `ISystemOsDiskProvider`. O único provedor compilado, `libxboxone-plaintext`, atende XVD SystemOS fixo ou dinâmico legível. Ele mantém o original aberto para leitura, valida a imagem de trabalho e entrega um fluxo lógico durante a chamada. A interface é interna ao projeto. Não há compatibilidade binária demonstrada com o console.
+
+`XvdTool.Streaming.exe systemos-provider <arquivo.xvd>` informa identidade, geometria e elegibilidade sem montar o volume. O código de saída 0 indica consulta bem-sucedida. Um provedor ausente aparece como `null`. O fluxo `tools/systemos_volume.py` confere a resposta com o inspetor nativo quando recebe `--extractor`. Os oito membros selecionados nas três OSUs permaneceram sem provedor. A exportação conjunta de múltiplos volumes também segue pendente. Os testes do extrator e de integração usam o binário reconstruído com `tools/xvdtool-streaming/build.ps1 -BuildTests`.
+
+## 2026-12-16 — Integração de volume e bootstrap
+
+O mantenedor aprovou a abordagem híbrida para preservar a interface original e reutilizar os serviços do host pelo bootstrap existente. A primeira integração conecta o leitor físico, a ferramenta externa de NTFS e a sessão nativa. O extrator GPL continua em processo separado. A preparação de pacotes usa o AppModel existente. A ativação dos serviços Xbox e a composição da interface retail continuam pendentes.
+
+`python -B tools/systemos_volume.py --osu build-osu/OSU1 --inspector build-checked/xone-native.exe` verifica o conjunto de inicialização de uma única revisão no catálogo. Os quatro volumes selecionados da OSU1 e os dois de cada OSU legada pararam em `encrypted_systemos_storage`. A identidade compartilhada das imagens de sistema das OSUs 2 e 3 não certifica os arquivos de atualização inteiros. Nenhum NTFS retail foi exportado.
+
+Para um XVD SystemOS legível, use `--system-xvd` em lugar de `--osu` e informe `--extractor`, `--bootstrap` e `--profile` externos e confiáveis. O perfil usa o formato do bootstrap, com SHA-256 do volume inteiro e caminhos relativos à raiz da partição. `prepare-volume` valida o perfil e os artefatos exportados. Somente `--run` solicita `run-volume` com o limite padrão do bootstrap. A exportação NTFS temporária é removida após a tentativa. O diretório exportado e o perfil devem ser locais, confiáveis e estáveis durante o uso. A assinatura do editor não é autenticada pelo hash.
+
+Com os binários de teste Release e o extrator externo compilado com BuildTests, execute `python -B tests/systemos_volume_tests.py build-checked <diretório-bin-externo>` ou configure `XONE_XVD_TEST_BIN` no CMake. Os XVDs próprios fixo, fixo com hashes e dinâmico encerraram o componente AMD64 com código 0. O teste preparou o pacote AppModel no NTFS dinâmico sem registro ou ativação e recusou cinco entradas inválidas. Não houve boot nem frames da dashboard retail.
+
+## 2026-12-16 — Leitura física dos metadados XVD
+
+O comando `xone-native verify-xvd-metadata <arquivo>` lê o XVD em modo somente leitura. Para o formato dinâmico v3 observado nas OSUs, confere as páginas da árvore SHA-256 contra a raiz declarada no cabeçalho e os dados armazenados até o final da tabela de alocação. O JSON contém os endereços físicos em bytes e as contagens de páginas verificadas. O resultado não autentica o editor, não verifica o disco virtual inteiro e não decifra as entradas da tabela.
+
+Os 62 membros das três OSUs passaram em Release no Windows x64. Os endereços físicos e tamanhos das árvores coincidiram com a leitura dos cabeçalhos por `tools/InspectXvdHeader.java` no Ghidra 12.2. As contagens de 59.611 páginas da árvore e 20.572 de metadados incluem as cópias idênticas. Os testes sintéticos recusaram alterações na raiz, na árvore e nos metadados, além de truncamento e layouts incompatíveis. O acesso aos arquivos do SystemOS retail continua bloqueado.
+
+## 2026-12-16 — Provedor local de diagnóstico criptográfico
+
+O mantenedor autorizou um provedor modular junto às ferramentas de inspeção. O módulo Python usa AES-XTS da biblioteca opcional `cryptography` em espaço de usuário. Ele verifica uma unidade por volume com chave efetiva, posição, tamanho, tweak e SHA-256 do texto claro fornecidos por uma fonte confiável. O vínculo usa o SHA-256 integral do XVD. O provedor não deriva chaves, não interpreta licenças e não presume o mapeamento dos setores retail. Não instala drivers nem altera o bootstrap.
+
+`python -B tools/xvd_crypto.py build-osu --inspector build-checked/xone-native.exe` lê os volumes extraídos e confere os membros com o catálogo do projeto. Saída 0 indica sondagens concluídas, 1 indica vínculos ausentes e 2 indica erro. A opção `--bindings-stdin` aceita dados autorizados pelo canal privado descrito em `--help`. Nenhuma chave ou dado em claro é incluído no relatório. Os 62 membros de OSU1/2/3 conferiram com o catálogo e ficaram sem vínculo disponível. A prova criptográfica passou em dados sintéticos de 512 e 4096 bytes. Nenhum setor retail decifrado, volume montado ou frame original apresentado.
+
 ## 2026-12-04 — execução original Alpha 8422 e primeira dependência RPC
 
 **Decisões validadas pelo mantenedor nesta tarefa:** ampliar o bootstrap existente com provedores Windows explícitos para os imports auditados do launcher e executá-lo por até 10 s; depois testar privadamente a factory da DLL original por até 10 s, sem registro/deployment. Alternativas comparadas: dependências originais adicionais, indisponíveis, e ativação WinRT do host, sem classe Xbox registrada. O experimento privado não implementa outro runtime nem um backend de shell de produção.

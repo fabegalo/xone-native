@@ -3,7 +3,10 @@
 @@ -8 +8 @@
 -    static void Main(string[] args)
 +    static int Main(string[] args)
-@@ -41 +41,2 @@
+@@ -9,0 +10,2 @@
++        if (args.Length == 2 && args[0] == "systemos-provider")
++            return SystemOsExtractor.ProviderInfo(args[1]);
+@@ -41 +43,2 @@
 -        app.Run(args);
 +        var result = app.Run(args);
 +        return result < 0 ? 1 : result;

@@ -105,6 +105,14 @@ if(XBOXONE_NATIVE_BUILD_TESTS)
                  $<TARGET_FILE:bootstrap_component_fail>)
         set_tests_properties(bootstrap_native_execution PROPERTIES TIMEOUT 20)
         if(Python3_Interpreter_FOUND)
+            set(XONE_XVD_TEST_BIN "" CACHE PATH "Optional external XVD extractor and owned fixture directory")
+            if(XONE_XVD_TEST_BIN)
+                add_test(NAME systemos_volume_integration
+                    COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/systemos_volume_tests.py"
+                            $<TARGET_FILE_DIR:xboxone-systemos> "${XONE_XVD_TEST_BIN}")
+                set_tests_properties(systemos_volume_integration PROPERTIES TIMEOUT 180
+                    LABELS "windows;synthetic;no-deployment")
+            endif()
             add_test(NAME bootstrap_cli_regressions
                 COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/bootstrap_cli_tests.py"
                         $<TARGET_FILE:xboxone-systemos> $<TARGET_FILE:bootstrap_component_ok>

@@ -147,6 +147,32 @@ int main() {
           report.xvd.package_version_raw == 0x800a000065f425afULL, "XVD provenance metadata");
     check(xboxone::inspection::inspect_xvd_prefix(x, 0x100000000ULL, report, err) &&
           report.file_size == 0x100000000ULL, "in-memory prefix preserves caller-declared 64-bit size");
+    {
+        // Independent SHA-256 vectors for a zero page and its 20-byte leaf entry.
+        std::vector<std::uint8_t> volume(5 * 4096);
+        std::copy_n(x.begin(), 0x300, volume.begin());
+        put32(volume, 0x280, 1);
+        put64(volume, 0x218, 4096);
+        put32(volume, 0x294, 4);
+        const std::uint8_t leaf[] = {0xad, 0x7f, 0xac, 0xb2, 0x58, 0x6f, 0xc6, 0xe9, 0x66, 0xc0, 0x04, 0xd7, 0xd1, 0xd1, 0x6b, 0x02, 0x4f, 0x58, 0x05, 0xff};
+        const std::uint8_t root[] = {0x7b, 0xee, 0x8b, 0xce, 0xb7, 0x8e, 0xc7, 0x81, 0xfe, 0x88, 0x68, 0x63, 0xc9, 0x65, 0xc6, 0x36, 0x2d, 0x45, 0x0c, 0xe5, 0x1a, 0x12, 0x96, 0xdf, 0xcb, 0x7e, 0x69, 0x63, 0xb8, 0x6b, 0x26, 0x03};
+        std::copy_n(leaf, sizeof leaf, volume.begin() + 0x3000);
+        std::copy_n(root, sizeof root, volume.begin() + 0x240);
+        const auto file = dir / "metadata.xvd";
+        xboxone::inspection::XvdMetadata layout;
+        const auto verify = [&] {
+            return write_file(file, volume) && xboxone::inspection::verify_xvd_metadata(file, layout, err);
+        };
+        check(verify() && layout.sector_bytes == 512 && layout.tree_pages == 1 &&
+              layout.data_offset == volume.size(), "stored XVD metadata verifies");
+        for (auto offset : {0x240, 0x3000, 0x4000, 0x294, 0x470, 0x288}) {
+            volume[offset] ^= 1;
+            check(!verify() && !layout.data_offset, "reject altered tree, metadata or invalid layout");
+            volume[offset] ^= 1;
+        }
+        volume.pop_back();
+        check(!verify(), "reject truncated metadata");
+    }
     check(!xboxone::inspection::inspect_xvd_prefix(x, 100, report, err), "reject inconsistent archive size");
     check(!xboxone::inspection::inspect_xvd_prefix(std::span(x).first(0x400), 0x1000, report, err), "reject short archive prefix");
     {

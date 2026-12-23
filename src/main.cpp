@@ -92,6 +92,7 @@ void help() {
 #endif
               << "       xone-native inventory <directory> [--json]\n"
               << "           [--max-file-bytes N] [--max-total-bytes N]\n"
+              << "       xone-native verify-xvd-metadata <file> (JSON, no mount or decryption)\n"
               << "       xone-native inspect-xvd-header <declared-file-size> [--json]\n"
               << "           (archive adapter: reads exactly 0xE00 binary bytes from stdin)\n"
               << "Inventory: .exe/.dll/.sys/.xvd; SHA-256, imports, local candidates.\n"
@@ -192,6 +193,22 @@ int run(int argc, const auto* const* argv) {
     if (argc == 1 || (argc == 2 && argument_is(argv[1], "dashboard"))) return xboxone::dashboard::run_host();
     if (argc == 2 && (argument_is(argv[1], "--help") || argument_is(argv[1], "-h"))) {
         help(); return 0;
+    }
+    if (argc == 3 && argument_is(argv[1], "verify-xvd-metadata")) {
+        xboxone::inspection::XvdMetadata layout;
+        std::string error;
+        if (!xboxone::inspection::verify_xvd_metadata(argv[2], layout, error)) {
+            std::cerr << error << '\n';
+            return 2;
+        }
+        std::cout << "{\"tree_pages\":" << layout.tree_pages
+                  << ",\"metadata_pages\":" << layout.metadata_pages
+                  << ",\"sector_bytes\":" << layout.sector_bytes
+                  << ",\"user_offset\":" << layout.user_offset
+                  << ",\"allocation_offset\":" << layout.allocation_offset
+                  << ",\"data_offset\":" << layout.data_offset
+                  << ",\"signature_verified\":false,\"decrypted\":false}\n";
+        return 0;
     }
     if ((argc == 3 || argc == 4) && argument_is(argv[1], "inspect-xvd-header")) {
         std::uint64_t declared_size = 0;

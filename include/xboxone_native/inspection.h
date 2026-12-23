@@ -91,6 +91,19 @@ struct Report {
 // false means error contains a specific reason; report is not trustworthy then.
 bool inspect(const std::filesystem::path& path, Report& report, std::string& error);
 
+// Physical metadata only. Equality with an untrusted header root does not
+// authenticate the publisher or establish access to the virtual filesystem.
+struct XvdMetadata {
+    std::uint64_t tree_pages = 0;
+    std::uint64_t metadata_pages = 0;
+    std::uint64_t user_offset = 0;
+    std::uint64_t allocation_offset = 0;
+    std::uint64_t data_offset = 0;
+    std::uint32_t sector_bytes = 0;
+};
+
+bool verify_xvd_metadata(const std::filesystem::path&, XvdMetadata&, std::string& error);
+
 // Local chunk-index format: repeated little-endian 64-bit file key + 32-bit
 // chunk ID. Reserved IDs >= 0x3fffffff are excluded. Not content authentication.
 bool inspect_chunk_catalog(const std::filesystem::path& path, std::vector<std::uint32_t>& chunks,

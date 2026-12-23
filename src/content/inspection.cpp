@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "xboxone_native/inspection.h"
+#include "sha256.h"
 #include "../platform/file_path.h"
 
 #include <algorithm>
@@ -552,6 +553,98 @@ bool inspect_xvd_prefix(std::span<const std::uint8_t> prefix, std::uint64_t decl
     report.xvd.block_size = u32(header + 0x98);
     report.xvd.package_version_raw = u64(header + 0x1bc);
     report.xvd.required_system_version = u64(header + 0x294);
+    return true;
+}
+
+bool verify_xvd_metadata(const std::filesystem::path& path, XvdMetadata& result, std::string& error) {
+    result = {};
+    error.clear();
+    constexpr std::size_t page = 4096, entry = 24, fanout = page / entry;
+    Reader file(path);
+    std::array<std::uint8_t, 3 * page> header{};
+    if (!file.valid() || !file.read(0, header)) {
+        error = "cannot read full XVD header";
+        return false;
+    }
+    Report probe;
+    if (!inspect_xvd_prefix(header, file.size(), probe, error)) return false;
+    const auto& xvd = probe.xvd;
+    const auto user = u32(header.data() + 0x28c);
+    const auto allocation = u32(header.data() + 0x294);
+    // Only the dynamic, integrity-enabled layout observed in the OSU cohort.
+    // Embedded volumes, XVC metadata, mutable pages and other layouts require
+    // separate validation. Bound virtual sizes before calculating page counts.
+    if (xvd.format_version != 3 || u32(header.data() + 0x280) != 1 ||
+        (xvd.volume_flags != 1 && xvd.volume_flags != 9) || xvd.block_size != fanout * page ||
+        u32(header.data() + 0x288) || u32(header.data() + 0x290) || header[0x470] ||
+        !xvd.declared_drive_size || xvd.declared_drive_size > (4ULL << 30) ||
+        xvd.declared_drive_size % page || user % page || user > (64U << 20) ||
+        !allocation || allocation % 4 || allocation > (64U << 10)) {
+        error = "unsupported dynamic XVD layout";
+        return false;
+    }
+    const auto covered = xvd.declared_drive_size + user + allocation;
+    if ((covered + xvd.block_size - 1) / xvd.block_size != allocation / 4) {
+        error = "inconsistent dynamic XVD table length";
+        return false;
+    }
+    XvdMetadata layout;
+    layout.sector_bytes = (xvd.volume_flags & 8) ? 512 : 4096;
+    layout.metadata_pages = (user + allocation + page - 1) / page;
+    std::vector<std::size_t> levels;
+    auto pages = xvd.declared_drive_size / page + layout.metadata_pages;
+    do {
+        pages = (pages + fanout - 1) / fanout;
+        levels.push_back(static_cast<std::size_t>(pages));
+        layout.tree_pages += pages;
+    } while (pages > 1);
+    layout.user_offset = header.size() + layout.tree_pages * page;
+    layout.allocation_offset = layout.user_offset + user;
+    layout.data_offset = layout.user_offset + layout.metadata_pages * page;
+    if (layout.data_offset > file.size() || file.size() % page) {
+        error = "truncated or misaligned XVD metadata";
+        return false;
+    }
+
+    // Read root to leaves, retaining only the parent hashes needed for the
+    // current level. Data hashes in this encrypted layout occupy 20 bytes.
+    std::vector<std::uint8_t> parent;
+    const auto matches = [&](std::span<const std::uint8_t> bytes, std::size_t index) {
+        const auto offset = (index / fanout) * page + (index % fanout) * entry;
+        const auto length = parent.empty() ? 32u : 20u;
+        if (!parent.empty() && offset + length > parent.size()) return false;
+        const auto* expected = parent.empty() ? header.data() + 0x240 : parent.data() + offset;
+        detail::Sha256 hash;
+        hash.update(bytes);
+        const auto actual = hash.finish();
+        constexpr char hex[] = "0123456789abcdef";
+        for (unsigned i = 0; i < length; ++i) {
+            if (actual[2*i] != hex[expected[i] >> 4] || actual[2*i+1] != hex[expected[i] & 15])
+                return false;
+        }
+        return true;
+    };
+    std::uint64_t cursor = header.size();
+    for (auto level = levels.rbegin(); level != levels.rend(); ++level) {
+        std::vector<std::uint8_t> current(*level * page);
+        if (!file.read(cursor, current)) { error = "XVD tree read failed"; return false; }
+        for (std::size_t i = 0; i < *level; ++i) {
+            if (!matches(std::span(current).subspan(i * page, page), i)) {
+                error = "XVD tree mismatch at byte " + std::to_string(cursor + i * page);
+                return false;
+            }
+        }
+        cursor += current.size();
+        parent.swap(current);
+    }
+    std::array<std::uint8_t, page> data{};
+    for (std::size_t i = 0; i < layout.metadata_pages; ++i, cursor += page) {
+        if (!file.read(cursor, data) || !matches(data, i)) {
+            error = "XVD stored metadata mismatch at byte " + std::to_string(cursor);
+            return false;
+        }
+    }
+    result = layout;
     return true;
 }
 

@@ -14,7 +14,7 @@ internal static class OwnedXvdFixture
 {
     public static int Main(string[] args)
     {
-        if (args.Length != 1) return 2;
+        if (args.Length is < 1 or > 3) return 2;
         Directory.CreateDirectory(args[0]);
         const int size = 32 * 1024 * 1024;
         using var disk = new MemoryStream(new byte[size], writable: true);
@@ -27,6 +27,24 @@ internal static class OwnedXvdFixture
                    partition.FirstSector, partition.SectorCount, new NtfsFormatOptions()))
         {
             fs.CreateDirectory("shell");
+            if (args.Length >= 2)
+            {
+                using var component = File.OpenRead(args[1]);
+                if (component.Length is <= 0 or > 1048576) throw new IOException("Invalid fixture size.");
+                using var destination = fs.OpenFile("shell\\component.exe", FileMode.CreateNew, FileAccess.Write);
+                component.CopyTo(destination);
+            }
+            if (args.Length == 3)
+            {
+                fs.CreateDirectory("app");
+                foreach (var name in new[] { "owned.exe", "AppxManifest.xml", "logo.png", "square150.png", "square44.png" })
+                {
+                    using var source = File.OpenRead(Path.Combine(args[2], name));
+                    if (source.Length is <= 0 or > 1048576) throw new IOException("Invalid AppModel fixture.");
+                    using var target = fs.OpenFile("app\\" + name, FileMode.CreateNew, FileAccess.Write);
+                    source.CopyTo(target);
+                }
+            }
             using var file = fs.OpenFile("shell\\owned.txt", FileMode.Create, FileAccess.Write);
             file.Write(Encoding.UTF8.GetBytes("Owned fixture payload; not Xbox software.\n"));
         }

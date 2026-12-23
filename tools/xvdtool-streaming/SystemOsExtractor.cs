@@ -11,6 +11,54 @@ using LibXboxOne;
 
 namespace XvdTool.Streaming;
 
+// Application-level contract, not a driver ABI. Providers own the lifetime of
+// the virtual disk and must keep the source read-only throughout the callback.
+internal interface ISystemOsDiskProvider
+{
+    string Id { get; }
+    bool Supports(XvdHeader header);
+    void Read(FileStream original, XvdHeader header, string stage, Action<Stream> consume);
+}
+
+internal sealed class PlainSystemOsDiskProvider : ISystemOsDiskProvider
+{
+    public string Id => "libxboxone-plaintext";
+
+    public bool Supports(XvdHeader header) =>
+        (uint)header.ContentType == 2 && header.VolumeFlags.HasFlag(XvdVolumeFlags.EncryptionDisabled)
+        && (header.Type == XvdType.Fixed || header.Type == XvdType.Dynamic);
+
+    public void Read(FileStream original, XvdHeader header, string stage, Action<Stream> consume)
+    {
+        if (!Supports(header) || original.CanWrite)
+            throw new InvalidDataException("Readable SystemOS input required.");
+        // Upstream XvdFile requests read/write access. It only sees this private copy.
+        var copy = Path.Combine(stage, "input.xvd");
+        original.Position = 0;
+        using (var target = File.Open(copy, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            original.CopyTo(target);
+        using (var xvd = new XvdFile(copy))
+        {
+            if (!xvd.Load() || !xvd.HashTreeValid || !xvd.DataHashTreeValid || !xvd.XvcDataHashValid)
+                throw new InvalidDataException("XVD metadata/integrity validation failed.");
+            if (header.Type == XvdType.Dynamic)
+            {
+                var blocks = XvdMath.BytesToBlocks(header.DriveSize);
+                if (header.DynamicHeaderLength < blocks * sizeof(uint))
+                    throw new InvalidDataException("Truncated SystemOS BAT.");
+                for (ulong block = 0; block < blocks; block++)
+                {
+                    var page = xvd.ReadBat(block);
+                    if (page != XvdFile.INVALID_SECTOR && page % XvdFile.PAGES_PER_BLOCK != 0)
+                        throw new InvalidDataException("Invalid SystemOS BAT entry alignment.");
+                }
+            }
+            using var disk = new XvdFilesystemStream(xvd);
+            consume(disk);
+        }
+    }
+}
+
 internal static class SystemOsExtractor
 {
     private static void NoLinks(string path)
@@ -34,6 +82,38 @@ internal static class SystemOsExtractor
             || ((uint)header.VolumeFlags & ~0x1fu) != 0)
             throw new InvalidDataException("Unsupported XVD version, flags or disk size.");
         return header;
+    }
+
+    // Only compiled-in readers are eligible. Never load provider code from an image.
+    private static readonly ISystemOsDiskProvider[] Providers = { new PlainSystemOsDiskProvider() };
+
+    private static ISystemOsDiskProvider? SelectProvider(XvdHeader header) =>
+        Providers.SingleOrDefault(provider => provider.Supports(header));
+
+    public static int ProviderInfo(string path)
+    {
+        try
+        {
+            NoLinks(path);
+            using var source = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var header = ReadHeader(source);
+            var provider = SelectProvider(header);
+            source.Position = 0;
+            var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(source)).ToLowerInvariant();
+            Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new
+            {
+                schema = 1, sha256 = digest, content_type = (uint)header.ContentType,
+                encrypted = !header.VolumeFlags.HasFlag(XvdVolumeFlags.EncryptionDisabled),
+                provider = provider?.Id, sector_bytes = (int)header.SectorSize,
+                logical_bytes = header.DriveSize, disk_opened = false
+            }));
+            return 0;
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
+        {
+            Console.Error.WriteLine("Cannot inspect XVD provider: " + e.Message);
+            return 2;
+        }
     }
 
     public static bool Handles(string path)
@@ -81,13 +161,14 @@ internal static class SystemOsExtractor
         using var original = File.Open(source, FileMode.Open, FileAccess.Read, FileShare.Read);
         var header = ReadHeader(original);
         if ((uint)header.ContentType != 2) throw new InvalidDataException("SystemOS XVD required.");
-        if (!header.VolumeFlags.HasFlag(XvdVolumeFlags.EncryptionDisabled))
+        var provider = SelectProvider(header);
+        if (provider == null)
         {
-            Console.Error.WriteLine("SystemOS payload is encrypted; no readable disk/BAT is available. No key loading or output attempted.");
+            if (header.VolumeFlags.HasFlag(XvdVolumeFlags.EncryptionDisabled))
+                throw new InvalidDataException("Unsupported SystemOS disk type.");
+            Console.Error.WriteLine("SystemOS payload is encrypted; no authorized disk provider is available.");
             return 3;
         }
-        if (header.Type != XvdType.Fixed && header.Type != XvdType.Dynamic)
-            throw new InvalidDataException("Unsupported XVD disk type.");
         var parent = Path.GetDirectoryName(output) ?? throw new IOException("Output parent required.");
         Directory.CreateDirectory(parent);
         var stage = Path.Combine(parent, ".systemos-extract-" + Guid.NewGuid().ToString("N"));
@@ -98,28 +179,13 @@ internal static class SystemOsExtractor
         var count = 0;
         try
         {
-            // Upstream XvdFile requests read/write access. It only sees this private copy.
-            var copy = Path.Combine(stage, "input.xvd");
-            original.Position = 0;
-            using (var target = File.Open(copy, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                original.CopyTo(target);
-            using (var xvd = new XvdFile(copy))
+            var consumed = false;
+            provider.Read(original, header, stage, disk =>
             {
-                if (!xvd.Load() || !xvd.HashTreeValid || !xvd.DataHashTreeValid || !xvd.XvcDataHashValid)
-                    throw new InvalidDataException("XVD metadata/integrity validation failed.");
-                if (header.Type == XvdType.Dynamic)
-                {
-                    var blocks = XvdMath.BytesToBlocks(header.DriveSize);
-                    if (header.DynamicHeaderLength < blocks * sizeof(uint))
-                        throw new InvalidDataException("Truncated SystemOS BAT.");
-                    for (ulong block = 0; block < blocks; block++)
-                    {
-                        var page = xvd.ReadBat(block);
-                        if (page != XvdFile.INVALID_SECTOR && page % XvdFile.PAGES_PER_BLOCK != 0)
-                            throw new InvalidDataException("Invalid SystemOS BAT entry alignment.");
-                    }
-                }
-                using var disk = new XvdFilesystemStream(xvd);
+                if (consumed || !disk.CanRead || !disk.CanSeek || disk.Length != (long)header.DriveSize)
+                    throw new InvalidDataException("Invalid logical SystemOS disk.");
+                consumed = true;
+                disk.Position = 0;
                 var geometry = Geometry.FromCapacity(disk.Length, (int)header.SectorSize);
                 PartitionTable table;
                 try
@@ -152,7 +218,8 @@ internal static class SystemOsExtractor
                         count++;
                     }
                 }
-            }
+            });
+            if (!consumed) throw new InvalidDataException("Disk provider returned no volume.");
             Directory.Move(fileRoot, output);
             Console.WriteLine($"Extracted SystemOS files={count}; bytes={bytes}; source_read_only=true");
             return 0;

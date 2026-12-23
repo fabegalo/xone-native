@@ -23,6 +23,17 @@ expected = b'Owned fixture payload; not Xbox software.\n'
 results = []
 
 
+def provider_info(source):
+    response = subprocess.run([tool, 'systemos-provider', source], capture_output=True,
+                              timeout=30, check=True)
+    info = json.loads(response.stdout)
+    assert info['schema'] == 1 and info['disk_opened'] is False
+    assert info['content_type'] == 2 and info['sector_bytes'] == 512
+    assert info['logical_bytes'] == 32 * 1024 * 1024
+    assert info['sha256'] == hashlib.sha256(source.read_bytes()).hexdigest()
+    return info
+
+
 def run(source, output, code):
     before = hashlib.sha256(source.read_bytes()).hexdigest()
     guard = create(str(source), 0x80000000, 1, None, 3, 0x80, None)
@@ -45,6 +56,8 @@ with tempfile.TemporaryDirectory(prefix='xvd_systemos_owned_') as temporary:
     root = Path(temporary).resolve()
     for name in ('fixed.xvd', 'dynamic.xvd', 'hashed-fixed.xvd'):
         output = root / (name + '-output')
+        info = provider_info(fixtures / name)
+        assert not info['encrypted'] and info['provider'] == 'libxboxone-plaintext'
         text = run(fixtures / name, output, 0)
         assert (output / 'shell' / 'owned.txt').read_bytes() == expected
         assert 'Extracted SystemOS files=' in text
@@ -61,12 +74,16 @@ with tempfile.TemporaryDirectory(prefix='xvd_systemos_owned_') as temporary:
         stream.seek(0x208)
         stream.write(struct.pack('<I', 12))
     output = root / 'encrypted-output'
+    info = provider_info(encrypted)
+    assert info['encrypted'] and info['provider'] is None
     text = run(encrypted, output, 3)
     assert 'encrypted' in text and not output.exists()
 
     truncated = root / 'truncated.xvd'
     truncated.write_bytes(b'msft-xvd')
     output = root / 'truncated-output'
+    refused = subprocess.run([tool, 'systemos-provider', truncated], capture_output=True, timeout=30)
+    assert refused.returncode == 2 and not refused.stdout
     run(truncated, output, 1)
     assert not output.exists()
 

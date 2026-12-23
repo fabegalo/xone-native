@@ -64,6 +64,9 @@ if(XBOXONE_NATIVE_BUILD_TESTS)
         add_test(NAME update_zip_and_cli_regressions
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/update_zip_tests.py"
                     $<TARGET_FILE:xone-native>)
+        add_test(NAME xvd_crypto_regressions
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/xvd_crypto_tests.py"
+                    $<TARGET_FILE:xone-native>)
         add_test(NAME systemos_preflight_regressions
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/systemos_preflight_tests.py"
                     $<TARGET_FILE:xone-native>)

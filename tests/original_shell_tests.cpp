@@ -3,20 +3,23 @@
 // launch contract over a recording session host. Real guests are never started here.
 #include "xboxone_native/original_shell.h"
 #include "../src/content/sha256.h"
-#include "../src/systemos/shell/console_state.h"
 #ifdef _M_X64
 #include "../src/systemos/shell/compositor_internal.h"
 #endif
 #ifdef _WIN32
+#include "../src/systemos/shell/console_state.h"
 #include "../src/systemos/shell/provider_state.h"
 void log(const char*, ...) {} // provider.log
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <random>
+#include <thread>
+#include <vector>
 
 namespace fs = std::filesystem;
 using namespace xboxone;
@@ -80,7 +83,7 @@ void test_stage() {
           "an unprepared root reports why the original dashboard cannot open");
     const auto stage = scratch.path / "systemos";
     write(stage / "dashboard" / "a.bin", "payload");
-    const auto record = [&](const std::string& file) { write(stage / "stage.tsv", "xone-native-systemos-stage\t7\nsource\tDash_1\n" + file); };
+    const auto record = [&](const std::string& file) { write(stage / "stage.tsv", "xone-native-systemos-stage\t9\nsource\tDash_1\n" + file); };
     record("file\t" + sha256("payload") + "\t7\tdashboard/a.bin\n");
     check(shell::verify_stage(stage, source, error) && source == "Dash_1", "an intact stage is accepted with its source");
     write(stage / "dashboard" / "a.bin", "Payload");
@@ -203,7 +206,7 @@ void test_compositor_host() {
     std::string error;
     check(!compositor::start(scratch.path / "missing", scratch.path / "log", nullptr, {}, error) && !error.empty(), "a missing compositor folder is reported, not skipped");
     fs::current_path(here);
-    check(!compositor::dashboard() && !compositor::dashboard_shown() && !compositor::dashboard_process(), "no dashboard is reported before one opens");
+    check(!compositor::dashboard() && !compositor::dashboard_shown() && !compositor::process(0), "no dashboard is reported before one opens");
 }
 #endif
 #ifdef _WIN32
@@ -223,19 +226,52 @@ void test_console_settings() { // the console's library keeps its settings in it
     check(!set(HKEY_LOCAL_MACHINE, console_key, L"Value", REG_DWORD, &value, sizeof value), "a console setting is kept");
     check(!get(HKEY_LOCAL_MACHINE, console_key, L"Value", RRF_RT_REG_DWORD, nullptr, &read_back, &size) && read_back == 7, "a console setting is read back");
     check(RegGetValueW(HKEY_LOCAL_MACHINE, console_key, L"Value", RRF_RT_REG_DWORD, nullptr, &read_back, &size) == ERROR_FILE_NOT_FOUND, "the user's registry does not have it");
+    // Another program of the session opens the same settings, and a key's two names on a console are one.
+    HKEY other = nullptr;
+    size = sizeof read_back;
+    read_back = 0;
+    check(!RegLoadAppKeyW((scratch.path / "settings.hiv").c_str(), &other, KEY_ALL_ACCESS, 0, 0) &&
+          !RegGetValueW(other, (std::wstring(L"XBOX\\") + console_key).c_str(), L"Value", RRF_RT_REG_DWORD, nullptr, &read_back, &size) && read_back == 7, "the setting is shared");
+    RegCloseKey(other);
+    check(!get(HKEY_LOCAL_MACHINE, (std::wstring(L"XBOX\\") + console_key).c_str(), L"Value", RRF_RT_REG_DWORD, nullptr, &read_back, &size), "both names of a setting reach it");
+    BYTE flag = 9;
+    DWORD one = sizeof flag;
+    check(!get(HKEY_LOCAL_MACHINE, L"System\\XConfig\\Missing", L"Version1", RRF_RT_REG_BINARY, nullptr, &flag, &one) && !flag && one == 1, "a configuration value nobody set is zero");
+    wchar_t words[8];
+    one = sizeof words;
+    check(get(HKEY_LOCAL_MACHINE, L"System\\XConfig\\Missing", L"Version1", RRF_RT_REG_SZ, nullptr, words, &one) == ERROR_FILE_NOT_FOUND, "a missing text is not made up");
     HKEY key = nullptr;
     for (const HKEY root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE})
         check(create(root, user_key, 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &key, nullptr) == ERROR_ACCESS_DENIED && !key, "a key of the user's registry is never created");
     size = sizeof read_back;
     check(!get(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion", L"CurrentMajorVersionNumber", RRF_RT_REG_DWORD, nullptr, &read_back, &size), "Windows' own values can be read");
 }
-#endif
 void test_console_states() { // the compositor may hand over the console's own states and never one of the user's Windows
     check(console_state::console_only(0x19890c35a3bea875) && console_state::console_only(0x18950c35a3bc0875), "the console's own states are recognized");
     check(!console_state::console_only(0x0d83063ea3bc7075) && !console_state::console_only(0x048b0639a3bc0875) && !console_state::console_only(0),
           "a state of Windows is never taken for a console's");
     check(console_state::file(0x19890c35a3bea875) == L"19890c35a3bea875.state", "each state has its own file");
+    check(console_state::registry_key(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\DurangoOther").empty() && console_state::registry_key(HKEY_CURRENT_USER, L"XBOX\\A").empty(),
+          "only the console's own keys are shared");
+    Scratch scratch;
+    const auto folder = scratch.path.wstring();
+    check(!console_state::write(folder, 0x0d83063ea3bc7075, "x", 1), "a state of Windows is not written");
+    // Several programs may change the same state at once: no change is lost or half written.
+    constexpr std::uint64_t name = 0x19890c35a3bea875;
+    std::vector<std::thread> writers;
+    std::atomic<int> failed{0};
+    for (int i = 0; i < 4; ++i) writers.emplace_back([&] {
+        for (int n = 0; n < 25; ++n) {
+            const std::vector<unsigned char> data(100 + n, static_cast<unsigned char>(n));
+            if (!console_state::write(folder, name, data.data(), static_cast<DWORD>(data.size()))) ++failed;
+            const auto state = console_state::read(folder + L"\\" + console_state::file(name));
+            if (state.data.empty() || state.data.size() != 100u + state.data.front() || state.data.front() != state.data.back()) ++failed;
+        }
+    });
+    for (auto& writer : writers) writer.join();
+    check(!failed && console_state::read(folder + L"\\" + console_state::file(name)).change == 100, "states written at the same time are all kept");
 }
+#endif
 } // namespace
 
 int main(int argc, char** argv) {
@@ -244,8 +280,8 @@ int main(int argc, char** argv) {
     test_compositor_host();
 #endif
     test_launches();
-    test_console_states();
 #ifdef _WIN32
+    test_console_states();
     test_console_settings();
 #endif
     if (argc == 2) test_catalog(argv[1]);

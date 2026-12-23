@@ -55,7 +55,7 @@ bool verify_stage(const fs::path& stage, std::string& source, std::string& error
     std::ifstream in(detail::file_path(stage / "stage.tsv"), std::ios::binary);
     std::string line;
     if (!in || !std::getline(in, line)) { error = "the original dashboard is not prepared; run tools/systemos_shell.py"; return false; }
-    if (line != "xone-native-systemos-stage\t7") { error = "the preparation is from another version; run tools/systemos_shell.py again"; return false; }
+    if (line != "xone-native-systemos-stage\t9") { error = "the preparation is from another version; run tools/systemos_shell.py again"; return false; }
     source.clear();
     std::size_t files = 0;
     while (std::getline(in, line)) {

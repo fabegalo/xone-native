@@ -1,23 +1,26 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // The console's registry for the original library (xbox.shell.api.dll) inside an application. A console
-// keeps its settings in keys Windows does not have, and the library writes its first values itself. Those
-// keys live in a private hive file in the application's own data folder; the user's registry is never written.
+// keeps its settings in keys Windows does not have, and the library writes its first values itself. All the
+// session's applications open those keys in the same hive (console_state.h); the user's registry is never written.
+#include "console_state.h"
 #include "provider_state.h"
-
-#include <cwchar>
 
 namespace provider_state {
 namespace {
-constexpr const wchar_t* console_keys[] = {L"XBOX\\", L"Software\\Microsoft\\Durango\\", L"System\\XConfig\\"};
 HKEY hive = nullptr;
 
-bool console_key(HKEY root, LPCWSTR name) {
-    if (root != HKEY_LOCAL_MACHINE || !name) return false;
-    for (const auto* prefix : console_keys) if (!_wcsnicmp(name, prefix, wcslen(prefix))) return true;
-    return false;
-}
+struct Place { // where a key really is
+    HKEY root;
+    std::wstring own;
+    LPCWSTR name;
+    Place(HKEY key, LPCWSTR asked) : root(key), name(asked) {
+        if (hive) own = console_state::registry_key(key, asked);
+        if (!own.empty()) { root = hive; name = own.c_str(); }
+    }
+    Place(const Place&) = delete;
+};
+bool starts_configuration(LPCWSTR name) { return name && !_wcsnicmp(name, L"System\\XConfig\\", 15); }
 bool windows_root(HKEY key) { return reinterpret_cast<ULONG_PTR>(key) & 0x80000000u; } // HKEY_LOCAL_MACHINE and the like
-HKEY place(HKEY root, LPCWSTR name) { return hive && console_key(root, name) ? hive : root; }
 bool refused(HKEY key, LPCWSTR name) {
     if (!windows_root(key)) return false;
     log("refused: registry key %ls", name ? name : L"");
@@ -25,24 +28,34 @@ bool refused(HKEY key, LPCWSTR name) {
 }
 
 LSTATUS WINAPI open_key(HKEY key, LPCWSTR name, DWORD options, REGSAM access, PHKEY out) {
-    return RegOpenKeyExW(place(key, name), name, options, access, out);
+    const Place at(key, name);
+    return RegOpenKeyExW(at.root, at.name, options, access, out);
 }
-LSTATUS WINAPI open_key_simply(HKEY key, LPCWSTR name, PHKEY out) { return RegOpenKeyW(place(key, name), name, out); }
+LSTATUS WINAPI open_key_simply(HKEY key, LPCWSTR name, PHKEY out) { const Place at(key, name); return RegOpenKeyW(at.root, at.name, out); }
 LSTATUS WINAPI get_value(HKEY key, LPCWSTR name, LPCWSTR value, DWORD flags, LPDWORD type, PVOID data, LPDWORD size) {
-    return RegGetValueW(place(key, name), name, value, flags, type, data, size);
+    const Place at(key, name);
+    const DWORD room = size ? *size : 0;
+    const LSTATUS status = RegGetValueW(at.root, at.name, value, flags, type, data, size);
+    // A console's hardware configuration has every value, zero until something sets it. A missing text stays missing.
+    const DWORD numbers = RRF_RT_REG_BINARY | RRF_RT_REG_DWORD;
+    if (status != ERROR_FILE_NOT_FOUND || at.root != hive || !starts_configuration(at.name) || !(flags & numbers) || (flags & 0xffff & ~numbers) || !data || !room) return status;
+    memset(data, 0, room);
+    if (size) *size = room;
+    if (type) *type = flags & RRF_RT_REG_DWORD ? REG_DWORD : REG_BINARY;
+    return ERROR_SUCCESS;
 }
 LSTATUS WINAPI create_key(HKEY key, LPCWSTR name, DWORD, LPWSTR, DWORD options, REGSAM access, const SECURITY_ATTRIBUTES*, PHKEY out, LPDWORD disposition) {
-    const HKEY root = place(key, name);
-    return refused(root, name) ? ERROR_ACCESS_DENIED : RegCreateKeyExW(root, name, 0, nullptr, options, access, nullptr, out, disposition);
+    const Place at(key, name);
+    return refused(at.root, name) ? ERROR_ACCESS_DENIED : RegCreateKeyExW(at.root, at.name, 0, nullptr, options, access, nullptr, out, disposition);
 }
 LSTATUS WINAPI create_key_simply(HKEY key, LPCWSTR name, PHKEY out) { return create_key(key, name, 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, out, nullptr); }
 LSTATUS WINAPI set_value(HKEY key, LPCWSTR name, LPCWSTR value, DWORD type, LPCVOID data, DWORD size) {
-    const HKEY root = place(key, name);
-    return refused(root, name) ? ERROR_ACCESS_DENIED : RegSetKeyValueW(root, name, value, type, data, size);
+    const Place at(key, name);
+    return refused(at.root, name) ? ERROR_ACCESS_DENIED : RegSetKeyValueW(at.root, at.name, value, type, data, size);
 }
 LSTATUS WINAPI delete_key(HKEY key, LPCWSTR name) {
-    const HKEY root = place(key, name);
-    return refused(root, name) ? ERROR_ACCESS_DENIED : RegDeleteKeyW(root, name);
+    const Place at(key, name);
+    return refused(at.root, name) ? ERROR_ACCESS_DENIED : RegDeleteKeyW(at.root, at.name);
 }
 } // namespace
 

@@ -20,17 +20,19 @@ using Byte = unsigned char;
 struct Application {
     const wchar_t *family, *id;
     const char* label;
-    const wchar_t* kind; // of its window, for the shell core
-    // Windows gives every application host the same number; a console gives each its own and tells
-    // activations apart by it. These are ours.
-    Word host, activation;
+    // Windows gives every application host the same number; a console gives each its own, new at every start, and
+    // tells windows and activations apart by it. These are ours.
+    std::atomic<Word> host, activation;
+    [[nodiscard]] const wchar_t* kind() const; // of its window, for the shell core
     std::atomic<DWORD> process{0};
+    std::atomic_bool activating{false}; // Windows has not answered yet; the shell core still opens its view
     std::atomic<Byte*> view{nullptr}; // the shell core's view of it
 };
-extern Application applications[2]; // the dashboard first, then the Guide
+extern Application applications[application_count]; // in the order of console_applications
 extern std::atomic<Application*> focus; // the one the console's focus manager chose
 Application* find_application(const wchar_t* id);
 Application* window_owner(HWND);
+void renew(Application& application); // its next start is another one for the shell core
 
 void log(const char* format, ...); // bounded, any thread
 extern std::filesystem::path folder;
@@ -64,6 +66,7 @@ void adjust_picture(Library, Byte* base);
 
 // --- compositor_services.cpp
 bool open_provider();
+void tell_focus(const Application&); // for the launch server, which serves the application in front
 void answer_button(bool down, DWORD controller);
 bool start_navigation_server();
 IUnknown* create_message_session(); // for the calling thread
@@ -76,6 +79,7 @@ HRESULT registered_factory(HSTRING name, IActivationFactory** out);
 // --- compositor_server.cpp
 void set_titles(const Titles&);
 HRESULT offer_classes(); // after the compositor has registered them
+HKEY console_registry(); // the console's own settings, shared with the applications; null when share_console failed
 LONG NTAPI publish_state(Word name, void* type, const void* data, DWORD size, const void* scope); // to the applications alone
 bool is_title_activation(HSTRING name, REFIID);
 HRESULT wrap_title_activation(IUnknown* original, void** out);

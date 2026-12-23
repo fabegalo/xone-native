@@ -43,7 +43,6 @@ using Microsoft::WRL::Wrappers::HStringReference;
 namespace {
 constexpr auto session_mutex = L"Local\\xone-native-original-dashboard";
 constexpr wchar_t screen_class[] = L"xone-native-screen";
-constexpr wchar_t guide_name[] = L"Xbox.Guide_2111.0.2109.24002_x64__8wekyb3d8bbwe"; // its block map fixes the version
 std::atomic_bool stop_requested{false};
 BOOL WINAPI on_console(DWORD) { stop_requested = true; Sleep(8000); return TRUE; } // the main thread closes the session
 
@@ -147,7 +146,7 @@ void register_package(const std::wstring& name, const fs::path& folder) {
 // The lifetime of one console application, which the compositor opens.
 class Resident {
 public:
-    Resident(const std::wstring& package, DWORD (*process)()) : package_(package), find_(process) {
+    explicit Resident(std::size_t application) : package_(compositor::console_applications[application].package), application_(application) {
         require(CoCreateInstance(CLSID_PackageDebugSettings, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&settings_)), "cannot control the console's applications");
         settings_->TerminateAllProcesses(package_.c_str()); // left by an interrupted session
     }
@@ -161,7 +160,7 @@ public:
     void keep_resident() { require(settings_->EnableDebugging(package_.c_str(), nullptr, nullptr), "cannot keep the console's applications resident"); }
     // Exit code once the process that the compositor opened has ended.
     [[nodiscard]] std::optional<DWORD> ended() {
-        const DWORD id = find_();
+        const DWORD id = compositor::process(application_);
         if (id && id != id_) {
             id_ = id;
             process_ = Handle(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, id));
@@ -180,7 +179,7 @@ public:
 
 private:
     std::wstring package_;
-    DWORD (*find_)();
+    std::size_t application_;
     ComPtr<IPackageDebugSettings> settings_;
     Handle process_, job_;
     DWORD id_ = 0;
@@ -269,23 +268,23 @@ public:
 
     void update(session::Host& titles) {
         const HWND home = compositor::dashboard(), wanted = compositor::focused(), front = GetForegroundWindow();
-        const bool ours = front && (front == window_ || compositor::owns(front)), guide_open = compositor::guide_open();
+        const bool ours = front && (front == window_ || compositor::owns(front)), guide_open = compositor::guide_open(), away = guide_open || (!title_ && compositor::application_open());
         if (guide_open) covered_until_ = seconds() + 0.5; // the compositor still draws the Guide going away
         compositor::cover_title(title_ && seconds() < covered_until_);
-        if ((title_ || guide_open) && front == home && home) {
+        if ((title_ || away) && front == home && home) {
             if (std::exchange(switching_, false)) leaving_until_ = seconds() + 0.5;
             if (seconds() < leaving_until_) { // refused until Windows counts an input of ours
                 if (leave()) leaving_until_ = 0;
                 else claim();
                 return;
             }
-            if (guide_open && !IsWindowVisible(wanted)) {} // it opens in a moment
-            else if (!SetForegroundWindow(guide_open ? wanted : window_)) claim();
-            else if (!guide_open) titles.focus_title();
+            if (away && !IsWindowVisible(wanted)) {} // it opens in a moment
+            else if (!SetForegroundWindow(away ? wanted : window_)) claim();
+            else if (!away) titles.focus_title();
         } else if (title_ && front == window_ && front_ != window_) titles.focus_title(); // the user came back
         else if (title_ && !guide_open && ours && front != window_) {
             if (!SetForegroundWindow(window_)) claim();
-        } else if ((!title_ || guide_open) && ours && front != wanted && IsWindowVisible(wanted)) {
+        } else if ((!title_ || away) && ours && front != wanted && IsWindowVisible(wanted)) {
             if (IsIconic(wanted)) ShowWindow(wanted, SW_RESTORE);
             if (!SetForegroundWindow(wanted)) claim();
         }
@@ -300,12 +299,12 @@ public:
             if (!(GetWindowLongPtrW(front, GWL_EXSTYLE) & WS_EX_TOPMOST)) SetWindowPos(window_, front, 0, 0, 0, 0, order_only);
         }
         if (front == window_) switching_ = false;
-        else if (front) switching_ = (title_ || guide_open) && task_switcher(front) && (switching_ || front_ == window_ || (guide_open && front_ == wanted));
+        else if (front) switching_ = (title_ || away) && task_switcher(front) && (switching_ || front_ == window_ || (away && front_ == wanted));
         front_ = front;
     }
 
 private:
-    // The user switched away from a title or the Guide. Windows knows the session by the dashboard's window, which
+    // The user switched away from a title, the Guide or Settings. Windows knows the session by the dashboard's window, which
     // it offers first then, so the next application's window takes its place.
     bool leave() const {
         for (HWND next = GetTopWindow(nullptr); next; next = GetWindow(next, GW_HWNDNEXT)) {
@@ -422,7 +421,7 @@ void serve() {
 
     std::wstring self(32768, L'\0');
     self.resize(GetModuleFileNameW(nullptr, self.data(), static_cast<DWORD>(self.size())));
-    const auto program = fs::path(self).parent_path(), package = root / "systemos" / "dashboard", guide_package = root / "systemos" / "guide", compositor_folder = root / "systemos" / "compositor", provider = program / "shell" / "xone_shell_provider.dll";
+    const auto program = fs::path(self).parent_path(), compositor_folder = root / "systemos" / "compositor", provider = program / "shell" / "xone_shell_provider.dll";
     if (!fs::is_regular_file(provider)) throw Failure("incomplete installation: the shell folder is missing next to xone-native.exe");
     // Titles, requests and the package belong to one session at a time.
     const std::unique_ptr<void, decltype(&CloseHandle)> single(CreateMutexW(nullptr, FALSE, session_mutex), &CloseHandle);
@@ -433,36 +432,46 @@ void serve() {
     if (!compositor::isolate(error)) throw Failure(error);
     const Apartment apartment;
     if (!compositor::admit_applications(error)) throw Failure(error);
-    Resident dashboard(wide(source), compositor::dashboard_process), guide_application(guide_name, compositor::guide_process);
+    if (wide(source) != compositor::console_applications[compositor::dashboard_index].package) throw Failure("unsupported dashboard: " + source);
+    std::vector<fs::path> packages;
+    std::vector<std::unique_ptr<Resident>> residents;
+    for (const auto& application : compositor::console_applications) {
+        residents.push_back(std::make_unique<Resident>(packages.size()));
+        packages.push_back(root / "systemos" / application.folder);
+    }
+    auto& dashboard = *residents[compositor::dashboard_index];
     const auto opened = seconds();
     std::error_code ec;
     fs::create_directories(root / "logs");
     std::ofstream log(root / "logs" / "systemos.log", std::ios::trunc);
     const auto note = [&](const std::string& text) { log << text << std::endl; std::cout << text << std::endl; };
-    for (const auto& folder : {package, guide_package, compositor_folder})
-        if (!fs::copy_file(provider, folder / provider.filename(), fs::copy_options::overwrite_existing, ec)) throw Failure("cannot update the prepared folders: " + ec.message());
+    const auto update = [&](const fs::path& from, const fs::path& to) {
+        if (!fs::copy_file(from, to, fs::copy_options::overwrite_existing, ec)) throw Failure("cannot update the prepared folders: " + ec.message());
+    };
+    for (const auto& folder : packages) update(provider, folder / provider.filename());
+    update(provider, compositor_folder / provider.filename());
     std::vector<CatalogEntry> entries;
     std::vector<std::string> skipped;
-    for (const auto& folder : {guide_package, package}) { // each application reads its own copy
+    for (const auto& folder : packages) { // each application reads its own copy
         skipped.clear();
         if (!write_catalog(state, folder / "catalog", entries, skipped, error)) throw Failure(error);
     }
-    if (!fs::copy_file(package / "catalog" / "games.tsv", compositor_folder / "catalog" / "games.tsv", fs::copy_options::overwrite_existing, ec)) // the launch server looks titles up too
-        throw Failure("cannot update the prepared folders: " + ec.message());
+    update(packages.front() / "catalog" / "games.tsv", compositor_folder / "catalog" / "games.tsv"); // the launch server looks titles up too
     for (const auto& reason : skipped) note("not listed: " + reason);
     note("opening " + source + " for " + profile->name + " with " + std::to_string(entries.size()) + " games");
 
-    register_package(wide(source), fs::canonical(package));
-    register_package(guide_name, fs::canonical(guide_package));
+    for (std::size_t i = 0; i < packages.size(); ++i) register_package(compositor::console_applications[i].package, fs::canonical(packages[i]));
     PWSTR local = nullptr;
     require(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local), "cannot find the local application data");
     std::vector<fs::path> exchanges;
-    for (const auto* family : {L"Xbox.Dashboard_8wekyb3d8bbwe", L"Xbox.Guide_8wekyb3d8bbwe"}) {
-        exchanges.push_back(fs::path(local) / L"Packages" / family / L"AC" / L"Temp");
+    for (const auto& application : compositor::console_applications) {
+        exchanges.push_back(fs::path(local) / L"Packages" / application.family / L"AC" / L"Temp");
         fs::create_directories(exchanges.back(), ec);
     }
     CoTaskMemFree(local);
-    struct References { // to classes that end with this session, and the states it told
+    const auto shared_console = root / console_state::folder_name;
+    if (!compositor::share_console(shared_console, error)) throw Failure(error);
+    struct References { // to classes that end with this session
         const std::vector<fs::path>& folders;
         explicit References(const std::vector<fs::path>& places) : folders(places) { remove(); }
         ~References() { remove(); }
@@ -470,26 +479,31 @@ void serve() {
             std::error_code failed;
             for (const auto& folder : folders) {
                 for (const auto& shared : console_proxy::shared) fs::remove(folder / shared.file, failed);
-                for (const auto& file : fs::directory_iterator(folder, failed)) if (file.path().extension() == console_state::extension) fs::remove(file.path(), failed);
             }
         }
     } const references(exchanges);
     const Fonts fonts(root / "systemos" / "fonts");
-    dashboard.keep_resident();
-    guide_application.keep_resident();
+    for (const auto& resident : residents) resident->keep_resident();
 
     Screen screen(exchanges.front() / L"title.on");
     struct Closing { ~Closing() { compositor::close(); } } closing; // before the dashboard ends, or it would be opened again
     static Launches launches; // the compositor's threads outlive this function
     static const auto listed = entries;
-    const compositor::Titles server{exchanges,
+    const compositor::Titles server{exchanges, shared_console,
         [](const wchar_t* aumid) { return std::any_of(listed.begin(), listed.end(), [&](const auto& e) { return !_wcsicmp(wide(e.aumid).c_str(), aumid); }); },
         [](const wchar_t* aumid) { return launches.launch(aumid); }};
     if (!compositor::start(compositor_folder, root / "logs" / "compositor.log", screen.window(), server, error)) throw Failure(error);
+    double next_offer = 0;
     for (const auto until = seconds() + 40; !compositor::dashboard_shown() && !stop_requested && !screen.closed();) {
         if (!compositor::running(error)) throw Failure(error);
         if (const auto code = dashboard.ended()) throw Failure("the original dashboard did not open: " + hex(static_cast<HRESULT>(*code)));
         if (seconds() > until) throw Failure("the original dashboard did not open in time");
+        // An application's content joins its frame, and can be shown, only once the frame has been in front.
+        // Windows brings it there by itself, unless it takes the user to be busy elsewhere.
+        if (const HWND home = compositor::dashboard(); home && GetForegroundWindow() == screen.window() && seconds() > next_offer) {
+            next_offer = seconds() + 0.5;
+            show(home);
+        }
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 15, QS_ALLINPUT);
         pump();
         compositor::update();
@@ -515,7 +529,7 @@ void serve() {
         requested = false;
     };
     double next_check = 0, missing_since = 0;
-    bool guide_lost = false;
+    std::vector<DWORD> told(residents.size()); // processes whose end was noted
     std::string running;
     while (!stop_requested && !screen.closed()) {
         const auto now = static_cast<std::int64_t>(std::time(nullptr));
@@ -535,7 +549,7 @@ void serve() {
         // The console's applications read the controllers themselves; the compositor gets the Xbox button, which
         // opens the Guide over a title. Without the Guide it is the way back to the dashboard.
         const bool alone = button.report() && !compositor::guide() && !session_model.running().empty();
-        if (session_model.take_returned() || screen.take_home_request() || compositor::take_home() || alone) screen.show_home(*titles);
+        if (session_model.take_returned() || screen.take_home_request() || compositor::take_home() || compositor::take_opened() || alone) screen.show_home(*titles);
         screen.update(*titles);
         compositor::update();
         if (seconds() >= next_check) {
@@ -544,7 +558,13 @@ void serve() {
                 note("the dashboard process ended: " + hex(static_cast<HRESULT>(*code)));
                 break;
             }
-            if (const auto code = guide_application.ended(); code && !std::exchange(guide_lost, true)) note("the Guide process ended: " + hex(static_cast<HRESULT>(*code)));
+            for (std::size_t i = 1; i < residents.size(); ++i) {
+                const auto code = residents[i]->ended();
+                if (const DWORD id = compositor::process(i); code && std::exchange(told[i], id) != id) {
+                    note(std::string("the process of ") + compositor::console_applications[i].label + " ended: " + hex(static_cast<HRESULT>(*code)));
+                    compositor::leave(i);
+                }
+            }
             if (compositor::dashboard()) missing_since = 0;
             else if (!missing_since) missing_since = seconds();
             else if (seconds() - missing_since > 3) break; // the user closed the dashboard

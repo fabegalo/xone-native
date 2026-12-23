@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Presents the dashboard and the Guide, which Windows starts and hosts, to the console's shell core as
+// Presents the original applications, which Windows starts and hosts, to the console's shell core as
 // console applications. Windows leaves out some notices a console sends; the stand-ins below write
-// them, for these two alone. No other application of the user reaches the shell core.
+// them, for these alone. No other application of the user reaches the shell core.
 #ifdef _M_X64
 #include "compositor_internal.h"
 
@@ -16,17 +16,20 @@
 #include <cstring>
 #include <initializer_list>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <utility>
+#include <vector>
 
 namespace xboxone::shell::compositor {
-Application applications[2] = {
-    {L"Xbox.Dashboard_8wekyb3d8bbwe", L"Xbox.Dashboard_8wekyb3d8bbwe!Xbox.Dashboard.Application", "the dashboard",
-     L"Windows.Internal.ShellExperience.TopLevelApplication", 0x00010000000000da, 0x7d000001},
-    {L"Xbox.Guide_8wekyb3d8bbwe", L"Xbox.Guide_8wekyb3d8bbwe!Xbox.Guide.Application", "the Guide",
-     L"Windows.Internal.ShellExperience.ModalWindow", 0x00010000000000db, 0x7d000002}};
+Application applications[application_count] = {
+    {console_applications[0].family, console_applications[0].id, console_applications[0].label, 0x00010000000000da, 0x7d000001},
+    {console_applications[1].family, console_applications[1].id, console_applications[1].label, 0x00010000000000db, 0x7d000002},
+    {console_applications[2].family, console_applications[2].id, console_applications[2].label, 0x00010000000000dc, 0x7d000003}};
+const wchar_t* Application::kind() const {
+    return this == &applications[guide_index] ? L"Windows.Internal.ShellExperience.ModalWindow" : L"Windows.Internal.ShellExperience.TopLevelApplication";
+}
 
 std::atomic<Application*> focus{nullptr};
 
@@ -45,6 +48,7 @@ Application* in_family(const wchar_t* family) {
 std::atomic<Byte*> lifecycle{nullptr}; // the lifecycle manager, known once it hears of a window
 std::atomic<Application*> opening{nullptr}; // the last one that was activated
 std::atomic_bool closing{false};
+std::atomic_bool opened{false}; // an ordinary application, which takes the screen from a title
 
 HANDLE own_token() {
     HANDLE token = nullptr;
@@ -172,7 +176,7 @@ void* added_original;
 HRESULT STDMETHODCALLTYPE get_window(Proxy* self, void** out) { *out = self->window; proxy_add(self->window); return S_OK; }
 HRESULT STDMETHODCALLTYPE get_window_application(Proxy* self, void** out) { *out = self->application; proxy_add(self->application); return S_OK; }
 // Windows leaves it empty for windows in its own frame.
-HRESULT STDMETHODCALLTYPE get_kind(Proxy* self, HSTRING* out) { return WindowsCreateString(self->about->kind, static_cast<UINT32>(wcslen(self->about->kind)), out); }
+HRESULT STDMETHODCALLTYPE get_kind(Proxy* self, HSTRING* out) { return WindowsCreateString(self->about->kind(), static_cast<UINT32>(wcslen(self->about->kind())), out); }
 Word on_added(Byte* manager, void* sender, IUnknown** arguments, Word last) {
     const auto original = reinterpret_cast<Word (*)(Byte*, void*, void*, Word)>(added_original);
     lifecycle = manager;
@@ -258,16 +262,17 @@ HRESULT on_context(Byte* core, Word argument, DWORD id) { // a lifecycle context
     return reinterpret_cast<decltype(&on_context)>(context_original)(core, argument, id);
 }
 
-// A console's window manager tells the shell core when a window has drawn its first picture. The dashboard's
+// A console's window manager tells the shell core when a window has drawn its first picture. An application's
 // view hears it from its owner; the Guide's, a "shell experience", listens to the window itself.
 constexpr std::size_t window_has_drawn = 0x124c10, experience_has_drawn = 0x7b6b0, window_interface = 0x1eeaa0;
 constexpr GUID drawn_interface = {0x7357c375, 0x0d63, 0x4d6c, {0xa2, 0x2a, 0xd2, 0xd4, 0xfc, 0x1c, 0x01, 0x2e}};
 struct Drawing { ComPtr<IUnknown> window; Application* application; };
 HRESULT STDMETHODCALLTYPE get_yes(Proxy*, boolean* out) { *out = true; return S_OK; }
+constexpr std::size_t view_window = 0x208, window_source = 0x20;
 HRESULT tell_drawn(const Application& application) {
     Byte *const view = application.view, *const core = library(Library::core_shell);
-    if (&application == &applications[0])
-        return reinterpret_cast<HRESULT (*)(Byte*, Word, Word)>(core + window_has_drawn)(view, *reinterpret_cast<Word*>(view + 0x208), 1);
+    if (&application != &applications[guide_index])
+        return reinterpret_cast<HRESULT (*)(Byte*, Word, Word)>(core + window_has_drawn)(view, *reinterpret_cast<Word*>(view + view_window), 1);
     ComPtr<IUnknown> window;
     const HRESULT hr = (*reinterpret_cast<IUnknown**>(view + 0x168))->QueryInterface(*reinterpret_cast<GUID*>(core + window_interface), reinterpret_cast<void**>(window.GetAddressOf()));
     if (FAILED(hr)) return hr;
@@ -275,13 +280,35 @@ HRESULT tell_drawn(const Application& application) {
     drawn->table[6] = address(get_yes);
     return reinterpret_cast<HRESULT (*)(Byte*, IUnknown*, Proxy*)>(core + experience_has_drawn)(view, window.Get(), drawn);
 }
+// `source` is the shell core's record of a window, which keeps the number of the application's host.
+constexpr std::size_t source_host = 0xa0;
+Application* source_owner(const Byte* source) {
+    for (auto& application : applications) if (source && *reinterpret_cast<const Word*>(source + source_host) == application.host) return &application;
+    return nullptr;
+}
+// The views of ordinary applications, in the order the compositor makes them. A view knows its window only later,
+// so its owner is found when it is needed. An application that was opened again has a new view: the last one counts.
+std::mutex views_guard;
+std::vector<Byte*> views;
+Application* view_owner(const Byte* view) {
+    __try {
+        const Byte* const window = *reinterpret_cast<Byte* const*>(view + view_window);
+        return window ? source_owner(*reinterpret_cast<Byte* const*>(window + window_source)) : nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; } // a view that is gone
+}
+bool find_view(Application& application) {
+    if (&application == &applications[guide_index]) return application.view != nullptr;
+    const std::lock_guard lock(views_guard);
+    for (Byte* const view : views) if (view_owner(view) == &application) application.view = view;
+    return application.view != nullptr;
+}
 DWORD WINAPI report_drawn(void* parameter) {
     const std::unique_ptr<Drawing> drawing(static_cast<Drawing*>(parameter));
     auto& [window, application] = *drawing;
     RoInitialize(RO_INIT_MULTITHREADED);
     for (int i = 0; i < 600; ++i, Sleep(100)) {
         boolean drawn = false;
-        if (FAILED(invoke(window.Get(), 9, &drawn)) || !drawn || !application->view) continue;
+        if (FAILED(invoke(window.Get(), 9, &drawn)) || !drawn || application->activating || !find_view(*application)) continue;
         Sleep(700); // the shell core drops the notice while it still opens the view
         log("%s has drawn: 0x%08lx", application->label, tell_drawn(*application));
         return 0;
@@ -289,20 +316,14 @@ DWORD WINAPI report_drawn(void* parameter) {
     log("%s did not draw", application->label);
     return 0;
 }
-// `source` is the shell core's record of a window, which keeps the number of the application's host.
-constexpr std::size_t source_host = 0xa0;
-Application* source_owner(const Byte* source) {
-    for (auto& application : applications) if (source && *reinterpret_cast<const Word*>(source + source_host) == application.host) return &application;
-    return nullptr;
-}
 void await_drawing(Byte* source) {
     static std::mutex guard;
-    static std::set<Byte*> known;
+    static std::map<Byte*, Word> known; // with the host: the shell core may use the place of an old record again
     Application* const application = source_owner(source);
     ComPtr<IUnknown> window;
     const std::lock_guard lock(guard);
-    if (!application || known.contains(source) || FAILED(reinterpret_cast<IUnknown*>(source)->QueryInterface(drawn_interface, reinterpret_cast<void**>(window.GetAddressOf())))) return;
-    known.insert(source);
+    if (!application || known[source] == application->host || FAILED(reinterpret_cast<IUnknown*>(source)->QueryInterface(drawn_interface, reinterpret_cast<void**>(window.GetAddressOf())))) return;
+    known[source] = application->host;
     CloseHandle(CreateThread(nullptr, 0, report_drawn, new Drawing{window, application}, 0, nullptr));
 }
 void* drawn_original;
@@ -316,19 +337,24 @@ Word on_drawn_question(Byte* window) {
 void *wrap_original, *created_original;
 Word on_wrap(Byte* wrapper, Word a, Word b, Word c, Word d, Word e, Word f, Word g, Word h, Word i) { // a wrapper for an application's view is made
     const Word result = reinterpret_cast<decltype(&on_wrap)>(wrap_original)(wrapper, a, b, c, d, e, f, g, h, i);
-    if (!result) applications[0].view = *reinterpret_cast<Byte**>(wrapper + 0x58);
+    Byte* const view = result ? nullptr : *reinterpret_cast<Byte**>(wrapper + 0x58);
+    const std::lock_guard lock(views_guard);
+    std::erase(views, view);
+    if (view) views.push_back(view);
     return result;
 }
 void* focus_original;
 HRESULT on_focus(Byte* manager, HSTRING id, HSTRING package, int reason, DWORD view_id, Byte flag) {
-    if (Application* const application = find_application(WindowsGetStringRawBuffer(id, nullptr)); focus.exchange(application) != application && application)
+    if (Application* const application = find_application(WindowsGetStringRawBuffer(id, nullptr)); focus.exchange(application) != application && application) {
         log("%s has the focus", application->label);
+        tell_focus(*application);
+    }
     return reinterpret_cast<decltype(&on_focus)>(focus_original)(manager, id, package, reason, view_id, flag);
 }
 Word on_guide_created(Byte* manager, Byte* created, Word c, Word d) {
     Byte* const view = created - 0x10;
     const Word result = reinterpret_cast<decltype(&on_guide_created)>(created_original)(manager, created, c, d);
-    applications[1].view = view;
+    applications[guide_index].view = view;
     await_drawing(*reinterpret_cast<Byte**>(view + 0x168));
     return result;
 }
@@ -374,11 +400,14 @@ template <int Slot> HRESULT STDMETHODCALLTYPE activate(Activation* self, Word a,
     struct Options { DWORD flags, others[2]; } options = *reinterpret_cast<const Options*>(e);
     options.flags &= ~ahead_of_time;
     e = reinterpret_cast<Word>(&options);
-    if (application == &applications[1]) d = 0;
+    if (application == &applications[guide_index]) d = 0;
+    if (application > &applications[guide_index]) opened = true;
+    application->activating = true;
     announce_activating(*application);
     // The prepared packages do not declare the console's own protocols, so a plain launch opens them.
     constexpr Word keep = Slot == launch_slot ? ~Word{0} : 0;
     const HRESULT hr = invoke(self->real, launch_slot, a, b, c & keep, d, e, f, g, h, i);
+    application->activating = false;
     log("Windows opens %s: 0x%08lx", application->label, hr);
     return hr;
 }
@@ -395,8 +424,13 @@ HRESULT activation_service(REFCLSID id, REFIID iid, void** out) {
     return S_OK;
 }
 void close() { closing = true; }
-DWORD dashboard_process() { return applications[0].process; }
-DWORD guide_process() { return applications[1].process; }
+void renew(Application& application) { // its process ended; the shell core still knows the old window by its number
+    application.host += application_count;
+    application.activation += application_count;
+    application.view = nullptr;
+}
+bool take_opened() { return opened.exchange(false); }
+DWORD process(std::size_t application) { return applications[application].process; }
 
 std::span<const Binding> application_bindings() {
     static const Binding table[] = {

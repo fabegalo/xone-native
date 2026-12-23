@@ -19,8 +19,6 @@
 #include <windows.foundation.h>
 #include <windows.system.h>
 #include <windows.ui.core.h>
-#undef GetCurrentTime // of windows.h: XAML has a member with this name
-#include <windows.ui.xaml.h>
 #include <wrl/client.h>
 #include <wrl/wrappers/corewrappers.h>
 
@@ -58,6 +56,7 @@ struct App {
     unsigned long long size = 0, version = 0;
     long long last = 0;
     bool listed = false;
+    std::wstring protocols; // of its original manifest, each one between spaces
 };
 std::vector<App> apps;
 App disk;
@@ -66,6 +65,7 @@ constexpr GUID disk_id = {0x6f3c1d52, 0x8a57, 0x4f0e, {0x9b, 0x21, 0x5d, 0x0c, 0
 
 HMODULE self_module = nullptr;
 std::atomic<long long> next_token{1};
+std::atomic<const wchar_t*> focused_application{L"Xbox.Dashboard_8wekyb3d8bbwe!Xbox.Dashboard.Application"}; // in the compositor's process
 
 } // namespace
 void log(const char* format, ...) {
@@ -188,7 +188,7 @@ void load_catalog(const std::wstring& path) {
         if (f.size() == 4 && f[0] == "#disk") {
             disk.name = wide(f[1]); disk.size = number(f[2]); disk.version = number(f[3]);
         }
-        if (f.size() != 19) return;
+        if (f.size() != 19 && f.size() != 20) return; // a title has no protocols
         App a;
         a.aumid = wide(f[0]); a.family = wide(f[1]); a.full = wide(f[2]); a.name = wide(f[3]); a.publisher = wide(f[4]); a.description = wide(f[5]);
         a.logo = image(f[6]); a.wide = image(f[7]); a.small_logo = image(f[8]); a.splash = image(f[9]);
@@ -196,6 +196,7 @@ void load_catalog(const std::wstring& path) {
         a.content = guid(f[12]); a.scid = guid(f[13]);
         a.game = f[14] == "1"; a.size = number(f[15]); a.version = number(f[16]);
         a.last = static_cast<long long>(number(f[17])); a.listed = f[18] == "1";
+        if (f.size() == 20) a.protocols = L" " + wide(f[19]) + L" ";
         apps.push_back(std::move(a));
     });
 }
@@ -216,12 +217,15 @@ std::wstring beside(const wchar_t* name) { // a file next to this module
     return path.substr(0, path.rfind(L'\\') + 1) + name;
 }
 
+void answer_system_classes();
 bool initialize() {
     static const bool ready = [] {
         const bool table = load_table(beside(L"provider.tbl"));
         load_catalog(beside(L"catalog\\games.tsv"));
         load_catalog(beside(L"catalog\\system.tsv"));
         log("table=%d classes=%zu originals=%zu interfaces=%zu applications=%zu", table, classes.size(), originals.size(), ifaces.size(), apps.size());
+        load_resource_indexes(beside(L""));
+        if (table) answer_system_classes();
         return table;
     }();
     return ready;
@@ -239,6 +243,7 @@ struct Object {
     const App* app = nullptr;
     std::vector<const App*> items;
     std::atomic<unsigned> position{0};
+    bool succeeded = false; // the result of an operation that says so
     ~Object() { if (auto* m = marshaler.load()) m->Release(); }
 };
 void* vtable[6 + max_methods];
@@ -354,6 +359,10 @@ bool collection_member(Object* o, const Iface& f, const Method& m, Arguments a, 
     auto& items = o->items;
     const int element = element_type(f);
     const auto& n = m.name;
+    const auto child = [](int type, const App* app, unsigned long long out) { // a list of names holds application ids
+        if (type >= 0) return ::child(type, app, out);
+        return WindowsCreateString(app->aumid.c_str(), static_cast<UINT32>(app->aumid.size()), reinterpret_cast<HSTRING*>(out));
+    };
     if (n == "get_Size") store(a[1], static_cast<unsigned>(items.size()));
     else if (n == "GetAt") {
         const auto index = static_cast<unsigned>(a[1]);
@@ -389,6 +398,9 @@ bool application_member(const App& x, const Iface& f, const Method& m, unsigned 
     if (f.short_name == "IRecentApplicationEntry") {
         if (n == "get_ContentId") return value(x.content);
         if (n == "get_LastActiveTime") return value(ticks(x.last));
+    } else if (f.short_name == "ISpeechLanguage") {
+        if (n == "get_LanguageTag") return text(x.aumid);
+        if (n == "get_IsDefault") return value(true);
     } else if (f.short_name == "IApplicationEntry") {
         if (n == "get_Aumid") return text(x.aumid);
     } else if (f.short_name == "IStorageDevice") {
@@ -432,12 +444,36 @@ bool application_member(const App& x, const Iface& f, const Method& m, unsigned 
     return false;
 }
 
+// "Back" on the first page of an application: the console's launcher passes it to the original ApplicationManagement,
+// whose server in the compositor decides what comes to the front. It is queued there, so the caller does not wait.
+bool navigate_back() {
+    constexpr GUID management = {0x3f3d7206, 0x64c3, 0x4aef, {0x87, 0x7b, 0x57, 0x67, 0xba, 0x15, 0xa8, 0x8c}}; // IApplicationManagementStatics
+    constexpr int slot = 18; // NavigateBack(user, out event)
+    ComPtr<IUnknown> statics;
+    UINT32 event = 0;
+    HRESULT hr = RoGetActivationFactory(HStringReference(L"Windows.Xbox.ApplicationModel.ApplicationManagement").Get(), management, reinterpret_cast<void**>(statics.GetAddressOf()));
+    if (SUCCEEDED(hr)) hr = reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(IUnknown*, IUnknown*, UINT32*)>((*reinterpret_cast<void***>(statics.Get()))[slot])(statics.Get(), nullptr, &event);
+    log("back to what was there before -> 0x%08lx", hr);
+    return SUCCEEDED(hr);
+}
+
 bool catalog_member(Object* o, const Iface& f, const Method& m, Arguments a, HRESULT& hr) {
     hr = S_OK;
     if (f.special == collection && !o->items.empty()) return collection_member(o, f, m, a, hr);
     const auto& n = m.name;
     const int type = m.outs.empty() ? -1 : m.outs[0].type;
     const auto by_title = [&](unsigned id) { return where([&](const App& x) { return x.title && x.title == id; }); };
+    if (f.short_name == "ISpeechLanguageSupportInternal") { // a console has at least its own language; no kind of recognition comes with it here
+        static const App language = [] {
+            App a;
+            wchar_t name[LOCALE_NAME_MAX_LENGTH] = L"";
+            GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH);
+            a.aumid = name;
+            return a;
+        }();
+        hr = n == "get_DefaultSpeechLanguage" ? child(type, &language, a[1]) : list(type, {&language}, a[m.outs[0].slot]);
+        return true;
+    }
     if (f.short_name == "IAppInfoStatics") {
         if (n == "FindByAumid") { hr = first(type, where([&](const App& x) { return !_wcsicmp(x.aumid.c_str(), text_of(a[1])); }), a[2]); return true; }
         if (n == "FindByTitleId") { hr = list(type, by_title(static_cast<unsigned>(a[1])), a[2]); return true; }
@@ -461,10 +497,10 @@ bool catalog_member(Object* o, const Iface& f, const Method& m, Arguments a, HRE
         hr = list(type, std::move(found), a[1]);
         return true;
     } else if (f.short_name == "IFocusManagementStatics" && n == "get_FocusedApplication") {
-        wchar_t id[APPLICATION_USER_MODEL_ID_MAX_LENGTH] = L""; // the dashboard, unless a title has the screen
+        wchar_t id[APPLICATION_USER_MODEL_ID_MAX_LENGTH] = L""; // the application that asks, unless a title has the screen
         UINT32 length = static_cast<UINT32>(std::size(id));
         const LONG found = GetCurrentApplicationUserModelId(&length, id);
-        if (found == APPMODEL_ERROR_NO_APPLICATION) wcscpy_s(id, L"Xbox.Dashboard_8wekyb3d8bbwe!Xbox.Dashboard.Application"); // the launch server checks its only client
+        if (found == APPMODEL_ERROR_NO_APPLICATION) wcscpy_s(id, focused_application.load()); // the launch server asks who may navigate
         else if (found != ERROR_SUCCESS || title_on_screen()) id[0] = 0;
         hr = WindowsCreateString(id, static_cast<UINT32>(wcslen(id)), reinterpret_cast<HSTRING*>(a[1]));
         return true;
@@ -473,6 +509,19 @@ bool catalog_member(Object* o, const Iface& f, const Method& m, Arguments a, HRE
         hr = RoGetActivationFactory(HStringReference(RuntimeClass_Windows_System_User).Get(), IID_PPV_ARGS(&users));
         if (SUCCEEDED(hr)) hr = users->CreateWatcher(reinterpret_cast<ABI::Windows::System::IUserWatcher**>(a[1]));
         log("user watcher -> 0x%08lx", hr);
+        return true;
+    } else if (f.short_name == "IProtocolQueryStatics" && n == "FindAumidsForScheme") { // an application that is not installed fails later, as such
+        std::wstring scheme = L" " + std::wstring(text_of(a[1])) + L" ";
+        CharLowerBuffW(scheme.data(), static_cast<DWORD>(scheme.size()));
+        hr = list(type, where([&](const App& x) { return x.protocols.find(scheme) != std::wstring::npos; }), a[2]);
+        return true;
+    } else if (f.short_name == "ILauncherStatics" && n == "NavigateBackAsync") {
+        auto* const operation = make(type);
+        operation->succeeded = navigate_back();
+        store<void*>(a[1], operation->faces.data());
+        return true;
+    } else if (f.special == async_operation && n == "GetResults" && o->succeeded) {
+        store<boolean>(a[1], true);
         return true;
     } else if (f.short_name == "IStorageDeviceView" && n == "get_Items" && disk.size) {
         hr = list(type, {&disk}, a[1]);
@@ -545,34 +594,41 @@ HRESULT compositor_class(const console_proxy::Class& shared, IActivationFactory*
 }
 } // namespace
 
-// XAML plays the navigation sounds itself, by default on a console only ("Auto" means silent on a PC).
-// An application that has not chosen gets the console's default. XAML answers on the thread of its window.
-void console_sound_default() {
-    using namespace ABI::Windows::UI;
-    static std::atomic<bool> done = false;
-    if (done) return;
-    Microsoft::WRL::ComPtr<Core::ICoreWindowStatic> windows;
-    Microsoft::WRL::ComPtr<Core::ICoreWindow> window;
-    if (FAILED(RoGetActivationFactory(Microsoft::WRL::Wrappers::HStringReference(L"Windows.UI.Core.CoreWindow").Get(), IID_PPV_ARGS(&windows))) ||
-        FAILED(windows->GetForCurrentThread(&window)) || !window) return;
-    Microsoft::WRL::ComPtr<Xaml::IElementSoundPlayerStatics> player;
-    auto state = Xaml::ElementSoundPlayerState_Auto;
-    if (FAILED(RoGetActivationFactory(Microsoft::WRL::Wrappers::HStringReference(L"Windows.UI.Xaml.ElementSoundPlayer").Get(), IID_PPV_ARGS(&player))) ||
-        FAILED(player->get_State(&state))) return; // XAML has not started yet: the next class asked for tries again
-    done = true;
-    const HRESULT hr = state == Xaml::ElementSoundPlayerState_Auto ? player->put_State(Xaml::ElementSoundPlayerState_On) : S_FALSE;
-    log("navigation sounds: state %d -> 0x%08lx", state, hr);
+namespace {
+// Some classes of the table exist in Windows, which refuses them to the registered copies. Windows looks for
+// its own classes before those of a package, so the application's own request for them is answered here.
+HRESULT WINAPI application_factory(HSTRING name, REFIID iid, void** out) {
+    const wchar_t* requested = WindowsGetStringRawBuffer(name, nullptr);
+    for (const auto& c : classes) if (c.name == requested && c.name.rfind(L"Windows.Xbox.", 0)) {
+        auto* const factory = reinterpret_cast<IUnknown*>(make(c.name.c_str(), c.faces, &c)->faces.data());
+        const HRESULT hr = factory->QueryInterface(iid, out);
+        factory->Release();
+        return hr;
+    }
+    return RoGetActivationFactory(name, iid, out);
 }
+void answer_system_classes() { // the code of an application is in the library named after its program and in its .NET runtime
+    wchar_t path[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (n < 5 || n == MAX_PATH) return;
+    wcscpy_s(path + n - 4, 5, L".dll");
+    if (!GetModuleHandleW(path)) return;
+    for (const wchar_t* name : {static_cast<const wchar_t*>(path), L"SharedLibrary.dll"}) {
+        const HMODULE code = GetModuleHandleW(name);
+        if (!code || !provider_state::redirect_imports(code, {{"RoGetActivationFactory", reinterpret_cast<void*>(application_factory)}})) log("the requests of %ls to Windows cannot be answered", name);
+    }
+}
+} // namespace
 
 extern "C" HRESULT WINAPI DllGetActivationFactory(HSTRING name, IActivationFactory** out) {
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!initialize()) return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-    console_sound_default();
+    xaml_as_on_console();
     const wchar_t* requested = WindowsGetStringRawBuffer(name, nullptr);
     for (const auto& shared : console_proxy::shared) if (!wcscmp(requested, shared.name)) return compositor_class(shared, out);
     if (std::find(originals.begin(), originals.end(), requested) != originals.end()) {
-        const HRESULT hr = provider_state::original_class(name, beside(L"xbox.shell.api.dll"), exchanged(L""), out);
+        const HRESULT hr = provider_state::original_class(name, beside(L"xbox.shell.api.dll"), out);
         if (FAILED(hr)) log("the original %ls -> 0x%08lx", requested, hr);
         return hr;
     }
@@ -584,6 +640,9 @@ extern "C" HRESULT WINAPI DllGetActivationFactory(HSTRING name, IActivationFacto
     return CLASS_E_CLASSNOTAVAILABLE;
 }
 extern "C" HRESULT WINAPI DllCanUnloadNow() { return S_FALSE; }
+
+// The compositor says whom its focus manager chose. The text lives as long as the process.
+extern "C" void WINAPI SetFocusedApplication(const wchar_t* id) { focused_application = id; }
 
 // Two console contracts that Windows lacks. The prepared copy of the compositor imports them from this module.
 extern "C" HRESULT WINAPI GetNavigationWindowVisual(void*, void*) { return E_NOTIMPL; }

@@ -3,3 +3,4 @@ EXPORTS
     DllCanUnloadNow PRIVATE
     GetNavigationWindowVisual PRIVATE
     OpenProcessTokenForQuery PRIVATE
+    SetFocusedApplication PRIVATE

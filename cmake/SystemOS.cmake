@@ -42,6 +42,8 @@ if(WIN32 AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
     add_library(xone_shell_provider SHARED ${PROJECT_SOURCE_DIR}/src/systemos/shell/provider.cpp
                 ${PROJECT_SOURCE_DIR}/src/systemos/shell/provider_state.cpp
                 ${PROJECT_SOURCE_DIR}/src/systemos/shell/provider_settings.cpp
+                ${PROJECT_SOURCE_DIR}/src/systemos/shell/provider_resources.cpp
+                ${PROJECT_SOURCE_DIR}/src/systemos/shell/provider_xaml.cpp
                 ${PROJECT_SOURCE_DIR}/src/systemos/shell/provider.def)
     target_compile_features(xone_shell_provider PRIVATE cxx_std_20)
     set_target_properties(xone_shell_provider PROPERTIES

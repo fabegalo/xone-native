@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: BSD-3-Clause
-"""Prepare the original Xbox One dashboard and Guide from the user's own console image.
+"""Prepare the original Xbox One dashboard, Guide and Settings from the user's own console image.
 
 Reads C, X/Apps and Y/Apps of an extracted SystemOS image (never the user or settings
-partitions) and writes <console root>/systemos, whose dashboard and guide folders are
+partitions) and writes <console root>/systemos, whose dashboard, guide and settings folders are
 development packages for the current user. Every package file is proven against its
-Microsoft block map. The two console-only frameworks join each package folder, so nothing
+Microsoft block map. The frameworks that this PC may lack join each package folder, so nothing
 is signed and no certificate is needed; VCLibs and .NET Native come from the Microsoft
 packages installed on this PC. Only two things change: the package manifests and two import
 names in the copy of the launch server. The compositor folder holds the console's own system
@@ -41,8 +41,20 @@ BLOCK_MAPS = {
         "4dacc2033e0f5364b3ca6001ef5abaf75ffea3fc715b61c8740aed39c903a3c8",
     "Xbox.Shell.Framework":
         "39d7d73336f55954d0a9263741b7c49f409b5761e9490cbc9286a4bce53ead12",
+    "Xbox.Settings":
+        "06f8ae2be10b0553328454459f2bbea7d520b3a771a07365b1c52cd1bb0d387d",
+    "Microsoft.UI.Xaml.2.6":
+        "30b0a43247dd3208b77d80de0f834274b8296c7cf431ed9712562ec36863ae47",
 }
-DASHBOARD, GUIDE, *CONSOLE_FRAMEWORKS = BLOCK_MAPS  # the frameworks exist only on the console
+DASHBOARD = "Xbox.Dashboard"
+CONSOLE_FRAMEWORKS = ("Microsoft.Xbox.Services", "Xbox.Shell.Framework")  # they exist only on the console
+CONTROLS = "Microsoft.UI.Xaml.2.6"  # public, but Windows installs it only with an application from the Store
+# Folder of each application and the frameworks that join it. compositor_application.cpp has the same list.
+APPLICATIONS = {
+    "dashboard": (DASHBOARD, CONSOLE_FRAMEWORKS),
+    "guide": ("Xbox.Guide", CONSOLE_FRAMEWORKS),
+    "settings": ("Xbox.Settings", (*CONSOLE_FRAMEWORKS, CONTROLS)),
+}
 # Console DLLs that work without console services, and the closure of what they load.
 ORIGINAL_CLASSES = {
     "xboxui.api.dll": ["Windows.Xbox.ApplicationModel.ApplicationManagement", "Windows.Xbox.UI.ViewManagement.InputPaneInternal"],
@@ -51,13 +63,15 @@ ORIGINAL_CLASSES = {
         "Catalog.SuggestionRequest", "Catalog.Utilities.ImageSelector", "Collections.CollectionRequest", "Collections.ProductSkuId",
         "Ratings.RatingsRequest")]}
 # The console's settings and utilities. The provider loads this library, because it answers what the library asks
-# the kernel (provider_state.cpp), and hands out the original classes. Its classes for kiosk mode and for
-# installations are not here: they only pass calls on to services, and Windows would answer with the user's own.
+# the kernel (provider_state.cpp), and hands out the original classes. Its classes for kiosk mode, for installations
+# and for system updates are not here: they only pass calls on to services, and Windows would answer with the
+# user's own. Nor is OneCoreSettings.CapabilitySettings, which would reach this Windows' own camera and microphone permissions.
 SHELL_LIBRARY = "xbox.shell.api.dll"
 SHELL_CLASSES = ["Windows.Xbox." + group + name for group, names in {
     "Audio.": "BackgroundNowPlayingSession SoundClip",
     "Shell.Wnf.": "WnfManager",
-    "System.Internal.": "Accessibility.AccessibilityPromptProperties Accessibility.HighContrastProperties "
+    "System.Internal.": "Accessories.FirmwareProperties OneCoreSettings.AdvertisingId OneCoreSettings.SmartScreenFilter "
+        "Accessibility.AccessibilityPromptProperties Accessibility.HighContrastProperties "
         "Accessibility.MagnifierProperties Accessibility.NarratorProperties BluRay.BluRayProperties Console.ConsoleProperties "
         "ConsoleStreaming Display.DisplayProperties Experimentation.ExperimentationProperties Input.ControllerSignInProperties "
         "Input.ProgrammableKeyProperties Installer.InstallerProperties Licenses.LicenseManager "
@@ -65,13 +79,16 @@ SHELL_CLASSES = ["Windows.Xbox." + group + name for group, names in {
         "Permissions.SystemProperties Sound.AudioSettings Sound.ChatProperties Sound.GamepadAudio Sound.SoundProperties "
         "Sound.VolumeProperties UserSettings.UserSettings XConfig.XConfigProperties",
     "System.Internal.Interop.": "AudioUtil BroadcastUtil ConnectedStorageSpaceUtil ContentUpdateUtil GamingTelemetryUtil "
-        "ServiceClientUtil SystemConfigUtil ThemeUtil TraceLoggingDynamicProvider WnfUtil XamlUtil XblGameSaveUtil",
+        "ServiceClientUtil SpeechUtil SystemConfigUtil ThemeUtil TraceLoggingDynamicProvider WnfUtil XamlUtil XblGameSaveUtil",
 }.items() for name in names.split()]
 # What that library asks in turn from services that run only on a console: the provider answers.
 SHELL_SERVICES = ["Windows.Xbox." + name for name in (
     "Graphics.Display.Internal.DisplayManager", "Shell.DataCacheClient.ProductsDataCacheClient",
     "System.Internal.Console.ConsoleName", "System.Internal.Console.ConsoleRegion",
-    "System.Internal.Mouse.MouseDetection", "System.Internal.Permissions.NotificationPolicies")]
+    "System.Internal.Interop.UpdateManager", "System.Internal.Mouse.MouseDetection", "System.Internal.Permissions.NotificationPolicies")]
+# Classes of Windows itself that a console opens to its own applications. Windows refuses them to the registered
+# copies, and they would reach the accounts of the user's Windows, so the provider answers.
+SYSTEM_SERVICES = ["Windows.System.Internal.UserManager"]
 ORIGINAL_SUPPORT = ("consoleglobalization.dll", "etwplus.dll", "gamingtelemetry.dll", "xamapi.dll", "xboxfrontpanel.dll",
                     "werxbox.dll", "xboxlivetitleid.dll", "xcrdapi.dll", "xfp.dll")
 # Classes the compositor owns. The provider connects to the original objects in its process, and the
@@ -186,21 +203,29 @@ def required_classes(folders, metadata):
     return sorted(n for n in names if metadata.types.get(n, {}).get("kind") == "class")
 
 
-def merge_framework(framework, target):
-    """Copy a proven framework into a package folder and return its class registrations."""
+def merge_framework(framework, target, own=()):
+    """Copy a proven framework into a package folder and return its class registrations.
+
+    The index of each console application already holds the resources of the console's frameworks.
+    The provider loads the index of any other one from <framework>.pri. Files the package
+    brings itself (`own`) come before the framework's, as in a console's package graph.
+    """
     text = (framework / "AppxManifest.xml").read_text("utf-8-sig")
+    alone = {"AppxManifest.xml", *re.findall(r"<Logo>(.*?)</Logo>", text)}  # they only describe the framework
     for path in sorted(p for p in framework.rglob("*") if p.is_file()):
         name = path.relative_to(framework)
-        # The index of the package already holds every framework resource.
-        if name.as_posix() in ("AppxManifest.xml", "resources.pri"):
+        if name.as_posix() in alone or (name.as_posix() == "resources.pri" and framework.name in CONSOLE_FRAMEWORKS):
             continue
+        if name.as_posix() == "resources.pri":
+            name = Path(framework.name + ".pri")
         copy = target / name
         if not copy.exists():
             copy.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, copy)
-        elif copy.read_bytes() != path.read_bytes():
+        elif name.as_posix() not in own and copy.read_bytes() != path.read_bytes():
             raise SystemExit(f"{framework.name}/{name.as_posix()} differs from the package's own file")
-    return re.findall(r'<Extension Category="windows\.activatableClass\.inProcessServer">.*?</Extension>', text, re.S)
+    servers = re.findall(r'<Extension Category="windows\.activatableClass\.inProcessServer">.*?</Extension>', text, re.S)
+    return [server for server in servers if re.search(r"<Path>(.*?)</Path>", server).group(1) not in own]
 
 
 def launch_server_library(data):
@@ -214,22 +239,24 @@ def launch_server_library(data):
     return data
 
 
-def package_manifest(text, routes, servers=()):
+def package_manifest(text, routes, servers=(), frameworks=CONSOLE_FRAMEWORKS):
     """Development manifest: merged frameworks, class routes and no reach outside the package."""
-    for name in CONSOLE_FRAMEWORKS:
+    for name in frameworks:
         text, found = re.subn(r'\s*<PackageDependency Name="%s" [^>]*>' % re.escape(name), "", text)
         if found != 1:
-            raise ValueError("unexpected dashboard manifest")
+            raise ValueError("unexpected package manifest")
     # windowscapabilities require a Windows-signed package. Without the others the app container
-    # has no network and no access to the user's files or microphone.
+    # has no network and no access to the user's files, microphone, location or controller settings.
     text = re.sub(r"\s*<wincap:Capability [^>]*/>", "", text)
-    text = re.sub(r'\s*<DeviceCapability Name="microphone" */>', "", text)
+    text = re.sub(r'\s*<DeviceCapability Name="(?:microphone|location)" */>', "", text)
+    text = re.sub(r'\s*<rescap:Capability Name="xboxAccessoryManagement" */>', "", text)
+    text = re.sub(r"\s*<uap:ApplicationContentUriRules>.*?</uap:ApplicationContentUriRules>", "", text, flags=re.S)
     text = re.sub(r'\s*<(?:uap:)?Capability Name="(?:privateNetworkClientServer|internetClient|internetClientServer|removableStorage|videosLibrary)" */>', "", text)
     # The console's protocols and file types must not be offered by this Windows.
     text = re.sub(r"\s*<Extensions>(?:(?!</Extensions>).)*</Extensions>(?=\s*</Application>)", "", text, flags=re.S)
     end = "\n  </Extensions>\n"
     if text.count(end) != 1 or MICROSOFT not in text:
-        raise ValueError("unexpected dashboard manifest")
+        raise ValueError("unexpected package manifest")
     entries = ["    " + server + "\n" for server in servers]
     for path, classes in sorted(routes.items()):
         names = "".join(f'<ActivatableClass ActivatableClassId="{c}" ThreadingModel="both" />' for c in classes)
@@ -274,6 +301,7 @@ def system_application(package, title, images):
     if visual is None or application is None or identity["Publisher"] != MICROSOFT:
         return None
     attribute = lambda element, *names: next((element.attrib[n] for n in names if element is not None and n in element.attrib), "")
+    protocols = sorted({match.lower() for match in re.findall(r'<(?:\w+:)?Protocol\s[^>]*?Name="([^"]+)"', text)})
     clean = lambda value: re.sub(r"\s+", " ", value or "").strip()
     name = identity["Name"]
     family, live = f"{name}_{PUBLISHER_ID}", elements.get("XboxLive")
@@ -294,7 +322,8 @@ def system_application(package, title, images):
             _image(package, attribute(elements.get("SplashScreen"), "Image"), images, tag + "_splash"),
             color, title, uuid.uuid5(uuid.NAMESPACE_URL, "xone-native:local-content:" + family),  # local, not a store identifier
             attribute(live, "PrimaryServiceConfigId") or uuid.UUID(int=0), 0, 0,
-            version[0] << 48 | version[1] << 32 | version[2] << 16 | version[3], 0, int('AppListEntry="none"' not in text)]
+            version[0] << 48 | version[1] << 32 | version[2] << 16 | version[3], 0, int('AppListEntry="none"' not in text),
+            " ".join(protocols)]
 
 
 def system_catalog(image, folder):
@@ -349,7 +378,7 @@ def compositor(system32, server, metadata, applications, target):
 
 
 def write_record(stage):
-    lines = ["xone-native-systemos-stage\t7", "source\t" + SOURCE]
+    lines = ["xone-native-systemos-stage\t9", "source\t" + SOURCE]
     for path in sorted(p for p in stage.rglob("*") if p.is_file()):
         data = path.read_bytes()
         lines.append(f"file\t{hashlib.sha256(data).hexdigest()}\t{len(data)}\t{path.relative_to(stage).as_posix()}")
@@ -360,13 +389,14 @@ def write_record(stage):
 def application(package, frameworks, system32, metadata, target):
     """One original application as a development package; returns how many classes the provider answers."""
     restore_package(package, target)
-    servers = [server for framework in frameworks for server in merge_framework(framework, target)]
+    own = {path.relative_to(target).as_posix() for path in target.rglob("*") if path.is_file()}
+    servers = [server for framework in frameworks for server in merge_framework(framework, target, own)]
     original = {c for classes in ORIGINAL_CLASSES.values() for c in classes} | set(COMPOSITOR_OWNED + SHELL_CLASSES)
-    required = sorted({*required_classes([package, *frameworks], metadata), *SHELL_SERVICES})
+    required = sorted({*required_classes([package, *frameworks], metadata), *SHELL_SERVICES, *SYSTEM_SERVICES})
     table, provided = provider_table(metadata, [c for c in required if c not in original])
     routes = dict(ORIGINAL_CLASSES, **{PROVIDER: provided + COMPOSITOR_OWNED + SHELL_CLASSES})
     manifest = target / "AppxManifest.xml"
-    manifest.write_text(package_manifest(manifest.read_text("utf-8-sig"), routes, servers), "utf-8")
+    manifest.write_text(package_manifest(manifest.read_text("utf-8-sig"), routes, servers, [f.name for f in frameworks]), "utf-8")
     table += "".join(f"O\t{name}\n" for name in SHELL_CLASSES)
     (target / "provider.tbl").write_text(table, "utf-8", newline="\n")
     for name in (*ORIGINAL_CLASSES, SHELL_LIBRARY, *ORIGINAL_SUPPORT, LAUNCH_PROXY):
@@ -393,17 +423,18 @@ def prepare(image, root):
         proxy = (system32 / LAUNCH_PROXY).read_bytes()
         if hashlib.sha256(proxy).hexdigest() != PROXY_HASH:
             raise SystemExit(f"{LAUNCH_PROXY} is not the supported build")
-        for name in CONSOLE_FRAMEWORKS:
-            restore_package(apps / name, work / name)
-        frameworks = [work / name for name in CONSOLE_FRAMEWORKS]
+        for name in {name for _, frameworks in APPLICATIONS.values() for name in frameworks}:
+            restore_package((image / "X/Apps" if name == CONTROLS else apps) / name, work / name)
         metadata = Metadata(sorted((system32 / "WinMetadata").glob("*.winmd")) +
                             sorted((apps / "XboxPurchaseHost/WinMetadata").glob("*.winmd")))
-        provided = {name: application(apps / name, frameworks, system32, metadata, stage / folder)
-                    for name, folder in ((DASHBOARD, "dashboard"), (GUIDE, "guide"))}
+        provided = {name: application(apps / name, [work / f for f in frameworks], system32, metadata, stage / folder)
+                    for folder, (name, frameworks) in APPLICATIONS.items()}
         target = stage / "dashboard"
         server = launch_server_library((system32 / SERVER_LIBRARY).read_bytes())
         applications = system_catalog(image, target / "catalog")
-        shutil.copytree(target / "catalog", stage / "guide/catalog")
+        for folder in APPLICATIONS:
+            if folder != "dashboard":
+                shutil.copytree(target / "catalog", stage / folder / "catalog")
         compositor(system32, server, metadata, target / "catalog/system.tsv", stage / "compositor")
         (stage / "compositor" / LAUNCH_PROXY).write_bytes(proxy)
         (stage / "fonts").mkdir()

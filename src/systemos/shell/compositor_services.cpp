@@ -3,6 +3,7 @@
 // the original libraries run in this process and find each other here. Stand-ins are named as such.
 #ifdef _M_X64
 #include "compositor_internal.h"
+#include "console_state.h"
 
 #include <activation.h>
 #include <appmodel.h>
@@ -124,12 +125,18 @@ bool starts(LPCWSTR text, const wchar_t* prefix) { return text && !_wcsnicmp(tex
 bool own(HKEY key) { const std::lock_guard lock(guard); return own_keys.contains(key); }
 
 LSTATUS WINAPI open_key(HKEY key, LPCWSTR name, DWORD options, REGSAM access, PHKEY out) {
+    if (const auto shared = console_state::registry_key(key, name); !shared.empty()) {
+        const LSTATUS status = RegOpenKeyExW(console_registry(), shared.c_str(), options, access, out);
+        if (!status) { const std::lock_guard lock(guard); own_keys.insert(*out); }
+        return status;
+    }
     return RegOpenKeyExW(key == HKEY_LOCAL_MACHINE && starts(name, composers) ? hive() : key, name, options, access, out);
 }
 LSTATUS WINAPI create_key(HKEY key, LPCWSTR name, DWORD, LPWSTR, DWORD, REGSAM, LPSECURITY_ATTRIBUTES, PHKEY out, LPDWORD disposition) {
-    const HKEY root = own(key) ? key : key == HKEY_CURRENT_USER && starts(name, sizing) ? hive() : nullptr;
+    const auto shared = console_state::registry_key(key, name);
+    const HKEY root = !shared.empty() ? console_registry() : own(key) ? key : key == HKEY_CURRENT_USER && starts(name, sizing) ? hive() : nullptr;
     if (!root) { log("refused: registry key %ls", name ? name : L""); return ERROR_ACCESS_DENIED; }
-    const LSTATUS status = RegCreateKeyExW(root, name, 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, out, disposition);
+    const LSTATUS status = RegCreateKeyExW(root, shared.empty() ? name : shared.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, out, disposition);
     if (!status) { const std::lock_guard lock(guard); own_keys.insert(*out); }
     return status;
 }
@@ -141,12 +148,10 @@ LSTATUS WINAPI get_value(HKEY key, LPCWSTR name, LPCWSTR value, DWORD flags, LPD
     // is on, and the view service runs as a component of this host.
     const bool on = (name && wcsstr(name, L"XConfig\\ReenableUXDefaults")) ||
                     (value && (!wcscmp(value, L"IDKOnXbox") || !wcscmp(value, L"RunAsServiceHostComponent")));
-    if (key == HKEY_LOCAL_MACHINE && name && value && data && size && *size >= sizeof(DWORD) && !_wcsicmp(name, L"System\\XConfig\\OOBEState") && !_wcsicmp(value, L"Version1")) {
-        *static_cast<DWORD*>(data) = 1; // the console's first set-up is done; otherwise it would open that application
-        *size = sizeof(DWORD);
-        return ERROR_SUCCESS;
+    if (!on || !data || !size || *size < sizeof(DWORD)) {
+        const auto shared = console_state::registry_key(key, name);
+        return shared.empty() ? RegGetValueW(key, name, value, flags, type, data, size) : RegGetValueW(console_registry(), shared.c_str(), value, flags, type, data, size);
     }
-    if (!on || !data || !size || *size < sizeof(DWORD)) return RegGetValueW(key, name, value, flags, type, data, size);
     *static_cast<DWORD*>(data) = 1;
     *size = sizeof(DWORD);
     if (type) *type = REG_DWORD;
@@ -231,6 +236,8 @@ void* accepting_factory(void* create, int slot = 6) { // its one own method crea
 
 // --- Windows Runtime classes ------------------------------------------------------------
 GetFactory provider = nullptr;
+using SetFocused = void(WINAPI*)(const wchar_t* id);
+SetFocused tell_provider = nullptr;
 std::map<std::wstring, PFNGETACTIVATIONFACTORY> served; // registered by the compositor itself
 
 bool public_class(const wchar_t* name) { // Windows' own implementation is right for these
@@ -539,8 +546,10 @@ void answer_button(bool down, DWORD controller) {
 bool open_provider() {
     const HMODULE module = LoadLibraryExW((folder / L"xone_shell_provider.dll").c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     provider = module ? reinterpret_cast<GetFactory>(GetProcAddress(module, "DllGetActivationFactory")) : nullptr;
-    return provider != nullptr;
+    tell_provider = module ? reinterpret_cast<SetFocused>(GetProcAddress(module, "SetFocusedApplication")) : nullptr;
+    return provider && tell_provider;
 }
+void tell_focus(const Application& application) { if (tell_provider) tell_provider(application.id); }
 IUnknown* create_message_session() {
     static const auto create = reinterpret_cast<HRESULT(WINAPI*)(IUnknown**)>(windows_export(L"CoreMessaging.dll", "CoreUICreate"));
     IUnknown* session = nullptr;

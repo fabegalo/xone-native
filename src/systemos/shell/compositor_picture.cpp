@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// The compositor's output and the live pictures of the dashboard and the Guide. The console's screen
+// The compositor's output and the live pictures of the original applications. The console's screen
 // target becomes the host's window. The applications' own windows stay outside the visible screen,
 // where they still draw and take input, and the Windows compositor shares their pictures as visuals.
 #ifdef _M_X64
@@ -28,7 +28,7 @@ struct Picture {
     HWND content = nullptr;                 // the window it was taken of
     std::atomic<HWND> released{nullptr};    // the application's own window, once it is out of the frame
 };
-Picture pictures[] = {{applications[0]}, {applications[1]}};
+Picture pictures[application_count] = {{applications[0]}, {applications[1]}, {applications[2]}};
 std::mutex guard;                 // the members above except `frame`, and those below
 std::map<HANDLE, Picture*> requested; // handles given for a window's picture
 ComPtr<IDCompositionDesktopDevice> device;
@@ -251,17 +251,20 @@ void watch_windows() {
         SetWinEventHook(event, event, nullptr, on_window_event, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 }
 
-HWND dashboard() { return live(pictures[0].frame); }
-HWND guide() { return live(pictures[1].frame); }
+HWND dashboard() { return live(pictures[dashboard_index].frame); }
+HWND guide() { return live(pictures[guide_index].frame); }
 HWND focused() {
-    if (focus != &applications[1]) return dashboard();
-    const HWND own = live(pictures[1].released);
-    return own ? own : guide();
+    const Application* const chosen = focus;
+    if (!chosen) return dashboard();
+    const auto& picture = pictures[chosen - applications];
+    const HWND own = live(picture.released), frame = live(picture.frame);
+    return own ? own : frame ? frame : dashboard();
 }
-bool guide_open() { return focus == &applications[1]; }
+bool guide_open() { return focus == &applications[guide_index]; }
+bool application_open() { const Application* const chosen = focus; return chosen > &applications[guide_index] && live(pictures[chosen - applications].frame); }
 void cover_title(bool covered) {
     const std::lock_guard lock(guard);
-    IDCompositionVisual* const hidden[] = {pictures[0].container.Get(), backdrop};
+    IDCompositionVisual* const hidden[] = {pictures[dashboard_index].container.Get(), backdrop};
     if (covered == covering || !above || !root || !hidden[0] || !hidden[1] || !device) return;
     const D2D_RECT_F nothing{};
     HRESULT hr = S_OK;
@@ -276,28 +279,27 @@ bool owns(HWND window) {
     for (const auto& picture : pictures) if (window && (window == picture.frame || window == picture.released)) return true;
     return false;
 }
-bool dashboard_shown() { const std::lock_guard lock(guard); return pictures[0].thumbnail != nullptr; }
+bool dashboard_shown() { const std::lock_guard lock(guard); return pictures[dashboard_index].thumbnail != nullptr; }
 // The session has one entry in Alt+Tab and on the taskbar: the dashboard's. Explorer decides that for applications
-// like these, only its own unpublished interfaces ask it, and it lists the Guide again whenever the Guide opens.
+// like these, only its own unpublished interfaces ask it, and it lists the others again whenever they open.
 void keep_unlisted(HWND window) {
-    static ComPtr<IUnknown> view;
-    static HWND known = nullptr;
-    static ULONGLONG next = 0;
-    if (!window || GetTickCount64() < next) return;
+    struct Entry { ComPtr<IUnknown> view; ULONGLONG next = 0; };
+    static std::map<HWND, Entry> known;
+    if (!window) return;
+    auto& [view, next] = known[window];
+    if (GetTickCount64() < next) return;
     next = GetTickCount64() + 250;
     constexpr int view_for_window = 6, get_listed = 27, set_listed = 28;
-    if (window != known) {
+    if (!view) {
         constexpr CLSID explorer = {0xc2f03a33, 0x21f5, 0x47fa, {0xb4, 0xbb, 0x15, 0x63, 0x62, 0xa2, 0xf2, 0x39}};
         constexpr GUID collection = {0x1841c6d7, 0x4f9d, 0x42c0, {0xaf, 0x41, 0x87, 0x47, 0x53, 0x8f, 0x10, 0xe5}};
         constexpr GUID application_view = {0x372e1d3b, 0x38d3, 0x42e4, {0xa1, 0x5b, 0x8a, 0xb2, 0xb1, 0x78, 0xf5, 0x13}};
         ComPtr<IServiceProvider> services;
         ComPtr<IUnknown> views, found;
-        view.Reset();
         if (FAILED(CoCreateInstance(explorer, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&services))) ||
             FAILED(services->QueryService(collection, collection, reinterpret_cast<void**>(views.GetAddressOf()))) ||
             FAILED(invoke(views.Get(), view_for_window, window, found.GetAddressOf())) || !found ||
             FAILED(found->QueryInterface(application_view, reinterpret_cast<void**>(view.GetAddressOf())))) return; // not there yet
-        known = window;
     }
     int listed = 0;
     if (view && SUCCEEDED(invoke(view.Get(), get_listed, &listed)) && listed == 1) invoke(view.Get(), set_listed, 0);
@@ -305,8 +307,7 @@ void keep_unlisted(HWND window) {
 // A console shows the Guide's window only while the Guide is open, and becoming visible is what makes it slide in.
 // Its frame serves until the first opening: minimized again later, it would drop what the Guide has drawn.
 void show_guide(bool open) {
-    const HWND frame = guide(), own = live(pictures[1].released);
-    keep_unlisted(frame);
+    const HWND frame = guide(), own = live(pictures[guide_index].released);
     if (own) {
         if ((IsWindowVisible(own) != FALSE) != open) ShowWindow(own, open ? SW_SHOW : SW_HIDE);
     } else if (frame && open && IsIconic(frame)) ShowWindow(frame, SW_RESTORE);
@@ -314,11 +315,12 @@ void show_guide(bool open) {
 }
 void update() {
     show_guide(guide_open());
+    for (auto& picture : pictures) if (&picture != &pictures[dashboard_index]) keep_unlisted(live(picture.frame));
     for (auto& picture : pictures) {
         const HWND window = live(picture.frame);
         if (!window) continue;
         on_window_event(nullptr, 0, window, OBJID_WINDOW, CHILDID_SELF, 0, 0);
-        const bool left_now = &picture == &pictures[1] && guide_open() && release_content(picture);
+        const bool left_now = &picture == &pictures[guide_index] && guide_open() && release_content(picture);
         const HWND own = live(picture.released), inner = own ? own : content(window);
         const std::lock_guard lock(guard);
         if (inner && (inner != picture.content || left_now)) take_picture(picture);

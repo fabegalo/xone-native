@@ -7,6 +7,7 @@
 #include "console_proxy.h"
 #include "console_state.h"
 
+#include <aclapi.h>
 #include <roapi.h>
 #include <sddl.h>
 #include <userenv.h>
@@ -160,26 +161,70 @@ void hide_guide() {
     if (SUCCEEDED(hr)) hr = guide ? invoke(guide.Get(), hide_slot) : E_NOINTERFACE;
     log("hiding the Guide: 0x%08lx", hr);
 }
+void leave(std::size_t application) {
+    renew(applications[application]);
+    if (focus != &applications[application]) return;
+    const auto& server = console_proxy::shared[0];
+    constexpr int activate = 6; // the server's side of ApplicationManagement.ActivateApplicationEx
+    ComPtr<IActivationFactory> factory;
+    ComPtr<IUnknown> management;
+    UINT32 event = 0;
+    HRESULT hr = registered_factory(Microsoft::WRL::Wrappers::HStringReference(server.name, static_cast<unsigned>(wcslen(server.name))).Get(), &factory);
+    if (SUCCEEDED(hr)) hr = factory->QueryInterface(server.interfaces[0], reinterpret_cast<void**>(management.GetAddressOf()));
+    const Microsoft::WRL::Wrappers::HStringReference home(applications[dashboard_index].id, static_cast<unsigned>(wcslen(applications[dashboard_index].id)));
+    if (SUCCEEDED(hr)) hr = invoke(management.Get(), activate, home.Get(), HSTRING{}, 0, static_cast<IUnknown*>(nullptr), 0u, HSTRING{}, &event);
+    log("%s is gone, back to the dashboard: 0x%08lx", applications[application].label, hr);
+}
 bool take_home() { return home_wanted.exchange(false); }
 LONG NTAPI publish_state(Word name, void*, const void* data, DWORD size, const void*) {
-    static std::mutex guard;
-    static std::map<Word, DWORD> changes;
-    if (!console_state::console_only(name) || size > console_state::largest) { log("refused: state %016llx", name); return 0; }
-    const std::lock_guard lock(guard);
-    const DWORD change = ++changes[name];
-    for (const auto& exchange : titles.exchanges) { // replaced as a whole, so that no reader sees half of it
-        const auto place = exchange / console_state::file(name);
-        auto draft = place;
-        draft += L".new";
-        std::ofstream out(draft, std::ios::binary | std::ios::trunc);
-        out.write(reinterpret_cast<const char*>(&change), sizeof change);
-        if (size) out.write(static_cast<const char*>(data), size);
-        out.close();
-        if (!out || !MoveFileExW(draft.c_str(), place.c_str(), MOVEFILE_REPLACE_EXISTING)) log("state %016llx was not written: %lu", name, GetLastError());
-    }
-    log("state %016llx, change %lu, %lu bytes", name, change, size);
+    if (const DWORD change = console_state::write(titles.console.wstring(), name, data, size)) log("state %016llx, change %lu, %lu bytes", name, change, size);
+    else log("refused: state %016llx: %lu", name, GetLastError());
     if (name == dashboard_activation) home_wanted = true;
     return 0;
+}
+
+namespace {
+HRESULT for_containers(const wchar_t* rule, std::wstring& out) { // the same access rule for each application's container
+    for (const auto& application : applications) {
+        PSID package = nullptr;
+        LPWSTR text = nullptr;
+        if (const HRESULT hr = DeriveAppContainerSidFromAppContainerName(application.family, &package); FAILED(hr)) return hr;
+        const bool named = ConvertSidToStringSidW(package, &text) != FALSE;
+        FreeSid(package);
+        if (!named) return HRESULT_FROM_WIN32(GetLastError());
+        out += rule + std::wstring(text) + L")";
+        LocalFree(text);
+    }
+    return S_OK;
+}
+HKEY shared_registry = nullptr;
+} // namespace
+HKEY console_registry() { return shared_registry; }
+bool share_console(const std::filesystem::path& place, std::string& error) {
+    std::error_code failed;
+    std::filesystem::create_directories(place, failed);
+    for (const auto& entry : std::filesystem::directory_iterator(place, failed))
+        if (entry.path().extension() != L".hiv" && entry.path().native().find(console_state::extension) != std::wstring::npos) std::filesystem::remove(entry.path(), failed);
+    // Windows lets every container use the keys of such a hive, so who may open the file decides. The containers run
+    // at the low integrity level, which the folder carries as well.
+    std::wstring packages, rules = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)";
+    LSTATUS status = HRESULT_CODE(for_containers(L"(A;OICI;0x1301bf;;;", packages));
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!status && !ConvertStringSecurityDescriptorToSecurityDescriptorW((rules + packages + L"S:(ML;OICI;NW;;;LW)").c_str(), SDDL_REVISION_1, &descriptor, nullptr)) status = static_cast<LSTATUS>(GetLastError());
+    if (!status) {
+        BOOL present = FALSE, defaulted = FALSE;
+        PACL access = nullptr, label = nullptr;
+        GetSecurityDescriptorDacl(descriptor, &present, &access, &defaulted);
+        GetSecurityDescriptorSacl(descriptor, &present, &label, &defaulted);
+        status = static_cast<LSTATUS>(SetNamedSecurityInfoW(const_cast<wchar_t*>(place.c_str()), SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION, nullptr, nullptr, access, label));
+        LocalFree(descriptor);
+    }
+    if (!status) status = RegLoadAppKeyW((place / console_state::registry_file).c_str(), &shared_registry, KEY_ALL_ACCESS, 0, 0);
+    const DWORD done = 1; // the console's first set-up is done; otherwise the compositor would open that application
+    if (!status) status = RegSetKeyValueW(shared_registry, L"System\\XConfig\\OOBEState", L"Version1", REG_DWORD, &done, sizeof done);
+    if (status) error = "cannot open the console's shared settings: Win32 " + std::to_string(status);
+    return !status;
 }
 
 bool admit_applications(std::string& error) {
@@ -190,18 +235,9 @@ bool admit_applications(std::string& error) {
         return false;
     };
     // Local calls (3) from this user, the system, administrators and the applications' own containers; no other one.
-    std::wstring rules = L"O:PSG:BUD:(A;;3;;;PS)(A;;3;;;SY)(A;;3;;;BA)";
-    for (const auto& application : applications) {
-        PSID package = nullptr;
-        LPWSTR text = nullptr;
-        if (const HRESULT hr = DeriveAppContainerSidFromAppContainerName(application.family, &package); FAILED(hr)) return refuse(hr);
-        const bool named = ConvertSidToStringSidW(package, &text) != FALSE;
-        FreeSid(package);
-        if (!named) return refuse(HRESULT_FROM_WIN32(GetLastError()));
-        rules += L"(A;;3;;;" + std::wstring(text) + L")";
-        LocalFree(text);
-    }
-    rules += L"S:(ML;;NX;;;LW)";
+    std::wstring packages, rules = L"O:PSG:BUD:(A;;3;;;PS)(A;;3;;;SY)(A;;3;;;BA)";
+    if (const HRESULT hr = for_containers(L"(A;;3;;;", packages); FAILED(hr)) return refuse(hr);
+    rules += packages + L"S:(ML;;NX;;;LW)";
     PSECURITY_DESCRIPTOR relative = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(rules.c_str(), SDDL_REVISION_1, &relative, nullptr)) return refuse(HRESULT_FROM_WIN32(GetLastError()));
     // COM takes the absolute form. The parts live as long as the process.

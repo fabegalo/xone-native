@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // The console's own library of settings, utilities and state notices (xbox.shell.api.dll), running inside an
 // original application. The library is unchanged; what it asks for and Windows lacks is answered here and in
-// provider_settings.cpp. Console-only states come from the compositor (console_state.h), Windows' own ones
-// are read, and nothing is published.
+// provider_settings.cpp. Console-only states pass between the session's applications and the compositor
+// (console_state.h), Windows' own ones are read, and nothing is published to Windows.
 #include "console_state.h"
 #include "provider_state.h"
 
 #include <roapi.h>
+#include <array>
 
 #include <condition_variable>
 #include <cstring>
@@ -18,28 +19,41 @@
 #include <vector>
 
 namespace provider_state {
+std::size_t redirect_imports(HMODULE module, const std::vector<Redirect>& functions) {
+    auto* const base = reinterpret_cast<unsigned char*>(module);
+    const auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const auto* directories = headers->OptionalHeader.DataDirectory;
+    std::size_t found = 0;
+    bool writable = true;
+    const auto replace = [&](DWORD names, DWORD slots) {
+        const auto* name = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + names);
+        auto* slot = reinterpret_cast<void**>(base + slots);
+        for (; name->u1.AddressOfData; ++name, ++slot) for (const auto& [wanted, function] : functions) {
+            if (IMAGE_SNAP_BY_ORDINAL64(name->u1.Ordinal) || strcmp(reinterpret_cast<const char*>(base + name->u1.AddressOfData + 2), wanted)) continue;
+            DWORD protection;
+            if (!VirtualProtect(slot, sizeof *slot, PAGE_READWRITE, &protection)) { writable = false; return; }
+            *slot = function;
+            VirtualProtect(slot, sizeof *slot, protection, &protection);
+            ++found;
+        }
+    };
+    if (directories[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress)
+        for (const auto* d = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + directories[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress); d->Name; ++d) replace(d->OriginalFirstThunk, d->FirstThunk);
+    if (directories[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].VirtualAddress)
+        for (const auto* d = reinterpret_cast<const IMAGE_DELAYLOAD_DESCRIPTOR*>(base + directories[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].VirtualAddress); d->DllNameRVA; ++d) replace(d->ImportNameTableRVA, d->ImportAddressTableRVA);
+    return writable ? found : 0;
+}
+
 namespace {
 using Byte = unsigned char;
+using console_state::State;
 using Name = unsigned long long;
 using Callback = LONG(NTAPI*)(Name, DWORD stamp, void* type, void* context, const void* data, DWORD size);
 constexpr LONG too_small = static_cast<LONG>(0xC0000023);
 constexpr Name network_status = 0x19890c35a3bd6075;
 std::wstring folder; // of the files
 
-struct State { DWORD stamp = 0; std::vector<Byte> data; };
-State read(Name name) { // a state nobody has written is empty, with change number zero
-    State state;
-    const HANDLE file = CreateFileW((folder + console_state::file(name)).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return state;
-    Byte content[sizeof(DWORD) + console_state::largest];
-    DWORD size = 0;
-    if (ReadFile(file, content, sizeof content, &size, nullptr) && size >= sizeof(DWORD)) {
-        memcpy(&state.stamp, content, sizeof(DWORD));
-        state.data.assign(content + sizeof(DWORD), content + size);
-    }
-    CloseHandle(file);
-    return state;
-}
+State read(Name name) { return console_state::read(folder + console_state::file(name)); }
 
 struct Watcher { Name name; Callback callback; void *type, *context; DWORD stamp; std::thread::id calling; bool ended; };
 std::mutex guard;
@@ -53,12 +67,12 @@ void deliver() {
         const State state = read(watcher->name);
         {
             const std::lock_guard lock(guard);
-            if (watcher->ended || !state.stamp || state.stamp == watcher->stamp) continue;
-            watcher->stamp = state.stamp;
+            if (watcher->ended || !state.change || state.change == watcher->stamp) continue;
+            watcher->stamp = state.change;
             watcher->calling = std::this_thread::get_id();
         }
-        log("state %016llx, change %lu, %zu bytes", watcher->name, state.stamp, state.data.size());
-        watcher->callback(watcher->name, state.stamp, watcher->type, watcher->context, state.data.data(), static_cast<DWORD>(state.data.size()));
+        log("state %016llx, change %lu, %zu bytes", watcher->name, state.change, state.data.size());
+        watcher->callback(watcher->name, state.change, watcher->type, watcher->context, state.data.data(), static_cast<DWORD>(state.data.size()));
         { const std::lock_guard lock(guard); watcher->calling = {}; }
         called.notify_all();
     }
@@ -116,8 +130,8 @@ LONG NTAPI query(const Name* name, void* type, const void* scope, DWORD* stamp, 
     }
     const State state = read(*name);
     const DWORD needed = static_cast<DWORD>(state.data.size()), room = std::exchange(*size, needed);
-    *stamp = state.stamp;
-    if (*name == network_status && !state.stamp && room) { // a console has always written it; all zeros is "not connected"
+    *stamp = state.change;
+    if (*name == network_status && !state.change && room) { // a console has always written it; all zeros is "not connected"
         *stamp = 1;
         memset(buffer, 0, *size = room);
         return 0;
@@ -132,11 +146,12 @@ LONG NTAPI query_with(DWORD* stamp, Name name, Callback callback, void* context,
         if (status >= 0) return status;
     }
     const State state = read(name);
-    *stamp = state.stamp;
-    return callback(name, state.stamp, type, context, state.data.data(), static_cast<DWORD>(state.data.size()));
+    *stamp = state.change;
+    return callback(name, state.change, type, context, state.data.data(), static_cast<DWORD>(state.data.size()));
 }
-LONG NTAPI publish(Name name, void*, const void*, DWORD size, const void*) {
-    log("not published: state %016llx, %lu bytes", name, size);
+LONG NTAPI publish(Name name, void*, const void* data, DWORD size, const void*) {
+    if (const DWORD change = console_state::write(folder, name, data, size)) log("told: state %016llx, change %lu, %lu bytes", name, change, size);
+    else log("not told: state %016llx, %lu bytes: %lu", name, size, GetLastError());
     return 0;
 }
 
@@ -155,7 +170,33 @@ HRESULT WINAPI application_capabilities(LPCWSTR, PSID** sids, DWORD* count, void
 
 // Its services run on a console only. Windows has some of the same name, which hold the user's own games and
 // Xbox account, so the library reaches no other process: just helpers that load into this one.
+// The console's Xbox Live service is one of them. Of it this answers only the clock: the time is the one Windows
+// keeps, so the console never offers to set it. Anything else fails as it does without the service.
+constexpr GUID xbox_live_service = {0x0134a8b2, 0x3407, 0x4b45, {0xad, 0x25, 0xe9, 0xf7, 0xc9, 0x2a, 0x80, 0xbc}};
+constexpr GUID xbox_live_contract = {0x097ad6b8, 0x203b, 0x4506, {0xa5, 0x09, 0x02, 0xe4, 0xb1, 0x1b, 0x6b, 0xb5}};
+constexpr std::size_t xbox_live_methods = 85, xbox_live_time = 25; // IXblAuthManager in XblAuthManagerProxy.dll
+HRESULT WINAPI service_absent() { return REGDB_E_CLASSNOTREG; }
+HRESULT WINAPI service_time(void*, SYSTEMTIME* now, BOOL* trusted) { GetSystemTime(now); *trusted = TRUE; return S_OK; }
+HRESULT WINAPI service_query(void* self, REFIID iid, void** out) {
+    const bool known = iid == xbox_live_contract || iid == __uuidof(IUnknown);
+    *out = known ? self : nullptr;
+    return known ? S_OK : E_NOINTERFACE;
+}
+ULONG WINAPI service_reference(void*) { return 1; } // it lives as long as the process
+void* xbox_live() {
+    static auto methods = [] {
+        std::array<void*, xbox_live_methods> all;
+        all.fill(reinterpret_cast<void*>(service_absent));
+        all[0] = reinterpret_cast<void*>(service_query);
+        all[1] = all[2] = reinterpret_cast<void*>(service_reference);
+        all[xbox_live_time] = reinterpret_cast<void*>(service_time);
+        return all;
+    }();
+    static void* object = methods.data();
+    return &object;
+}
 HRESULT WINAPI create_instance(REFCLSID id, IUnknown* outer, DWORD, REFIID iid, void** out) {
+    if (id == xbox_live_service && !outer) return service_query(xbox_live(), iid, out);
     const HRESULT hr = CoCreateInstance(id, outer, CLSCTX_INPROC_SERVER, iid, out);
     if (FAILED(hr)) log("service not reached: %08lx-%04x -> 0x%08lx", id.Data1, id.Data2, hr);
     return hr;
@@ -183,45 +224,50 @@ UINT WINAPI windows_folder(LPWSTR out, UINT size) {
     return static_cast<UINT>(package.size());
 }
 
+// The console's libraries apply several settings to the system they run on: clock, time zone, region, languages,
+// computer name, high contrast, mouse buttons. Here that is the user's Windows, which no console application may change.
+BOOL WINAPI windows_kept() {
+    log("refused: a change of Windows' own settings");
+    SetLastError(ERROR_ACCESS_DENIED);
+    return FALSE;
+}
+LONG WINAPI languages_kept() {
+    log("refused: a change of Windows' languages");
+    return static_cast<LONG>(0xC0000022); // STATUS_ACCESS_DENIED
+}
+BOOL WINAPI system_parameters(UINT action, UINT value, void* data, UINT flags) {
+    return action == SPI_GETHIGHCONTRAST ? SystemParametersInfoW(action, value, data, flags) : windows_kept();
+}
+bool redirect_globalization(HMODULE module) {
+    std::vector<Redirect> functions;
+    for (const auto& call : registry_calls) for (const char* used : {"RegOpenKeyExW", "RegGetValueW", "RegCreateKeyExW"}) if (!strcmp(call.name, used)) functions.push_back(call);
+    for (const char* name : {"SetDynamicTimeZoneInformation", "SetUserGeoID", "AdjustTokenPrivileges"}) functions.push_back({name, reinterpret_cast<void*>(windows_kept)});
+    for (const char* name : {"NtSetDefaultUILanguage", "RtlpSetPreferredUILanguages", "NlsUpdateLocale", "SetUserLanguagesInternal"}) functions.push_back({name, reinterpret_cast<void*>(languages_kept)});
+    return module && functions.size() == 10 && redirect_imports(module, functions) == functions.size();
+}
+
 bool redirect(HMODULE module) {
     std::vector<Redirect> functions(std::begin(registry_calls), std::end(registry_calls));
     functions.insert(functions.end(), {{"QueryApplicationCapabilities", reinterpret_cast<void*>(application_capabilities)}, {"CoCreateInstance", reinterpret_cast<void*>(create_instance)}, {"QuirkIsEnabled", reinterpret_cast<void*>(compatibility)},
         {"GetTokenInformation", reinterpret_cast<void*>(token_information)}, {"GetSystemWindowsDirectoryW", reinterpret_cast<void*>(windows_folder)},
         {"RtlSubscribeWnfStateChangeNotification", reinterpret_cast<void*>(subscribe)}, {"RtlUnsubscribeWnfNotificationWaitForCompletion", reinterpret_cast<void*>(unsubscribe)},
         {"RtlUnsubscribeWnfStateChangeNotification", reinterpret_cast<void*>(unsubscribe_later)}, {"NtQueryWnfStateData", reinterpret_cast<void*>(query)},
-        {"RtlQueryWnfStateData", reinterpret_cast<void*>(query_with)}, {"RtlPublishWnfStateData", reinterpret_cast<void*>(publish)}});
-    auto* const base = reinterpret_cast<Byte*>(module);
-    const auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
-    const auto* directories = headers->OptionalHeader.DataDirectory;
-    std::size_t found = 0;
-    bool writable = true;
-    const auto replace = [&](DWORD names, DWORD slots) {
-        const auto* name = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + names);
-        auto* slot = reinterpret_cast<void**>(base + slots);
-        for (; name->u1.AddressOfData; ++name, ++slot) for (const auto& [wanted, function] : functions) {
-            if (IMAGE_SNAP_BY_ORDINAL64(name->u1.Ordinal) || strcmp(reinterpret_cast<const char*>(base + name->u1.AddressOfData + 2), wanted)) continue;
-            DWORD protection;
-            if (!VirtualProtect(slot, sizeof *slot, PAGE_READWRITE, &protection)) { writable = false; return; }
-            *slot = function;
-            VirtualProtect(slot, sizeof *slot, protection, &protection);
-            ++found;
-        }
-    };
-    for (const auto* d = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + directories[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress); d->Name; ++d) replace(d->OriginalFirstThunk, d->FirstThunk);
-    for (const auto* d = reinterpret_cast<const IMAGE_DELAYLOAD_DESCRIPTOR*>(base + directories[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].VirtualAddress); d->DllNameRVA; ++d) replace(d->ImportNameTableRVA, d->ImportAddressTableRVA);
-    return writable && found == functions.size();
+        {"RtlQueryWnfStateData", reinterpret_cast<void*>(query_with)}, {"RtlPublishWnfStateData", reinterpret_cast<void*>(publish)},
+        {"SystemParametersInfoW", reinterpret_cast<void*>(system_parameters)}, {"SetComputerNameExW", reinterpret_cast<void*>(windows_kept)}, {"AdjustTokenPrivileges", reinterpret_cast<void*>(windows_kept)}});
+    return redirect_imports(module, functions) == functions.size();
 }
 } // namespace
 
-HRESULT original_class(HSTRING name, const std::wstring& library, const std::wstring& exchange, IActivationFactory** out) {
+HRESULT original_class(HSTRING name, const std::wstring& library, IActivationFactory** out) {
     static const HMODULE module = [&]() -> HMODULE {
-        folder = exchange;
         package = library.substr(0, library.find_last_of(L'\\'));
-        open_registry(exchange + L"..\\..\\LocalState\\console-settings.hiv");
+        folder = package.substr(0, package.find_last_of(L'\\')); // <console root>/systemos/<package> -> <console root>/console
+        folder = folder.substr(0, folder.find_last_of(L'\\') + 1) + console_state::folder_name + L"\\";
+        open_registry(folder + console_state::registry_file);
         added = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         changed = FindFirstChangeNotificationW(folder.c_str(), FALSE, FILE_NOTIFY_CHANGE_FILE_NAME);
         const HMODULE loaded = LoadLibraryExW(library.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-        const HANDLE thread = loaded && added && changed != INVALID_HANDLE_VALUE && redirect(loaded) ? CreateThread(nullptr, 0, watch, nullptr, 0, nullptr) : nullptr;
+        const HANDLE thread = loaded && added && changed != INVALID_HANDLE_VALUE && redirect(loaded) && redirect_globalization(LoadLibraryExW((package + L"\\consoleglobalization.dll").c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)) ? CreateThread(nullptr, 0, watch, nullptr, 0, nullptr) : nullptr;
         if (!thread) { log("the console's state library is not usable: %lu", GetLastError()); return nullptr; }
         CloseHandle(thread);
         return loaded;

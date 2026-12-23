@@ -7,6 +7,7 @@
 #include "../../graphics/presentation/era_display.h"
 #include "../services/era_winrt_classes.h"
 #include "../loader/title_modules.h"
+#include "../../graphics/original/driver_host.h"
 #include "xboxone_native/appmodel.h"
 #include "../../platform/file_path.h"
 #include "../../content/sha256.h"
@@ -356,6 +357,10 @@ struct GpuBacking {
     bool retiring = false;
     UINT esram_page = UINT_MAX;
     unsigned gpu_pins = 0;
+    bool watched=false; // Windows notes which pages the processor writes: the original graphics driver's memory only
+    bool known=false; // to the renderer
+    bool vacant=false; // the title does not have it now: see keep_spare
+    ULONGLONG committed_at=0; // GetTickCount64
     bool transport_only=false; // No guest raw binding has fixed the canonical buffer capabilities yet.
     Microsoft::WRL::ComPtr<ID3D12Heap> heap;
     Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
@@ -381,6 +386,8 @@ struct TitleRegion : GpuBacking {
     SIZE_T physical_bytes = 0;
     bool graphics;
     bool xmem = false;
+    bool large_pages = false; // reserved in 4 MiB pages
+    bool spare = false; // given back: see keep_spare
     bool host_shadow = false; // Adapter storage: physical backing is real; console quota is unchanged.
     ULONGLONG attributes = 0;
     std::map<std::uintptr_t, GpuBacking> commits;
@@ -419,6 +426,8 @@ void detach_gpu_tracking(GpuWindow& window);
 HRESULT reset_gpu_windows(const std::vector<GpuWindow*>& affected);
 void forget_tracked_addresses(std::uintptr_t start,SIZE_T size);
 constexpr UINT64 title_budget = 0x140000000ull;
+std::atomic<UINT64> graphics_shape{1}; // grows when graphics memory is committed or goes away
+void (*release_gpu_memory)(std::uintptr_t) = nullptr;
 UINT64 title_committed = 0; // Guarded by memory_mutex, including retiring allocations.
 
 bool memory_capacity(UINT64 extra, UINT64* total = nullptr, UINT64* available = nullptr,bool host_shadow=false) {
@@ -534,14 +543,14 @@ void* allocate_xmem_default(SIZE_T size, ULONGLONG attributes,bool host_shadow) 
     const auto type = (attributes >> 29) & 15;
     const bool audio = attributes == 0xec810000ull; // AcpHal 11295 XMem layout.
     if(host_shadow && (!type || audio)){SetLastError(ERROR_INVALID_PARAMETER);return nullptr;}
-    if (!size || page > 1 || (type > 6 && !audio)) {
+    if (!size || page > 2 || (page == 2 && !type) || (type > 6 && !audio)) {
         SetLastError(ERROR_NOT_SUPPORTED); return nullptr;
     }
     constexpr SIZE_T granularity = 65536;
     if (size > SIZE_MAX - (granularity - 1)) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     const SIZE_T bytes = (size + granularity - 1) & ~(granularity - 1);
     MEM_ADDRESS_REQUIREMENTS address{};
-    address.Alignment = SIZE_T{1} << (alignment < 16 ? 16 : alignment);
+    address.Alignment = SIZE_T{1} << (page == 2 && alignment < 22 ? 22 : alignment < 16 ? 16 : alignment); // page 2: 4 MiB
     if (audio) {
         // Software ACP uses real 32-bit CPU VAs as its address space. These
         // are not fabricated physical ACP addresses or a second memory pool.
@@ -572,6 +581,7 @@ void* allocate_xmem_default(SIZE_T size, ULONGLONG attributes,bool host_shadow) 
     region.xmem = true;
     region.host_shadow = host_shadow;
     region.attributes = attributes;
+    region.large_pages = page == 2;
     try {
         title_regions.emplace(reinterpret_cast<std::uintptr_t>(result), std::move(region));
     } catch (const std::bad_alloc&) {
@@ -586,12 +596,20 @@ void* allocate_xmem_default(SIZE_T size, ULONGLONG attributes,bool host_shadow) 
     } else title_committed += bytes;
     return result;
 }
+// Under the original graphics driver, graphics memory comes from the title's own kernelx.dll, which shares its 4 MiB
+// blocks among small requests; the pages it asks for are this runtime's (title_kernel.cpp).
+template<class Function> Function original_xmem(const char* name,ULONGLONG attributes) {
+    const auto type=(attributes>>29)&15;
+    return type>=1 && type<=6 && graphics::original::enabled() && uses_title_kernel() ? reinterpret_cast<Function>(resolve_title_kernel(name)) : nullptr;
+}
 void* WINAPI era_XMemAllocDefault(SIZE_T size,ULONGLONG attributes) {
+    if(const auto original=original_xmem<XAlloc>("XMemAllocDefault",attributes))return original(size,attributes);
     return allocate_xmem_default(size,attributes,false);
 }
 
 void WINAPI era_XMemFreeDefault(void* address, ULONGLONG attributes) {
     if (!address) return;
+    if(const auto original=original_xmem<XFree>("XMemFreeDefault",attributes))return original(address,attributes);
     std::lock_guard lock(memory_mutex);
     auto region = title_regions.find(reinterpret_cast<std::uintptr_t>(address));
     // Allocation layout must match; object/allocator tags do not change backing.
@@ -664,9 +682,15 @@ bool unmap_graphics_backing(std::uintptr_t address, GpuBacking& backing) {
     const auto suspended=suspend_dirty_pages(address,backing.size);
     if(FAILED(suspended)){SetLastError(HRESULT_CODE(suspended));return false;}
     backing.buffer.Reset(); backing.heap.Reset(); backing.device.Reset();
-    const auto unmap = host_unmap2();
-    if (!unmap) { SetLastError(ERROR_NOT_SUPPORTED); return false; }
-    if (!unmap(GetCurrentProcess(), reinterpret_cast<void*>(address), MEM_PRESERVE_PLACEHOLDER)) return false;
+    if (backing.watched) {
+        // Memory opened for the GPU a moment ago stays, even unused, until the work the GPU had by then is done.
+        for (const ULONGLONG start = GetTickCount64(); !VirtualFree(reinterpret_cast<void*>(address), backing.size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER); Sleep(1))
+            if (GetLastError() != ERROR_INVALID_PARAMETER || GetTickCount64() - start > 5000) return false;
+    } else {
+        const auto unmap = host_unmap2();
+        if (!unmap) { SetLastError(ERROR_NOT_SUPPORTED); return false; }
+        if (!unmap(GetCurrentProcess(), reinterpret_cast<void*>(address), MEM_PRESERVE_PLACEHOLDER)) return false;
+    }
     // Only the removed view changes. Other virtual addresses of these physical
     // pages retain their protection, GPU ownership and any unpublished bytes.
     if(!aliases.empty() && MemoryTiming::enabled()) {
@@ -689,25 +713,111 @@ bool unmap_graphics_backing(std::uintptr_t address, GpuBacking& backing) {
 }
 
 // MEM_TITLE selects title ownership; keep the requested address/protection.
+// Titles give the same pieces back and ask for them again every frame. On the console that only changes page tables;
+// here the GPU's hold on the memory would be undone and made anew. So a whole reservation the GPU has open is set
+// aside for the next request of its size, which finds it zeroed like new memory. Guarded by memory_mutex.
+constexpr SIZE_T spare_limit = 64u << 20;
+std::vector<std::uintptr_t> spare_regions; // oldest first
+SIZE_T spare_bytes = 0;
+BOOL free_title_memory(LPVOID address, SIZE_T size, DWORD type);
+void set_vacant(TitleRegion& region, GpuBacking& memory, bool vacant) { // what is vacant does not count as the title's
+    if (memory.vacant == vacant) return;
+    memory.vacant = vacant;
+    if (vacant) { region.physical_bytes -= memory.size; title_committed -= memory.size; }
+    else { region.physical_bytes += memory.size; title_committed += memory.size; }
+    ++region.residency_generation;
+}
+bool keep_spare(std::uintptr_t at) {
+    if (!graphics::original::enabled()) return false;
+    std::lock_guard lock(memory_mutex);
+    const auto found = title_regions.find(at);
+    if (found == title_regions.end()) return false;
+    auto& region = found->second;
+    if (!region.graphics || region.xmem || region.host_shadow || region.spare || region.gpu_pins || region.size > spare_limit || region.commits.size() != 1) return false;
+    auto& [base, memory] = *region.commits.begin();
+    if (base != at || memory.size != region.size || !memory.watched || !memory.buffer || memory.retiring || memory.gpu_pins) return false;
+    set_vacant(region, memory, true);
+    region.spare = true;
+    spare_regions.push_back(at);
+    spare_bytes += region.size;
+    return true;
+}
+void leave_spares(std::vector<std::uintptr_t>::iterator which) {
+    auto& region = title_regions.at(*which);
+    region.spare = false;
+    spare_bytes -= region.size;
+    spare_regions.erase(which);
+}
+void* take_spare(SIZE_T size, bool large_pages) {
+    std::lock_guard lock(memory_mutex);
+    const auto found = std::ranges::find_if(spare_regions, [&](std::uintptr_t at) { const auto& region = title_regions.at(at); return region.size == size && region.large_pages == large_pages; });
+    if (found == spare_regions.end()) return nullptr;
+    const auto at = *found;
+    leave_spares(found);
+    return reinterpret_cast<void*>(at);
+}
+// Really gives back what is beyond a limit or in the way of a range.
+void drop_spares(SIZE_T limit, std::uintptr_t start = 0, SIZE_T bytes = 0) {
+    for (;;) {
+        std::uintptr_t at = 0;
+        {
+            std::lock_guard lock(memory_mutex);
+            const auto found = spare_bytes > limit ? spare_regions.begin() :
+                std::ranges::find_if(spare_regions, [&](std::uintptr_t each) { return each < start + bytes && start < each + title_regions.at(each).size; });
+            if (found == spare_regions.end()) return;
+            at = *found;
+            leave_spares(found);
+            auto& region = title_regions.at(at);
+            set_vacant(region, region.commits.begin()->second, false);
+        }
+        if (!free_title_memory(reinterpret_cast<void*>(at), 0, MEM_RELEASE)) memory_error(reinterpret_cast<void*>(at), 0, MEM_RELEASE, 0, GetLastError());
+    }
+}
+// Before a request other than to have all of it again: a vacant piece goes for good, or back to the title that frees it.
+bool settle_vacant(std::uintptr_t at, SIZE_T commit) {
+    std::uintptr_t base = 0;
+    SIZE_T bytes = 0;
+    {
+        std::lock_guard lock(memory_mutex);
+        auto region = title_regions.upper_bound(at);
+        if (region == title_regions.begin()) return true;
+        --region;
+        if (at - region->first >= region->second.size || region->second.commits.empty()) return true;
+        auto& [first, memory] = *region->second.commits.begin();
+        if (!memory.vacant || (commit && first == at && memory.size == commit)) return true;
+        set_vacant(region->second, memory, false);
+        base = first; bytes = memory.size;
+    }
+    return !commit || free_title_memory(reinterpret_cast<void*>(base), bytes, MEM_DECOMMIT);
+}
 // GPU commitments retain the reservation and bind each committed span to the
 // same shared CPU/GPU registry, including mapped ESRAM physical aliases.
 LPVOID WINAPI era_VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD protection) {
     constexpr DWORD mem_title = 0x40000000;
     constexpr DWORD mem_graphics = 0x10000000;
     constexpr DWORD supported = MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN | MEM_RESET | MEM_RESET_UNDO | MEM_WRITE_WATCH;
+    constexpr DWORD mem_4mb_pages = 0x80000000;
     const bool graphics = (type & mem_graphics) != 0;
+    const bool huge = graphics && (type & mem_4mb_pages);
+    if (graphics) type = (type & ~(mem_title | mem_4mb_pages)) | (huge ? MEM_LARGE_PAGES : 0);
+    const SIZE_T graphics_page = huge ? SIZE_T{4} << 20 : 65536;
+    if (graphics && size > SIZE_MAX - (graphics_page - 1)) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (huge) size = (size + graphics_page - 1) & ~(graphics_page - 1);
     // Xbox's large graphics pages are 64 KiB; reservations round to that size.
     // Null addresses select a free address in the same 40-bit graphics window.
+    // Protection bits 0x10000, 0x20000 and 0x40000 are the console GPU's access policy; Direct3D 12 has no counterpart
+    // to enforce. PAGE_WRITECOMBINE is only about speed.
+    constexpr DWORD gpu_policy = 0x70000 | PAGE_WRITECOMBINE;
     const bool graphics_reserve = graphics && (type & MEM_LARGE_PAGES) &&
         (type & ~(mem_graphics | MEM_LARGE_PAGES)) == MEM_RESERVE &&
         !(reinterpret_cast<std::uintptr_t>(address) & 65535) &&
-        (protection == PAGE_READWRITE || protection == (PAGE_READWRITE | 0x10000));
+        (protection & ~gpu_policy) == PAGE_READWRITE;
     const bool graphics_commit = address && type == (mem_graphics | MEM_LARGE_PAGES | MEM_COMMIT) &&
         !(reinterpret_cast<std::uintptr_t>(address) & 65535) &&
-        (protection == PAGE_READWRITE || protection == (PAGE_READWRITE | 0x10000));
+        (protection & ~gpu_policy) == PAGE_READWRITE;
     // Combined graphics reserve+commit is the Win32 two-step on one 64 KiB-aligned reservation.
     if (graphics && size && (type & ~(mem_graphics | MEM_LARGE_PAGES)) == (MEM_RESERVE | MEM_COMMIT) && (type & MEM_LARGE_PAGES)) {
-        void* reserved = era_VirtualAlloc(address, size, type & ~MEM_COMMIT, protection);
+        void* reserved = era_VirtualAlloc(address, size, (type & ~MEM_COMMIT) | (huge ? mem_4mb_pages : 0), protection);
         if (reserved && !era_VirtualAlloc(reserved, size, mem_graphics | MEM_LARGE_PAGES | MEM_COMMIT, protection)) {
             const DWORD error = GetLastError(); era_VirtualFree(reserved, 0, MEM_RELEASE); SetLastError(error); return nullptr;
         }
@@ -719,8 +829,11 @@ LPVOID WINAPI era_VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD pr
     if (graphics_commit) {
         if (size > SIZE_MAX - 65535) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         size = (size + 65535) & ~SIZE_T{65535};
+        if (!settle_vacant(reinterpret_cast<std::uintptr_t>(address), size)) return nullptr;
     }
-    std::lock_guard lock(memory_mutex);
+    if (graphics_reserve && address) drop_spares(spare_limit, reinterpret_cast<std::uintptr_t>(address), size);
+    else if (graphics_reserve) if (void* const spare = take_spare((size + 65535) & ~SIZE_T{65535}, huge)) return spare;
+    std::unique_lock lock(memory_mutex);
     TitleRegion* ordinary = nullptr;
     SIZE_T extra = 0;
     if (address && !(type & MEM_RESERVE)) {
@@ -738,6 +851,14 @@ LPVOID WINAPI era_VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD pr
             if (next != commits.end() && next->first == at && next->second.size == size) {
                 if (next->second.esram_page != UINT_MAX) { SetLastError(ERROR_INVALID_ADDRESS); return nullptr; }
                 if (next->second.gpu_pins) { SetLastError(ERROR_BUSY); return nullptr; }
+                if (next->second.vacant) {
+                    if (!memory_capacity(size)) return nullptr;
+                    set_vacant(region->second, next->second, false);
+                    next->second.guest_protection = protection;
+                    lock.unlock();
+                    std::memset(address, 0, size);
+                    return address;
+                }
                 if (next->second.guest_protection != protection) { SetLastError(ERROR_NOT_SUPPORTED); return nullptr; }
                 return address; // The same span is already committed; preserve its bytes.
             }
@@ -765,11 +886,18 @@ LPVOID WINAPI era_VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD pr
                 if (at != gap_start && !VirtualFree(reinterpret_cast<void*>(gap_start), at - gap_start,
                                                     MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) return fail();
                 if (size != gap_end - at && !VirtualFree(address, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) return fail();
-                entry->second.mapping.Attach(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
-                    static_cast<DWORD>(static_cast<UINT64>(size) >> 32), static_cast<DWORD>(size), nullptr));
-                if (!entry->second.mapping.IsValid()) return fail();
-                void* result = map(entry->second.mapping.Get(), GetCurrentProcess(), address, 0, size,
-                                   MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
+                void* result = nullptr;
+                if (graphics::original::enabled()) { // shared with nothing but the GPU, so Windows can note the writes
+                    result = host_allocate2()(GetCurrentProcess(), address, size, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH,
+                                              PAGE_READWRITE, nullptr, 0);
+                    entry->second.watched = result != nullptr; entry->second.committed_at = GetTickCount64(); ++graphics_shape;
+                } else {
+                    entry->second.mapping.Attach(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                        static_cast<DWORD>(static_cast<UINT64>(size) >> 32), static_cast<DWORD>(size), nullptr));
+                    if (!entry->second.mapping.IsValid()) return fail();
+                    result = map(entry->second.mapping.Get(), GetCurrentProcess(), address, 0, size,
+                                 MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
+                }
                 if (!result) return fail();
                 region->second.physical_bytes += size;
                 if(!region->second.host_shadow)title_committed += size;
@@ -799,7 +927,7 @@ LPVOID WINAPI era_VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD pr
         if (!allocate || !host_map3() || !host_unmap2()) { SetLastError(ERROR_NOT_SUPPORTED); return nullptr; }
         if (size > SIZE_MAX - 65535) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         MEM_ADDRESS_REQUIREMENTS requirements{};
-        requirements.Alignment = 65536;
+        requirements.Alignment = graphics_page;
         requirements.LowestStartingAddress = reinterpret_cast<void*>(0x100000000ull);
         requirements.HighestEndingAddress = reinterpret_cast<void*>(0xffffffffffull);
         MEM_EXTENDED_PARAMETER parameter{};
@@ -818,6 +946,7 @@ LPVOID WINAPI era_VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD pr
             auto [entry, inserted] = title_regions.emplace(reinterpret_cast<std::uintptr_t>(info.AllocationBase), TitleRegion{info.RegionSize, graphics});
             if (!inserted) { SetLastError(ERROR_INVALID_ADDRESS); return nullptr; }
             entry->second.physical_bytes = extra;
+            entry->second.large_pages = huge;
         } catch (const std::bad_alloc&) {
             VirtualFree(result, 0, MEM_RELEASE);
             SetLastError(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
@@ -830,8 +959,52 @@ LPVOID WINAPI era_VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD pr
     return result;
 }
 
+// Windows keeps private memory in place while the GPU can still reach it, so the renderer lets go of it first. The
+// buffers stay away until this ends: with the memory gone, or with the call refused and everything as before.
+struct GpuRelease {
+    std::vector<std::uintptr_t> commits;
+    static GpuBacking* find(std::uintptr_t at) {
+        auto region = title_regions.upper_bound(at);
+        if (region == title_regions.begin()) return nullptr;
+        --region;
+        const auto commit = region->second.commits.find(at);
+        return commit != region->second.commits.end() ? &commit->second : region->first == at ? &region->second : nullptr;
+    }
+    GpuRelease(std::uintptr_t at, SIZE_T size, DWORD type) {
+        if (!release_gpu_memory) return;
+        {
+            std::lock_guard lock(memory_mutex);
+            auto region = title_regions.upper_bound(at);
+            if (region == title_regions.begin() || (type != MEM_DECOMMIT && type != MEM_RELEASE)) return;
+            --region;
+            const auto retire = [&](std::uintptr_t base, GpuBacking& memory) {
+                if (!memory.known || memory.retiring) return;
+                memory.retiring = true; memory.known = false;
+                commits.push_back(base);
+            };
+            if (type == MEM_RELEASE && region->first == at) retire(at, region->second);
+            for (auto& [base, commit] : region->second.commits) if (type == MEM_RELEASE || (base >= at && base - at < size)) retire(base, commit);
+        }
+        for (const auto base : commits) release_gpu_memory(base);
+        std::lock_guard lock(memory_mutex);
+        for (const auto base : commits) if (auto* const memory = find(base)) { memory->buffer.Reset(); memory->heap.Reset(); memory->device.Reset(); }
+    }
+    ~GpuRelease() {
+        if (commits.empty()) return;
+        const DWORD error = GetLastError();
+        { std::lock_guard lock(memory_mutex); for (const auto at : commits) if (auto* const commit = find(at)) commit->retiring = false; }
+        SetLastError(error);
+    }
+};
 BOOL WINAPI era_VirtualFree(LPVOID address, SIZE_T size, DWORD type) {
     drain_current_gpu_batch();
+    const auto at = reinterpret_cast<std::uintptr_t>(address);
+    if (type == MEM_RELEASE && !size && keep_spare(at)) { drop_spares(spare_limit); return TRUE; }
+    settle_vacant(at, 0);
+    return free_title_memory(address, size, type);
+}
+BOOL free_title_memory(LPVOID address, SIZE_T size, DWORD type) {
+    const GpuRelease released_first(reinterpret_cast<std::uintptr_t>(address), size, type);
     if(type==MEM_DECOMMIT) {
         const auto drained=drain_pending_gpu_range(reinterpret_cast<std::uintptr_t>(address),size);
         if(FAILED(drained)){SetLastError(HRESULT_CODE(drained));return FALSE;}
@@ -867,7 +1040,7 @@ BOOL WINAPI era_VirtualFree(LPVOID address, SIZE_T size, DWORD type) {
                 region->second.physical_bytes -= commit->second.size;
                 if(!region->second.host_shadow)title_committed -= commit->second.size;
             }
-            commits.erase(commit);gpu_lookup_cache.clear();
+            commits.erase(commit);gpu_lookup_cache.clear();++graphics_shape;
             return TRUE;
         }
         for (const auto& [base, commit] : commits)
@@ -898,7 +1071,7 @@ BOOL WINAPI era_VirtualFree(LPVOID address, SIZE_T size, DWORD type) {
         region->second.physical_bytes -= released;
         ++region->second.residency_generation;
     }
-    if (ok && type == MEM_RELEASE) {forget_tracked_addresses(region->first,region->second.size);title_regions.erase(region);gpu_lookup_cache.clear();}
+    if (ok && type == MEM_RELEASE) {forget_tracked_addresses(region->first,region->second.size);if (region->second.graphics) ++graphics_shape;title_regions.erase(region);gpu_lookup_cache.clear();}
     return ok;
 }
 std::wstring storage_root; // Full path ending in '\'; empty = no writable storage.
@@ -1331,6 +1504,61 @@ bool title_graphics_cpu_writable(const void* address,std::size_t bytes) {
     }
     return true;
 }
+static HRESULT import_existing_gpu_buffer(GpuBacking& region,std::uintptr_t base,ID3D12Device* device,
+                                          D3D12_RESOURCE_FLAGS flags,bool aligned);
+bool title_large_pages(const void* address) {
+    const auto at=reinterpret_cast<std::uintptr_t>(address);
+    std::lock_guard lock(memory_mutex);auto found=title_regions.upper_bound(at);if(found==title_regions.begin())return false;--found;
+    return at-found->first<found->second.size && found->second.large_pages;
+}
+HRESULT title_memory_buffer(const void* address,ID3D12Device* device,Microsoft::WRL::ComPtr<ID3D12Resource>& buffer,UINT64& offset) {
+    const auto at=reinterpret_cast<std::uintptr_t>(address);
+    std::lock_guard lock(memory_mutex);auto found=title_regions.upper_bound(at);if(found==title_regions.begin())return E_INVALIDARG;--found;
+    if(at-found->first>=found->second.size)return E_INVALIDARG;
+    auto base=found->first;GpuBacking* backing=&found->second;
+    if(found->second.graphics) {
+        auto commit=found->second.commits.upper_bound(at);if(commit==found->second.commits.begin())return E_INVALIDARG;--commit;
+        if(at-commit->first>=commit->second.size)return E_INVALIDARG;
+        base=commit->first;backing=&commit->second;
+    }
+    if(backing->retiring)return E_INVALIDARG; // on its way out
+    if(backing->esram_page!=UINT_MAX)return DXGI_ERROR_UNSUPPORTED;
+    const auto hr=import_existing_gpu_buffer(*backing,base,device,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,true);
+    if(FAILED(hr))return hr;
+    backing->known=true;buffer=backing->buffer;offset=at-base;return S_OK;
+}
+void set_title_memory_release(void(*release)(std::uintptr_t)) { std::lock_guard lock(memory_mutex); release_gpu_memory = release; }
+UINT64 title_memory_shape() { return graphics_shape; }
+bool title_memory_block(std::uintptr_t first, std::uintptr_t end, TitleMemoryBlock& block) {
+    std::lock_guard lock(memory_mutex);
+    auto region = title_regions.upper_bound(first);
+    if (region != title_regions.begin() && first - std::prev(region)->first < std::prev(region)->second.size) --region;
+    for (; region != title_regions.end() && region->first < end; ++region) {
+        auto& commits = region->second.commits;
+        auto commit = commits.upper_bound(first);
+        if (commit != commits.begin() && std::prev(commit)->first + std::prev(commit)->second.size > first) --commit;
+        for (; commit != commits.end() && commit->first < end; ++commit) if (!commit->second.retiring) {
+            block = {commit->first, commit->second.size, commit->second.watched};
+            commit->second.known = true;
+            return true;
+        }
+    }
+    return false;
+}
+bool prepare_title_memory_buffer(std::uintptr_t& from, ID3D12Device* device, ULONGLONG age) {
+    std::lock_guard lock(memory_mutex);
+    auto region = title_regions.upper_bound(from);
+    if (region != title_regions.begin()) --region;
+    for (; region != title_regions.end(); ++region)
+        for (auto commit = region->second.commits.lower_bound(from); commit != region->second.commits.end(); ++commit) {
+            auto& memory = commit->second;
+            if (!memory.watched || memory.buffer || memory.retiring || GetTickCount64() - memory.committed_at < age) continue;
+            from = commit->first + memory.size;
+            (void)import_existing_gpu_buffer(memory, commit->first, device, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true); // a failure shows when it is used
+            return true;
+        }
+    return false;
+}
 HRESULT copy_title_cpu_memory(void* destination,const void* source,std::size_t bytes) {
     if(!bytes)return S_OK;
     if(!destination || !source || bytes>UINTPTR_MAX-reinterpret_cast<std::uintptr_t>(destination) ||
@@ -1613,7 +1841,12 @@ static HRESULT import_existing_gpu_buffer(GpuBacking& region,std::uintptr_t base
     if (heap_desc.Flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)
         desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
     Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
-    hr = device->CreatePlacedResource(heap.Get(), 0, &desc, state, nullptr, IID_PPV_ARGS(&buffer));
+    if (region.watched) { // the original driver's renderer orders its use with barriers for all memory, not by state
+        Microsoft::WRL::ComPtr<ID3D12Device10> device10;
+        const D3D12_RESOURCE_DESC1 desc1{desc.Dimension, 0, desc.Width, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, desc.Layout, desc.Flags};
+        hr = device->QueryInterface(IID_PPV_ARGS(&device10));
+        if (SUCCEEDED(hr)) hr = device10->CreatePlacedResource2(heap.Get(), 0, &desc1, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr, IID_PPV_ARGS(&buffer));
+    } else hr = device->CreatePlacedResource(heap.Get(), 0, &desc, state, nullptr, IID_PPV_ARGS(&buffer));
     if (FAILED(hr)) return hr;
     region.heap = std::move(heap);
     region.buffer = std::move(buffer);

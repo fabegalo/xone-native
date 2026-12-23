@@ -54,6 +54,49 @@ void barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* resource,
     b.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
     list->ResourceBarrier(1, &b);
 }
+// A vertex and a pixel shader the console links at the draw, which Direct3D 12 refuses until their signatures agree.
+bool shader_linkage(ID3D12Device* device) {
+    const HMODULE compiler=LoadLibraryExW(L"d3dcompiler_47.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto compile=compiler ? reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(compiler,"D3DCompile")) : nullptr;
+    if(!compile)return false;
+    const auto build=[&](const std::string& source,const char* target) {
+        ComPtr<ID3DBlob> code,errors;
+        std::vector<std::uint8_t> bytes;
+        if(FAILED(compile(source.data(),source.size(),nullptr,nullptr,nullptr,"main",target,0,0,&code,&errors)))return bytes;
+        const auto* const begin=static_cast<const std::uint8_t*>(code->GetBufferPointer());
+        bytes.assign(begin,begin+code->GetBufferSize());
+        return bytes;
+    };
+    auto vs=build("struct Out{float4 at:SV_Position;float2 uv:TEXCOORD0;};Out main(uint id:SV_VertexID){Out o;o.uv=float2(id&1,id>>1);o.at=float4(o.uv*2-1,0,1);return o;}","vs_5_0");
+    auto ps=build("float4 main(float4 at:SV_Position,float2 uv:TEXCOORD0,float3 t:TANGENT0,float4 unread:COLOR3):SV_Target{return float4(uv,t.xy);}","ps_5_0");
+    if(vs.empty() || ps.empty())return false;
+    const D3D12_ROOT_SIGNATURE_DESC root_desc{};
+    ComPtr<ID3DBlob> signature,errors;
+    ComPtr<ID3D12RootSignature> root;
+    if(FAILED(D3D12SerializeRootSignature(&root_desc,D3D_ROOT_SIGNATURE_VERSION_1,&signature,&errors)) ||
+       FAILED(device->CreateRootSignature(0,signature->GetBufferPointer(),signature->GetBufferSize(),IID_PPV_ARGS(&root))))return false;
+    const auto links=[&] {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature=root.Get();desc.VS={vs.data(),vs.size()};desc.PS={ps.data(),ps.size()};
+        desc.SampleMask=UINT_MAX;desc.SampleDesc.Count=1;desc.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;desc.RasterizerState.CullMode=D3D12_CULL_MODE_NONE;
+        desc.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;desc.NumRenderTargets=1;desc.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.BlendState.RenderTarget[0].RenderTargetWriteMask=15;
+        ComPtr<ID3D12PipelineState> pipeline;
+        return SUCCEEDED(device->CreateGraphicsPipelineState(&desc,IID_PPV_ARGS(&pipeline)));
+    };
+    check(!links(),"Direct3D 12 refuses a pixel shader input no stage writes");
+    drop_unread_inputs(ps);
+    check(!links(),"dropping unread inputs keeps the ones the pixel shader reads");
+    const auto before=vs;
+    check(add_zero_outputs(vs,{{"TANGENT",0,1,D3D_NAME_UNDEFINED,D3D_REGISTER_COMPONENT_FLOAT32,7,7}})==DXGI_ERROR_UNSUPPORTED && vs==before,
+          "an output whose register is taken is refused without changing the shader");
+    check(SUCCEEDED(add_zero_outputs(vs,{{"TANGENT",0,2,D3D_NAME_UNDEFINED,D3D_REGISTER_COMPONENT_FLOAT32,7,7}})) && links(),
+          "zero outputs satisfy the inputs a vertex shader leaves out");
+    auto malformed=before;malformed.resize(31);
+    const auto preimage=malformed;
+    check(FAILED(add_zero_outputs(malformed,{})) && malformed==preimage,"malformed shaders are refused unchanged");
+    return true;
+}
 bool shader_arithmetic(ID3D12Device* device,ID3D12CommandQueue* queue,ID3D12CommandAllocator* allocator,
                        ID3D12GraphicsCommandList* list,ID3D12Resource* readback) {
     const HMODULE compiler=LoadLibraryExW(L"d3dcompiler_47.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -651,6 +694,7 @@ int main(int argc, char** argv) {
     if (SUCCEEDED(hr)) hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
         D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload));
     check(SUCCEEDED(hr), "bounded copy fixtures created");
+    if(SUCCEEDED(hr))check(shader_linkage(device.Get()),"shader linkage fixtures compile");
     if(SUCCEEDED(hr))check(shader_arithmetic(device.Get(),queue.Get(),allocator.Get(),list.Get(),readback.Get()),
                            "reference arithmetic executes through real native compute pipelines");
     if (FAILED(hr)) return 1;

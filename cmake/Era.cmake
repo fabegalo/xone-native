@@ -33,6 +33,11 @@ add_library(xboxone_era STATIC
     src/graphics/descriptors/tables.cpp
     src/graphics/device/era_d3d11x.cpp
     src/graphics/memory/upload.cpp
+    src/graphics/original/command_processor.cpp
+    src/graphics/original/copy_engine.cpp
+    src/graphics/original/driver_host.cpp
+    src/graphics/original/shader_programs.cpp
+    src/graphics/original/renderer.cpp
     src/graphics/pipeline/cache.cpp
     src/graphics/presentation/era_display.cpp
     src/graphics/presentation/present_clock.cpp

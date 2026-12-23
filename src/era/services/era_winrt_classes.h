@@ -31,6 +31,7 @@ std::wstring title_executable_path(); // empty before the package is set
 HRESULT package_factory(REFIID iid, void** factory);
 // HWND behind a CoreWindow handed to the title, or null if `window` is not ours.
 HWND core_window_hwnd(const void* window);
+HWND title_window(); // the title's one window, from any thread; null before it exists
 // Windows.Xbox.System.User (statics; observed slots only).
 HRESULT xbox_user_factory(REFIID iid, void** factory);
 std::wstring title_storage_root();

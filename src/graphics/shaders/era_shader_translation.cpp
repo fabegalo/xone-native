@@ -144,6 +144,82 @@ HRESULT translate_reference_shader(std::vector<std::uint8_t>& code,const char* c
     }
     if(!changed)return S_FALSE;const auto bytes=UINT(result.size());std::memcpy(result.data()+24,&bytes,4);checksum(result);code=std::move(result);return S_OK;
 }
+HRESULT add_zero_outputs(std::vector<std::uint8_t>& code,const std::vector<D3D11_SIGNATURE_PARAMETER_DESC>& missing) {
+    const auto word=[&](SIZE_T at){std::uint32_t v=0;if(at+4<=code.size())std::memcpy(&v,code.data()+at,4);return v;};
+    if(word(0)!=0x43425844 || word(28)>64 || code.size()<32+word(28)*4)return E_INVALIDARG;
+    const auto count=word(28);
+    std::vector<std::uint8_t> result(code.begin(),code.begin()+32+count*4);
+    const auto put=[](std::vector<std::uint8_t>& to,SIZE_T at,std::uint32_t value){if(to.size()<at+4)to.resize(at+4);std::memcpy(to.data()+at,&value,4);};
+    unsigned done=0;
+    for(UINT i=0;i<count;++i) {
+        const SIZE_T offset=word(32+i*4),size=word(offset+4);const auto kind=word(offset);
+        if(offset>code.size()-8 || size>code.size()-offset-8)return E_INVALIDARG;
+        std::vector<std::uint8_t> chunk(code.begin()+offset+8,code.begin()+offset+8+size);
+        if(kind==0x4E47534F || kind==0x3147534F) { // OSGN, OSG1: elements by register, then the names
+            const SIZE_T step=kind==0x4E47534F ? 24 : 32,shift=step-24;std::uint32_t elements=0;
+            if(size<8)return E_INVALIDARG;
+            std::memcpy(&elements,chunk.data(),4);
+            if(elements>32 || size<8+elements*step)return E_INVALIDARG;
+            std::vector<std::vector<std::uint8_t>> table;
+            for(std::uint32_t e=0;e<elements;++e)table.emplace_back(chunk.begin()+8+e*step,chunk.begin()+8+(e+1)*step);
+            const auto field=[&](const std::vector<std::uint8_t>& element,SIZE_T at){std::uint32_t v;std::memcpy(&v,element.data()+(shift ? 4 : 0)+at,4);return v;};
+            const auto moved=std::uint32_t(missing.size()*step);std::vector<std::uint8_t> names(chunk.begin()+8+elements*step,chunk.end());
+            for(auto& element:table)put(element,shift ? 4 : 0,field(element,0)+moved);
+            for(const auto& add:missing) {
+                for(const auto& element:table)if(field(element,16)==add.Register && (element[(shift ? 4 : 0)+20]&add.Mask))return DXGI_ERROR_UNSUPPORTED; // its place is taken
+                std::vector<std::uint8_t> element(step);const SIZE_T at=shift ? 4 : 0;
+                put(element,at,std::uint32_t(8+elements*step+moved+names.size()));put(element,at+4,add.SemanticIndex);put(element,at+12,add.ComponentType);
+                put(element,at+16,add.Register);put(element,at+20,add.Mask|(std::uint32_t(~add.Mask)&15)<<8);
+                names.insert(names.end(),add.SemanticName,add.SemanticName+std::strlen(add.SemanticName)+1);
+                table.insert(std::find_if(table.begin(),table.end(),[&](const auto& other){return field(other,16)>add.Register;}),std::move(element));
+            }
+            chunk.resize(8);put(chunk,0,elements+std::uint32_t(missing.size()));
+            for(const auto& element:table)chunk.insert(chunk.end(),element.begin(),element.end());
+            chunk.insert(chunk.end(),names.begin(),names.end());while(chunk.size()%4)chunk.push_back(0xAB);
+            ++done;
+        } else if(kind==0x52444853 || kind==0x58454853) {
+            Words tokens(size/4);std::memcpy(tokens.data(),chunk.data(),tokens.size()*4);
+            if(size%4 || tokens.size()<2 || tokens[1]>tokens.size())return E_INVALIDARG;
+            SIZE_T at=2;
+            while(at<tokens[1]) { // past the declarations
+                const auto op=tokens[at]&0x7ff;const SIZE_T length=op==53 ? (at+1<tokens.size() ? tokens[at+1] : 0) : (tokens[at]>>24)&127;
+                if(op!=53 && !(op>=88 && op<=106) && !(op>=143 && op<=162))break;
+                if(!length)return E_INVALIDARG;
+                at+=length;
+            }
+            Words more;
+            for(const auto& add:missing)more.insert(more.end(),{0x03000065,0x00102002u|std::uint32_t(add.Mask)<<4,add.Register});                      // dcl_output
+            for(const auto& add:missing)more.insert(more.end(),{0x08000036,0x00102002u|std::uint32_t(add.Mask)<<4,add.Register,0x00004002,0,0,0,0}); // mov, l(0,0,0,0)
+            if(at>tokens.size())return E_INVALIDARG;
+            tokens.insert(tokens.begin()+SSIZE_T(at),more.begin(),more.end());tokens[1]+=std::uint32_t(more.size());
+            chunk.resize(tokens.size()*4);std::memcpy(chunk.data(),tokens.data(),chunk.size());
+            ++done;
+        }
+        const auto start=result.size();put(result,32+i*4,std::uint32_t(start));put(result,start,kind);put(result,start+4,std::uint32_t(chunk.size()));
+        result.insert(result.end(),chunk.begin(),chunk.end());while(result.size()%4)result.push_back(0);
+    }
+    if(done!=2)return E_INVALIDARG;
+    put(result,24,std::uint32_t(result.size()));checksum(result);code=std::move(result);
+    return S_OK;
+}
+void drop_unread_inputs(std::vector<std::uint8_t>& code) {
+    const auto word=[&](SIZE_T at){std::uint32_t v=0;if(at+4<=code.size())std::memcpy(&v,code.data()+at,4);return v;};
+    if(word(0)!=0x43425844)return;
+    for(UINT i=0;i<word(28) && i<64;++i) {
+        const SIZE_T chunk=word(32+i*4),size=word(chunk+4),step=word(chunk)==0x4E475349 ? 24 : word(chunk)==0x31475349 ? 32 : 0; // ISGN, ISG1
+        const SIZE_T first=chunk+16,read=step==32 ? 25 : 21;
+        const auto count=word(chunk+8);
+        if(!step || size<8 || chunk+8+size>code.size() || count>(size-8)/step)continue;
+        std::uint32_t kept=0;
+        for(std::uint32_t e=0;e<count;++e) {
+            const SIZE_T from=first+e*step;
+            if(!code[from+read])continue;
+            std::memmove(code.data()+first+kept++*step,code.data()+from,step);
+        }
+        if(kept!=count) {std::memcpy(code.data()+chunk+8,&kept,4);checksum(code);}
+        return;
+    }
+}
 HRESULT add_declared_bindings(const std::vector<std::uint8_t>& code,std::vector<D3D11_SHADER_INPUT_BIND_DESC>& bindings) {
     if(code.size()<32 || code.size()>(16u<<20))return E_INVALIDARG;
     Words container((code.size()+3)/4);std::memcpy(container.data(),code.data(),code.size());

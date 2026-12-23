@@ -627,6 +627,7 @@ bool start_suspend_watch() {
     return true;
 }
 
+HWND title_window() { return window; }
 HWND core_window_hwnd(const void* object) {
     // Reference 14004c5c0 accepts NULL for the runtime's current local window.
     if (!object && GetCurrentThreadId() == window_thread) return window;

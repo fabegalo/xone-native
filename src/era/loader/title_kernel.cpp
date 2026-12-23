@@ -63,6 +63,29 @@ NTSTATUS NTAPI open_directory(PHANDLE directory, ACCESS_MASK access, POBJECT_ATT
     return open(directory, access, &own);
 }
 
+// Memory the original asks for on the title's behalf carries the console's own type bits. It belongs to the title's
+// memory, which the runtime keeps (era_memory.h); anything else is an ordinary request to Windows.
+template<class Function> Function memory_function(const char* name) { return reinterpret_cast<Function>(resolve_kernelx({"kernelx.dll", name, 0})); }
+NTSTATUS memory_status() { return GetLastError() == ERROR_NOT_ENOUGH_MEMORY ? static_cast<NTSTATUS>(0xC0000017) : static_cast<NTSTATUS>(0xC000000D); }
+NTSTATUS NTAPI allocate_memory(HANDLE process, void** address, ULONG_PTR zero_bits, SIZE_T* size, ULONG type, ULONG protection) {
+    using Allocate = NTSTATUS(NTAPI*)(HANDLE, void**, ULONG_PTR, SIZE_T*, ULONG, ULONG);
+    static const auto windows = reinterpret_cast<Allocate>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtAllocateVirtualMemory"));
+    static const auto title = memory_function<decltype(&VirtualAlloc)>("VirtualAlloc");
+    if (!(type & 0x40000000)) return windows(process, address, zero_bits, size, type, protection);
+    void* const memory = title(*address, *size, type, protection);
+    if (!memory) return memory_status();
+    const SIZE_T page = type & 0x80000000 ? SIZE_T{4} << 20 : type & MEM_LARGE_PAGES ? 65536 : 4096;
+    *address = memory;
+    *size = (*size + page - 1) & ~(page - 1);
+    return 0;
+}
+NTSTATUS NTAPI free_memory(HANDLE process, void** address, SIZE_T* size, ULONG type) {
+    using Free = NTSTATUS(NTAPI*)(HANDLE, void**, SIZE_T*, ULONG);
+    static const auto windows = reinterpret_cast<Free>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtFreeVirtualMemory"));
+    static const auto title = memory_function<decltype(&VirtualFree)>("VirtualFree");
+    if (title(*address, *size, type)) return 0;
+    return GetLastError() == ERROR_INVALID_ADDRESS ? windows(process, address, size, type) : memory_status();
+}
 void NTAPI keep_exception_filter(void*) {} // Windows' filter stays: see windows_only
 // Starting programs, reaching Windows' services and changing the machine are never a title's to do.
 NTSTATUS NTAPI refuse() { return access_denied; }
@@ -74,6 +97,7 @@ struct Answer { std::string_view name; void* function; };
 const Answer answers[]{
     {"RtlGetLocaleFileMappingAddress", reinterpret_cast<void*>(locale_mapping)}, {"NtOpenDirectoryObject", reinterpret_cast<void*>(open_directory)},
     {"RtlSetUnhandledExceptionFilter", reinterpret_cast<void*>(keep_exception_filter)}, {"NtCreateUserProcess", reinterpret_cast<void*>(refuse)},
+    {"NtAllocateVirtualMemory", reinterpret_cast<void*>(allocate_memory)}, {"NtFreeVirtualMemory", reinterpret_cast<void*>(free_memory)},
     {"NtAlpcConnectPort", reinterpret_cast<void*>(refuse)}, {"NtSetSystemInformation", reinterpret_cast<void*>(refuse)}};
 } // namespace
 

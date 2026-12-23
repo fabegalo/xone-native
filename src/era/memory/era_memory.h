@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
 #include <d3d12.h>
+#include <wrl/client.h>
 #include <cstddef>
 #include <memory>
 #include <array>
@@ -20,6 +21,22 @@ HRESULT try_fill_title_gpu_texture(const TitleDmaFill& first,const TitleDmaFill&
 bool title_graphics_cpu_writable(const void* address,std::size_t bytes);
 // Fault-aware CPU copy; invalid addresses return E_INVALIDARG. The destination may be partial on failure.
 HRESULT copy_title_cpu_memory(void* destination,const void* source,std::size_t bytes);
+// The console's CPU and GPU share one memory and one address for it. This is that memory as a D3D12 buffer, for the
+// original graphics driver, which orders CPU and GPU itself: no copy, no ownership tracking. A buffer reaches to the
+// end of the committed range that holds the address. DXGI_ERROR_UNSUPPORTED for ESRAM.
+HRESULT title_memory_buffer(const void* address,ID3D12Device* device,Microsoft::WRL::ComPtr<ID3D12Resource>& buffer,UINT64& offset);
+// The first committed piece of graphics memory in a range. Windows notes the processor's writes to a watched one for
+// GetWriteWatch, which only the renderer may ask. Asked, without locks, before a known piece goes away: release returns
+// once nothing refers to it.
+struct TitleMemoryBlock { std::uintptr_t address=0; std::size_t bytes=0; bool watched=false; };
+bool title_memory_block(std::uintptr_t first,std::uintptr_t end,TitleMemoryBlock& block);
+UINT64 title_memory_shape(); // grows when pieces come and go
+void set_title_memory_release(void(*release)(std::uintptr_t address));
+// Opening a piece for the GPU takes about a millisecond, so it is done ahead of its first use. Opens the next watched
+// piece from an address on, and moves the address past it; false once none is left. Younger pieces than age, in
+// milliseconds, wait: many go away at once, and giving back one just opened waits for the GPU.
+bool prepare_title_memory_buffer(std::uintptr_t& from,ID3D12Device* device,ULONGLONG age);
+bool title_large_pages(const void* address); // allocated in 4 MiB pages
 // Adapter-owned GPU input copies share registry ownership but do not consume the console title quota.
 void* WINAPI allocate_title_gpu_input_storage(std::size_t bytes,UINT64 attributes);
 // ACP heaps retain registered CPU backing until their session ends.

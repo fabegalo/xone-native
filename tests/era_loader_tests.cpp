@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include <winsock2.h>
+#include "original_driver_scene.h"
 #include "xboxone_native/era_loader.h"
 #include "../src/era/loader/title_modules.h"
 #include "../src/era/services/era_winrt_classes.h"
@@ -842,6 +843,17 @@ int main(int argc, char** argv) {
         check(owner && std::string(owner) == "kernelx.dll" && initialize_title_modules(), "file functions come from the package's kernelx.dll");
         if (!failures) storage_rules();
         return failures ? 1 : 0;
+    }
+    if (argc == 3 && std::string(argv[1]) == "--original-driver") { // <package>/EmbeddedXvd/Windows/System32
+        using namespace xboxone::era;
+        graphics::original::enable();
+        const std::filesystem::path system32(argv[2]);
+        bind_title_modules(system32.wstring());
+        check(SUCCEEDED(bind_d3d11x_abi((system32 / "combase.dll").wstring())) && SUCCEEDED(bind_xg_module((system32 / "xg_x.dll").wstring())) && initialize_title_modules() && SUCCEEDED(initialize_xg_module()), "the package's texture layouts are available");
+        original_driver_scene::run([](bool ok, const char* what) { check(ok, what); });
+        original_driver_scene::memory([](bool ok, const char* what) { check(ok, what); });
+        std::fflush(nullptr);
+        ExitProcess(failures ? 1 : 0); // the driver's threads never end
     }
     if (argc == 3 && std::string(argv[1]) == "--title-kernel") {
         using namespace xboxone::era;

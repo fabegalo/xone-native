@@ -13,6 +13,7 @@ namespace xboxone::era {
 // go to a Windows library of the same name, even if the original cannot be loaded.
 bool uses_title_module(std::string_view library);
 void* resolve_title_module(const ImportRequest& request); // maps the library and what it needs on first use
+HMODULE load_title_module(std::wstring_view name);        // maps and starts one of the graphics driver's files; nullptr for others
 
 // The title's own kernelx.dll, for the functions the runtime does not answer itself (resolve_kernelx).
 bool uses_title_kernel();

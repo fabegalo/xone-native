@@ -59,6 +59,7 @@
 #include <sstream>
 
 #include "../abi/objects.h"
+#include "native_device.h"
 #include "../xg/layout.h"
 #include "../commands/submission_queue.h"
 #include "../context/bindings.h"
@@ -8756,6 +8757,8 @@ void set_graphics_diagnostics(bool enabled, bool warp) {
     graphics_diagnostics.store(enabled);
     diagnostic_warp.store(warp);
 }
+
+namespace graphics { HRESULT create_native_device(ID3D12Device** out) { return create_d3d12(D3D_DRIVER_TYPE_HARDWARE, out); } }
 
 HRESULT bind_d3d11x_abi(const std::wstring& original_combase) {
     legacy_abi_bound = false;

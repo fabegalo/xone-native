@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#pragma once
+#include <d3d12.h>
+namespace xboxone::era::graphics {
+HRESULT create_native_device(ID3D12Device** out); // the host's GPU, with the session's diagnostic options
+}

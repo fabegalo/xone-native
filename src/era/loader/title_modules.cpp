@@ -2,6 +2,7 @@
 #include "title_modules.h"
 
 #include "../../content/sha256.h"
+#include "../../graphics/original/driver_host.h"
 #include "../../platform/file_path.h"
 #include "../services/era_winrt_classes.h"
 #include "xboxone_native/appmodel.h"
@@ -46,10 +47,17 @@ Module* module_for(std::string_view library, const std::filesystem::path& direct
     std::ifstream in(detail::file_path(module->file), std::ios::binary);
     const std::vector<std::uint8_t> file{std::istreambuf_iterator<char>(in), {}};
     LoadResult result;
-    module->usable = module->image.load(file, module->name == kernel ? resolve_title_kernel_import : resolve_title_import, result, ImageKind::module);
     detail::Sha256 hash;
     hash.update(file);
-    std::fprintf(stderr, "xone-era: original %s of the title (sha256 %.16s) %s\n", module->name.c_str(), hash.finish().c_str(), module->usable ? "mapped" : "blocked");
+    const std::string identity = hash.finish();
+    const bool driver = graphics::original::driver_library(module->name);
+    const Resolver resolver = module->name == kernel ? Resolver(resolve_title_kernel_import) : driver ? Resolver([](const ImportRequest& request) {
+        void* const answer = graphics::original::resolve_driver_import(request);
+        return answer ? answer : resolve_title_import(request);
+    }) : Resolver(resolve_title_import);
+    module->usable = module->image.load(file, resolver, result, ImageKind::module) &&
+                     (!driver || graphics::original::bind_driver_image(module->name, identity, module->image.base(), module->image.size()));
+    std::fprintf(stderr, "xone-era: original %s of the title (sha256 %.16s) %s\n", module->name.c_str(), identity.c_str(), module->usable ? "mapped" : "blocked");
     for (const auto& missing : result.unresolved)
         std::fprintf(stderr, "xone-era:   %s needs %s!%s ordinal=%u\n", module->name.c_str(), missing.library.c_str(), missing.name.c_str(), missing.ordinal);
     for (const auto& error : result.errors) std::fprintf(stderr, "xone-era:   %s: %s\n", module->name.c_str(), error.c_str());
@@ -84,14 +92,22 @@ SystemVersion title_system_version() {
 
 bool uses_title_module(std::string_view library) {
     const auto name = std::find_if(std::begin(reviewed), std::end(reviewed), [&](std::string_view known) { return same_library(known, library); });
-    if (name == std::end(reviewed)) return false;
+    if (name == std::end(reviewed) && !(graphics::original::enabled() && graphics::original::driver_library(library))) return false;
     const std::lock_guard lock(guard);
-    return !folder.empty() && GetFileAttributesW(detail::file_path(folder / *name).c_str()) != INVALID_FILE_ATTRIBUTES;
+    return !folder.empty() && GetFileAttributesW(detail::file_path(folder / std::string(library)).c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 void* resolve_title_module(const ImportRequest& request) {
     const Module* const module = module_for(request.library, folder);
     return module->image.find_export(request.name, request.ordinal); // nullptr while or when it is not mapped
+}
+
+HMODULE load_title_module(std::wstring_view name) {
+    std::string library;
+    for (const wchar_t c : name) { if (c > 0x7e) return nullptr; library += static_cast<char>(c); }
+    if (!graphics::original::driver_library(library) || !uses_title_module(library)) return nullptr;
+    const Module* const module = module_for(library, folder);
+    return module->usable && initialize_title_modules() ? reinterpret_cast<HMODULE>(module->image.base()) : nullptr;
 }
 
 bool uses_title_kernel() {

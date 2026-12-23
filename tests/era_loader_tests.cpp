@@ -6,6 +6,7 @@
 #include "../src/era/memory/era_memory.h"
 #include "../src/graphics/presentation/era_display.h"
 #include "../src/graphics/commands/era_graphics_stream.h"
+#include "../src/graphics/memory/upload.h"
 #include "../src/graphics/shaders/era_shader_translation.h"
 #include "xboxone_native/appmodel.h"
 #include "xboxone_native/inventory.h"
@@ -312,6 +313,23 @@ int main(int argc, char** argv) {
     }
     if(argc==2 && std::string(argv[1])=="--graphics-stream") {
         using xboxone::era::GraphicsCallStream;
+        {
+            using namespace xboxone::era::graphics;
+            auto arena=std::make_shared<ConstantArena>();
+            auto block=std::make_shared<ConstantPage>();
+            BYTE data[16]={1};
+            SmallConstantImage image;
+            D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};
+            image.store(arena,data,16,{256,256},block);
+            check(image.find(arena,data,16,desc)==block && desc.BufferLocation==256,"reuse live constant image");
+            data[15]=1;
+            check(!image.find(arena,data,16,desc),"last byte mutation invalidates image");
+            data[15]=0;
+            check(!image.find(arena,data,15,desc) && !image.find(std::make_shared<ConstantArena>(),data,16,desc),
+                  "constant image respects length and device");
+            block.reset();
+            check(!image.find(arena,data,16,desc),"retired upload cannot be revived");
+        }
         std::vector<int> order;
         std::weak_ptr<int> retained;
         std::future<void> drained;

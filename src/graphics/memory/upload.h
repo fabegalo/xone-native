@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -42,6 +43,28 @@ struct ConstantArena {
     std::mutex mutex;
     std::vector<std::unique_ptr<ConstantPage>> pages;
     ConstantPage* spare=nullptr;
+};
+// Weak ownership prevents a producer from pinning retired blocks or a prior device.
+struct SmallConstantImage {
+    static constexpr UINT capacity=512;
+    std::weak_ptr<ConstantArena> arena;
+    std::weak_ptr<ConstantPage> block;
+    D3D12_CONSTANT_BUFFER_VIEW_DESC view{};
+    UINT length=0;
+    BYTE data[capacity];
+    std::shared_ptr<ConstantPage> find(const std::shared_ptr<ConstantArena>& owner,const BYTE* source,
+                                      UINT bytes,D3D12_CONSTANT_BUFFER_VIEW_DESC& result) const {
+        if(bytes!=length || std::memcmp(source,data,bytes) || arena.lock()!=owner)return {};
+        auto retained=block.lock();
+        if(retained)result=view;
+        return retained;
+    }
+    void store(const std::shared_ptr<ConstantArena>& owner,const BYTE* source,UINT bytes,
+               D3D12_CONSTANT_BUFFER_VIEW_DESC desc,const std::shared_ptr<ConstantPage>& lease) {
+        if(bytes>capacity)return;
+        arena=owner;block=lease;view=desc;length=bytes;
+        std::memcpy(data,source,bytes);
+    }
 };
 struct ConstantCursor {std::shared_ptr<ConstantPage> page;UINT64 at=0,remaining=0;};
 struct ConstantWindow {std::shared_ptr<ConstantPage> page;UINT64 size=0;};

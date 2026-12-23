@@ -195,7 +195,7 @@ std::mutex dirty_mutex; // Leaf lock: the fault handler takes only this one.
 std::vector<std::shared_ptr<DirtyPages>> dirty_trackers;
 std::map<std::uintptr_t,DirtyPageVersion> dirty_page_versions; // dirty_mutex; shared by overlapping inputs.
 std::array<std::atomic<UINT64>,8> TMPREQ{};
-std::array<std::atomic<UINT64>,58> TMPING{};
+std::array<std::atomic<UINT64>,61> TMPING{};
 inline UINT64 TMPNS();
 struct MemoryTiming {
     UINT slot,detail;UINT64 start=0;
@@ -3419,7 +3419,12 @@ HRESULT end_title_gpu_buffer(TitleGpuResource& buffer, ID3D12GraphicsCommandList
     if(MemoryTiming::enabled()) {
         // Keep the historical total. Only staged targets use a READBACK heap here.
         ++TMPING[32];TMPING[33]+=buffer.size;
-        if(window->staged_buffer){++TMPING[56];TMPING[57]+=buffer.size;}
+        if(window->staged_buffer) {
+            ++TMPING[56];TMPING[57]+=buffer.size;
+            if(window->state&D3D12_RESOURCE_STATE_UNORDERED_ACCESS)TMPING[58]+=buffer.size;
+            else if(window->state&D3D12_RESOURCE_STATE_COPY_DEST)TMPING[59]+=buffer.size;
+            else TMPING[60]+=buffer.size;
+        }
     }
     gpu_transition(list, buffer.resource, window->state, D3D12_RESOURCE_STATE_COPY_SOURCE);
     if (window->staged_buffer) list->CopyBufferRegion(window->readback.Get(), 0, buffer.resource, 0, buffer.size);

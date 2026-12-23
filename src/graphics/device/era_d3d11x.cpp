@@ -173,6 +173,7 @@ struct Device : GraphicsObject {
     SIZE_T snapshot_pool_bytes=0;bool snapshot_pool_closed=false;
     struct TimingWindow {
         UINT64 draws=0;
+        UINT64 large_full=0,large_partial=0,large_reused=0;
         UINT64 replay_draws=0,batch_draws=0,batch_submissions=0,batch_single=0,constant_copies=0,constant_recording_copies=0,TMPCB_aligned=0,TMPCB_bytes=0;LONGLONG TMPCB_time=0;
         UINT64 empty_draws=0,batch_scope_draws=0,queueable_draws=0;
         UINT64 input_bytes=0,unused_vertex_bytes=0,oversize_draws=0;
@@ -866,6 +867,7 @@ double log_graphics_waits() {
 }
 std::atomic<UINT64> graphics_queued_calls{0},graphics_guarded_sync{0};
 std::atomic<UINT64> graphics_queued_lists{0},graphics_large_lists{0},graphics_complex_lists{0},graphics_large_commands{0};
+std::atomic<UINT64> constant_upload_hits{0},constant_upload_saved{0},queued_flushes{0};
 std::atomic<UINT64> queued_prepare_ticks{0},queued_constant_ticks{0},queued_buffer_ticks{0},queued_reserve_ticks{0};
 std::atomic<UINT64> queued_prepare_sync{0},queued_buffer_sync{0},queued_reserve_sync{0},queued_buffer_copies{0},queued_buffer_bytes{0};
 std::atomic<UINT64> queued_ia_uploads{0},queued_ia_bytes{0};
@@ -3798,11 +3800,15 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
             std::fprintf(stderr,"xone-era: timing-esram unmapped_views=%llu pending_images=%llu\n",tmp_batch_request(54),tmp_batch_request(55));
             std::fprintf(stderr,"xone-era: timing-buffer-readback copies=%llu bytes=%llu staged_copies=%llu staged_bytes=%llu\n",
                 tmp_batch_request(40),tmp_batch_request(41),tmp_batch_request(64),tmp_batch_request(65));
+            std::fprintf(stderr,"xone-era: timing-staged-state uav_bytes=%llu copy_dest_bytes=%llu other_bytes=%llu large_full=%llu large_partial=%llu large_reused=%llu\n",
+                tmp_batch_request(66),tmp_batch_request(67),tmp_batch_request(68),t.large_full,t.large_partial,t.large_reused);
             std::fprintf(stderr,"xone-era: timing-buffer-transport gpu_copies=%llu bytes=%llu\n",tmp_batch_request(49),tmp_batch_request(50));
             std::fprintf(stderr,"xone-era: timing-native-buffer-pool hits=%llu busy=%llu empty=%llu\n",tmp_batch_request(51),tmp_batch_request(52),tmp_batch_request(53));
             std::fprintf(stderr,"xone-era: timing-texture-ingress lock=%.3f claim=%.3f track=%.3f wait=%.3f mirror=%.3f upload=%.3f ms calls=%llu\n",
                 double(tmp_batch_request(42))/1e6,double(tmp_batch_request(43))/1e6,double(tmp_batch_request(44))/1e6,
                 double(tmp_batch_request(45))/1e6,double(tmp_batch_request(46))/1e6,double(tmp_batch_request(47))/1e6,tmp_batch_request(48));
+            std::fprintf(stderr,"xone-era: timing-upload-cache hits=%llu saved_bytes=%llu async_flushes=%llu\n",
+                constant_upload_hits.exchange(0),constant_upload_saved.exchange(0),queued_flushes.exchange(0));
             std::fprintf(stderr,"xone-era: timing-batches replay=%llu empty=%llu scope=%llu queueable=%llu draws=%llu submissions=%llu single=%llu max=%u constant_copies=%llu recording_copies=%llu\n",
                 t.replay_draws,t.empty_draws,t.batch_scope_draws,t.queueable_draws,t.batch_draws,t.batch_submissions,t.batch_single,t.batch_max,t.constant_copies,t.constant_recording_copies);
             std::fprintf(stderr,"xone-era: TMPCB aligned=%llu bytes=%llu ms=%.1f\n",t.TMPCB_aligned,t.TMPCB_bytes,timing_ms(t.TMPCB_time));
@@ -4475,15 +4481,28 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
         hr=allocate_upload_window(self->device->d3d12,self->device->constant_arena,aligned,page,at);if(FAILED(hr))return hr;
     }
     void* destination=page->mapped+at;
-    if(aligned>bytes)std::memset(static_cast<BYTE*>(destination)+bytes,0,SIZE_T(aligned-bytes));
+    // Compare only canonical CPU snapshots. Never read a write-combined upload heap.
+    // The packet still pays its full reservation even when it references an older lease.
+    static thread_local std::array<SmallConstantImage,64> recent;
+    auto* image=packet && bytes<=SmallConstantImage::capacity ? &recent[ConstantCacheKeyHash{}(key)%recent.size()]:nullptr;
+    BYTE scratch[SmallConstantImage::capacity];
     TitleGpuBufferToken proof;
-    hr=copy_title_gpu_batch_input(buffer->gpu,SIZE_T(first),SIZE_T(bytes),destination,use_batch_cache && self->immediate_snapshot ? &proof:nullptr);
+    hr=copy_title_gpu_batch_input(buffer->gpu,SIZE_T(first),SIZE_T(bytes),image ? scratch:destination,use_batch_cache && self->immediate_snapshot ? &proof:nullptr);
     if(FAILED(hr))std::fprintf(stderr,"xone-era: TMPCB batch input failed 0x%08lX bytes=%llu width=%llu\n",hr,bytes,width);
+    if(hr==S_OK && image) {
+        if(auto retained=image->find(self->device->constant_arena,scratch,UINT(bytes),out)) {
+            windows.push_back({std::move(retained),aligned});
+            if(frame_timing()){++constant_upload_hits;constant_upload_saved+=aligned;}
+            return S_OK;
+        }
+        std::memcpy(destination,scratch,SIZE_T(bytes));
+    }
     if(frame_timing()) {
         if(graphics_worker(self->device)) {++self->device->timing.constant_copies;self->device->timing.constant_recording_copies+=hr==S_OK;}
         else {++self->captured_constant_copies;self->captured_recording_copies+=hr==S_OK;}
     }
     if(hr==S_FALSE) {
+        image=nullptr;
         if(self->draw_batch && self->draw_batch->draws)count_batch_end(BatchEnd::constant_map);
         finish_draw_batch(self);
         void* source=nullptr;hr=map_title_gpu_resource(buffer->gpu,&source,true,false);
@@ -4494,8 +4513,10 @@ HRESULT constant_view(Context* self,UINT stage,UINT slot,D3D12_CONSTANT_BUFFER_V
         if(FAILED(hr))std::fprintf(stderr,"xone-era: TMPCB map path failed 0x%08lX source=%p bytes=%llu width=%llu\n",hr,source,bytes,width);
     }
     if(FAILED(hr))return hr;
+    if(aligned>bytes)std::memset(static_cast<BYTE*>(destination)+bytes,0,SIZE_T(aligned-bytes));
     if(did_copy)*did_copy=true;
     out={page->address+at,UINT(aligned)};
+    if(image)image->store(self->device->constant_arena,scratch,UINT(bytes),out,page);
     if(use_batch_cache)self->draw_batch->constant_cache.insert_or_assign(key,Context::DrawBatch::CachedConstant{out,page,std::move(proof)});
     if(draw_cache)draw_cache->emplace_back(key,out);
     windows.push_back({std::move(page),aligned});return S_OK;
@@ -6368,6 +6389,11 @@ HRESULT execute_draw(Context* self,UINT count,UINT first,INT base,bool indexed,U
             const UINT category=flags&D3D11_BIND_CONSTANT_BUFFER ? 0:flags&(D3D11_BIND_VERTEX_BUFFER|D3D11_BIND_INDEX_BUFFER) ? 1:2;
             auto& t=self->device->timing;t.buffer_input[category]+=entry.gpu->size;
             t.buffer_uploaded[category]+=uploaded_bytes;t.buffer_reused[category]+=!uploaded_bytes;
+            if(entry.gpu->size>=(32u<<20)) {
+                if(!uploaded_bytes)++t.large_reused;
+                else if(uploaded_bytes==entry.gpu->size)++t.large_full;
+                else ++t.large_partial;
+            }
             static std::atomic<UINT> TMPBIG{0};
             if(entry.gpu->size>=(1u<<20) && timing_ms(timing_tick()-entry_started)>=5 && TMPBIG.fetch_add(1)<300) std::fprintf(stderr,"xone-era: TMPBIG size=%zu flags=0x%X misc=0x%X usage=%u cpu=0x%X uploaded=%llu ms=%.3f base=%p state=0x%X\n",
                 SIZE_T(entry.gpu->size),flags,static_cast<Buffer*>(entry.owner)->desc.standard.MiscFlags,static_cast<Buffer*>(entry.owner)->desc.standard.Usage,
@@ -7840,7 +7866,20 @@ HRESULT execute_command_list(Context* self,CommandList* list,const Context& inhe
     return S_OK;
 }
 void STDMETHODCALLTYPE context_flush(Context* self) {
-    if(!self->deferred && !graphics_worker(self->device)) {graphics_call(self->device,[=] {context_flush(self);},false,GraphicsWait::barrier);return;}
+    if(!self->deferred && !graphics_worker(self->device)) {
+        auto* device=self->device;
+        auto* stream=device->published_call_stream.load(std::memory_order_acquire);
+        if(stream && device->legacy && self==device->immediate && !graphics_diagnostics.load()) {
+            // Slot 111 only signals the queue. Keep the drain and signal together in FIFO order.
+            try {
+                post_queued_graphics(stream,[self] {context_flush(self);return S_OK;},
+                    {},false,frame_timing() ? timing_tick():0,0);
+                if(frame_timing())++queued_flushes;
+                return;
+            } catch(const std::bad_alloc&) {} // Fall back to the synchronous entry point.
+        }
+        graphics_call(device,[=] {context_flush(self);},false,GraphicsWait::barrier);return;
+    }
     if(self->deferred)return; // Original deferred slot 111, 180001810, is RET.
     std::lock_guard submission(self->device->list_execution);
     if(self->device->suspended) { (void)trap_slot<kind_context,111>(self); return; }

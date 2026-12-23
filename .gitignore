@@ -48,6 +48,7 @@ __pycache__/
 
 # Content must stay outside the source tree:
 # packages, firmware, keys, dumps and saves (AGENTS.md §7)
+/test/
 *.xvd
 *.xvc
 *.msixvc

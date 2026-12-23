@@ -4,6 +4,83 @@
 
 O objetivo é gameplay em Fidelity. A captura offline saiu do runtime em `37da504` após a recusa de um alias misto no FH2. O histórico e o motivo estão em [NEXT-TASK](docs/NEXT-TASK.md). O teste de referência é o título com entrada, som e imagem. A primeira meta de fluidez é superar 5 FPS sustentados. Verificar também a velocidade da simulação.
 
+### Dash original em 22/12
+
+`python tools/systemos_shell.py <dump>/Xbox` prepara a dash 2111.0.2109.24002 com prova por hash. Depois disso `xone-native` sem argumentos a abre direto no Windows em cerca de 3 s, registrada no lugar como pacote de desenvolvimento do usuário (Modo de Desenvolvedor, sem certificado). O convidado Windows Sandbox e a recriação local foram removidos. Perfil e biblioteca ficam na linha de comando.
+
+O compositor original do console (`XboxUIChrome`) é o único modo de tela: roda dentro do `xone-native`, desenha em uma janela de tela cheia e abre a dash pela própria sequência de partida, que recebe de nós só o aviso de console pronto e a resposta de que a configuração inicial já foi feita (`OOBEState`). A dash e o Guide originais são dois pacotes registrados só para o usuário. As janelas que o Windows cria para eles são comuns, no tamanho da tela e fora da área visível, porque o Windows oculta os outros aplicativos atrás de um UWP em tela cheia. A da dash tem a única entrada na barra de tarefas e no Alt+Tab. O jogo é uma janela filha acima da cena. Home no teclado volta à dash, o bloco volta ao jogo em execução, e fechar a janela da sessão suspende e encerra o título. O mouse não chega à dash. Registro em `logs/compositor.log`.
+
+Pelo `xone-native`, com teclado e saves separados, passaram: dash, Sonic Mania, Home, navegação e volta ao mesmo jogo; FH2 até os logotipos de abertura e volta; Alt+Tab da Home e do jogo; segunda abertura recusada; dash fechada por fora; e encerramento forçado sem deixar a dash oculta. Com o estágio instalado passaram a abertura, a navegação e o fechamento.
+
+São originais a dash, `XboxUI.Api.dll`, `Xbox.Shell.Api.dll`, `Xbox.Shell.OneStoreServices.dll` e, em `XboxUI.Chrome.dll`, o compositor e o servidor de lançamentos `ApplicationManagementServer`. Como no console, o próprio compositor cria e registra o servidor, e a dash o chama de outro processo pela biblioteca original `xosproxy.dll`. O servidor confere quem pede, consulta o pacote e pede a ativação. Pela mesma via são entregues o `GuideManager`, o `StartViewManager`, o `BackstackManager` e o `TCUIStateManager` do compositor. O Guide usa este último para se fechar com B. Os avisos do console chegam aos dois aplicativos pelas classes originais `WnfUtil` e `WnfManager`. São nossos:
+
+- a entrega da conexão: as referências vão à dash por arquivos `.ref` da pasta temporária do pacote, e a biblioteca é registrada só nos dois processos (`console_proxy.h`). Nada é publicado no Windows, e o COM do `xone-native` só admite o próprio usuário, o sistema, administradores e o contêiner da dash;
+- a ativação de títulos ERA, entregue ao `xone-era` (`compositor_server.cpp`). Os demais aplicativos do console não estão instalados e recebem `0x80073CF1`, sem abrir um aplicativo de mesmo nome do Windows;
+- o transporte dos avisos do console, que o Windows não tem: o compositor os grava em arquivos `.state` da pasta temporária dos dois pacotes, e `provider_state.cpp` os entrega à biblioteca original. Só nomes exclusivos do console passam, e nada é publicado no Windows. O estado da rede, que ninguém grava ainda, é respondido como desconectado;
+- a resposta de `\\.\XVmCtrl`, sempre sem título carregado. Não há `eracontrol.exe` nem hypervisor.
+
+O compositor usa também `CoreShell.dll`, `CoreUIComponents.dll`, `WindowManagement.dll` e outras cinco bibliotecas originais, copiadas para `systemos/compositor` e aceitas somente com o SHA-256 desta versão, porque `compositor_*.cpp` depende de posições internas delas. Elas se falam por um registrador de mensagens privado do processo. São nossos: a janela como alvo de tela; a imagem viva da dash e do Guide, pela miniatura compartilhada do DWM, já que `GetNavigationWindowVisual` não existe no Windows; o número de host, o aviso de ativação e o aviso de que a janela desenhou; e respostas locais para foco, teclas de atalho, energia, ciclo de vida de processos, conta, `XVmCtrl`, família de dispositivo e opções do registro. Pedidos que mudariam o Windows do usuário são recusados. Faltam a imagem de abertura e o teclado virtual (`XboxSip`).
+
+Outras 40 classes de configurações e utilidades (`ConsoleProperties`, `LiveSettingGenerics`, `NarratorProperties`, `WnfManager`, sons, volume e outras) são as originais de `Xbox.Shell.Api.dll`, nos dois aplicativos. Região, idioma, fuso e relógio de 24 horas vêm dela. A biblioteca roda sem alteração, e cinco coisas que ela pede são respondidas por nós (`provider_state.cpp` e `provider_settings.cpp`):
+
+- ela só atende pacotes que declaram `shellExperience`. A dash e o Guide originais declaram, a cópia registrada não pode, e a declaração original é informada;
+- ela grava configurações em chaves do console (`Software\Microsoft\Durango`, `System\XConfig`). Elas ficam em `console-settings.hiv`, na pasta de dados de cada pacote, e o registro do usuário nunca é escrito. A dash e o Guide ainda não compartilham esse arquivo;
+- sem o processador de segurança (`\\.\pspsra`), a região do disco segue o caminho alternativo da própria biblioteca;
+- ela não alcança serviços do Windows. `XboxPackageManager` e `XblAuthManager` existem aqui com o mesmo nome e guardam as instalações e a conta Xbox do usuário, por isso são recusados;
+- dentro do isolamento de aplicativo ela só pede os sons à interface do sistema (`XboxUI.exe`), que não roda aqui. Respondemos que está fora dele, e ela mesma toca os arquivos originais de `Windows\Media\Audio`, copiados para cada pacote.
+
+Os sons de navegação são do XAML do Windows (`ElementSoundPlayer`), que no console vem ligado e num PC vem mudo. O provedor aplica o padrão do console quando o aplicativo não escolheu. Medido por processo: foco, abertura da dash (`DashLoad`) e troca de página do Guide soam. Os sons de navegação são os do Windows, um pouco diferentes dos do disco do console.
+
+Continuam nossas 80 classes do sistema para a dash e 74 para o Guide, com valores vazios ou locais. Seis delas existem porque a biblioteca original as pede a serviços do console. As de instalação de conteúdo e a do modo quiosque ficaram de fora da troca por dependerem de serviços. Lançamento por protocolo devolve `0x80040154`.
+
+O botão Xbox segue o caminho original: `compositor_services.cpp` faz o papel do driver `\\.\XboxGIP_Admin` com a leitura do XInput, o `NexusHandler` reconhece o toque, o `GuideManager` avisa o aplicativo original `Xbox.Guide`, já carregado, e o painel entra. A janela do Guide sai da moldura do Windows, que pintaria o fundo transparente dela (`release_content`), e só fica visível enquanto ele está aberto. Sobre um título, a cena do compositor passa para cima da janela do jogo, sem a dash nem o fundo preto (`cover_title`), e o jogo continua rodando sem receber o controle.
+
+Com botão simulado e teclado passaram: abrir, navegar, fechar com B ou com o botão e reabrir, sobre a dash e sobre o FH2; "Início" a partir da dash e do jogo; abrir Sonic Mania e FH2 pelo Guide, que se fecha quando o jogo começa; Alt+Tab com o Guide aberto e a volta a ele. "Configurações", "Assistência", "Ligar/Desligar", perfil e as abas sociais do Guide não foram validados.
+
+Antes do Guide original, um controle de Xbox 360 voltava do Sonic para a Home pelo botão e o A no bloco retomava a mesma sessão. Falta repetir com o controle físico. O menu de opções de um jogo (botão Menu) abre: o servidor só responde a pacotes com a capacidade `shellExperience`, que a dash original declara e o Windows não aceita na cópia registrada, então `compositor_application.cpp` informa ao servidor essa declaração, somente para a dash. Antes disso, A depois de Menu derrubava a dash. O menu ainda não oferece sair do jogo, porque o servidor não acompanha os títulos ERA. Falta validar o controle durante o jogo e a abertura pelo Explorer. Perfil, rede, Configurações e os ícones de Game Pass e Store não funcionam.
+
+### Bibliotecas originais nos jogos em 22/12
+
+No console, cada jogo roda em uma máquina virtual própria, com o sistema que vem no pacote dele (`EmbeddedXvd/Windows/System32` e o núcleo `era.vbi`). O disco do console só carrega essa máquina (`eracontrol.exe`, `xvmctrl.sys`) e representa o jogo na dash. Entre o jogo e o núcleo há DLLs comuns de x64: só o `ntdll.dll` e os drivers dependem da máquina virtual.
+
+Por isso o `xone-era` agora usa, sem alteração, as bibliotecas do próprio pacote no lugar das cópias do Windows e do nosso substituto (`src/era/loader/title_modules.cpp`):
+
+- FH2: `msvcrt`, `msvcr110`, `msvcp110`, `vccorlib110` e `etwplus`, além de `xg_x`. O jogo deixou de depender do pacote Visual C++ 2012 instalado no PC;
+- os dois: `kernelx`, sobre o `ntdll` do Windows (`title_kernel.cpp`). Cobre quase tudo o que antes vinha do `kernel32`, inclusive os arquivos; memória, módulos e afinidade continuam nossos;
+- Sonic Mania: `msvcrt`, `ucrtbase`, `vcruntime140`, `msvcp140`, `concrt140`, `vccorlib140` e `etwplus`;
+- as classes WinRT que o manifesto do jogo declara são servidas pelas DLLs dele, como no console. No FH2, `XboxLiveContext` vem de `Microsoft.Xbox.Services.dll` original e antes era recusada. Conversa por voz e volante são declarados do mesmo modo, mas ainda não foram pedidos nos testes.
+
+O que elas pedem é respondido por `title_module_calls.cpp`: módulos que o Windows não conhece, a versão do sistema do pacote (o `msvcrt` do FH2 só inicia vendo 6.2), linha de comando e pasta temporária do jogo. Um jogo não inicia programas do Windows, não acerta o relógio e não recebe cliente HTTP; o pedido de credencial continua falhando como em um console sem rede. Um nome que falte em uma original é relatado e impede o início; nunca é trocado pela cópia do Windows. A cópia do Windows só é usada quando o pacote não traz a biblioteca.
+
+O `kernelx` original importa só o `ntdll`. O `ntdll` do pacote não serve, porque os números de chamada ao núcleo dele são outros. Recebe de nós as tabelas de idioma que o núcleo do console deixa no processo, e os objetos com nome ficam na sessão do usuário, não na área global do Windows. Ficam com o Windows as funções `Fls*` e de fibers (o Windows novo mudou o formato interno que o original lê) e o tratamento de exceção não capturada (o original trocaria o do processo inteiro). Como no console, `GetDateFormat*`, `GetTimeFormat*` e as funções de console de texto não fazem nada.
+
+As funções de arquivo também são as do original. A proteção das pastas e dos saves fica embaixo delas, nas chamadas ao `ntdll` (`title_files.cpp`): `GAME:\`, `T:\` e `/pasta` viram a pasta do pacote ou do save na tradução do nome, e criar, gravar, renomear, apagar ou mudar um arquivo só é aceito dentro do save, conferido no nome e de novo no arquivo aberto. Links, fluxos alternativos, outros nomes de dispositivo e abertura por identificador são recusados. Um caminho recusado agora dá o erro do original, "caminho não encontrado". `xboxone_era_loader_tests --storage-rules <pacote>/EmbeddedXvd/Windows/System32` repete os testes de proteção sobre o `kernelx` de um jogo; passaram com o do Sonic e o do FH2. No FH2, com save de teste e controle sintético, a versão nova chegou à direção no túnel e ficou equivalente à anterior rodando ao lado (1,56 e 1,38 quadros por segundo, com as duas dividindo a placa e a memória do PC quase no limite). Foi um trecho curto: o menu de pausa abriu nas duas, por causa não confirmada. A abertura pela dash original não foi repetida depois da troca dos arquivos.
+
+Continua nossa a memória do `kernelx`, além de `d3d11_x`, `acphal` e as classes `Windows.Xbox.*`; são do Windows `combase`, `mfplat`, `mfreadwrite`, `ws2_32`, `bcrypt` e o acesso ao áudio, porque as originais chegam a serviços, decodificadores e drivers do console. O próximo passo possível no `kernelx` é a memória, que pede tipos do Xbox que o Windows recusa e é a base da parte gráfica. Usar `d3d11_x` com `umd.dll` (que produz comandos da GPU do Xbox) muda a arquitetura e depende de aprovação.
+
+### Constantes, Flush e PIX no FH2
+
+Na RTX 4070 com XG 11295, o produtor compara constantes de até 512 bytes depois da leitura canônica e só reutiliza um CBV com conteúdo idêntico, mesmo tamanho, mesma arena e bloco ainda vivo. A reserva continua integral. O Flush imediato legado envia a drenagem e a sinalização à fila sem aguardar a resposta do worker. Esperas explícitas e escritas de labels continuam síncronas no produtor.
+
+Em `.local/structural-20261213`, `compare.py` usou cópias do mesmo save e entrada sintética. Janelas completas na saída do túnel com foco, sem captura, pipeline abaixo de 3 ms por quadro e sem compilador detectado no trecho. Houve builds externos em outros momentos. Cada coluna cobre cerca de 5,25 s. São intervalos de apresentação, sem aferição da velocidade da simulação.
+
+| Por quadro, salvo FPS | controlRoad · 074f6a5 · 5651–5661 | newRoad · 2a7cec34 (prefixo SHA-256 do exe) · 5624–5637 |
+|---|---:|---:|
+| FPS | 2,091 | 2,674 |
+| Draws | 4.831,2 | 4.831,0 |
+| Uploads de constantes | 15.496 | 11.537 |
+| Captura de constantes (ms) | 32,55 | 26,67 |
+| Espera por respostas (ms) | 154,42 | 119,17 |
+| Espera em barreiras (ms) | 40,30 | 1,63 |
+| Submissões | 87,0 | 89,9 |
+| READBACK de buffers (bytes) | 15.527.796 | 15.527.796 |
+
+O candidato evitou 4.085 escritas no heap de upload por quadro, 1,21 MB com alinhamento. Os 33 READBACKs saíram de UAVs. Outros 8.400.488 bytes passaram pelo transporte GPU em ambos. O SRV de 62.128.404 bytes teve upload integral aos 179,35 s. O trecho de direção teve 3,79 reutilizações de buffers ≥32 MiB por quadro, sem upload integral ou parcial nessa classe. Uso local de 5.170/11.242 MiB ao fim da janela. Os contadores agregados não provam residência por recurso.
+
+O HUD mostrou 124 e 123 na entrada do trecho, com iluminação diferente. Uma amostra curta por versão não estabelece ganho sustentado nem equivalência visual. O teste de agrupar eventos encontrou zero oportunidades e saiu do código. O executável final 6c1a08ba chegou ao túnel, perdeu foco e não forneceu outro par válido.
+
+O PIX local `drive-timing.wpix` do candidato registrou 22.572 amostras de CPU em 54 threads e trabalho de GPU com duração na fila 9, sem perdas ETW. Intervalo confiável de 1.343 a 5.143 ms. Houve compilação externa durante o PIX. Usar para diagnóstico. O teste isolado do [CFencePool MIT](https://github.com/microsoft/D3D12TranslationLayer/blob/637158945a99b6de0b562f75700a7fc1ac58a720/include/ImmediateContext.hpp#L19-L99) mostrou que a consulta pela cabeça da fila com um valor de conclusão exige separar as linhas de tempo de fences independentes. O pool ERA mantém a fence de cada entrada. Nenhum código Microsoft incorporado.
+
 ### Direção e revisão do renderer em 13/12
 
 Em `6e80e19`, o quadro 5648 aos 345,33 s mostrou o Huracán no túnel, HUD a 132, traçado e objetivo. A janela perdeu foco entre 355,22 e 360,62 s. Aos 380,46 s já aparecia o menu. Em `.local/structural-20261213`, `python window.py road4 346 355.218` dá 2,029 FPS em 18 intervalos após a captura. Uma janela completa de 11 quadros teve 4.739 draws por quadro, 160 ms de espera por respostas, 43 ms em barreiras, 42 ms em escrita de labels e 107 ms de ingresso de recursos. Os tempos se sobrepõem. Houve 34 cópias para heaps READBACK, 23.916.404 bytes por quadro. Não há PIX desse recorte, confirmação de velocidade original ou comparação suficiente para atribuir ganho. As médias históricas de menu não servem de baseline de direção.
@@ -26,7 +103,7 @@ A [DDI do D3D11On12](https://github.com/microsoft/D3D11On12) separa o adaptador 
 
 | Área | Responsabilidade e limite |
 | --- | --- |
-| Conteúdo, SystemOS e UI | Catálogo e inspeção identificam originais. AppModel e bootstrap ficam separados da execução ERA. O dashboard local usa o supervisor compartilhado. A apresentação do frontend em `platform` não mede gameplay. |
+| Conteúdo, SystemOS e UI | Catálogo e inspeção identificam originais. AppModel e bootstrap ficam separados da execução ERA. A dash original usa o supervisor compartilhado. |
 | ERA | Loader e TLS mantêm a imagem AMD64. A sessão liga serviços, input e storage. O worker opcional de armazenamento conserva a ordem das gravações. O worker ACP processa áudio e o host fornece a saída. |
 | Memória | O kernel ainda concentra backing, proteção CPU, guards de DDR e aliases de ESRAM. O contrato em `era/memory` liga as reservas do produtor às submissões. A imagem nativa só pode ser reutilizada enquanto a geração e a residência continuarem válidas. |
 | Gráficos | O device possui o stream, o worker, a fila D3D12 e o pool de compilação. O contexto mantém bindings e o lote aberto. Os blocos de upload, descritores e PSOs continuam vivos pela submissão até a fence. A publicação de labels respeita a ordem da fila mesmo com callbacks fora de ordem. |
@@ -120,7 +197,7 @@ O build da Área de Trabalho passou em oito testes focados, no roundtrip CPU e n
 
 ## 2026-11-04 — Camada `Presentation` C++20 (Win32 + Direct3D 12) e contrato de saída gráfica
 
-- Biblioteca `xboxone_presentation` (`include/xboxone_native/presentation.h`, `src/presentation.cpp`, `src/presentation_d3d12.cpp`) implementada em C++20 para Windows x64, sem dependências externas além do Windows SDK (`user32`, `d3d12`, `dxgi`, `dxguid`).
+- Removida em 2026-12-22 com o dashboard recriado. Biblioteca `xboxone_presentation` (`include/xboxone_native/presentation.h`, `src/presentation.cpp`, `src/presentation_d3d12.cpp`) implementada em C++20 para Windows x64, sem dependências externas além do Windows SDK (`user32`, `d3d12`, `dxgi`, `dxguid`).
 - Ciclo de vida completo: criação/destruição de janela Win32, bomba de mensagens não bloqueante, seleção de adaptador Direct3D 12 (hardware com fallback opcional para WARP), fila de comandos, alocadores por frame, sincronização por `ID3D12Fence`, `IDXGISwapChain3` (`DXGI_SWAP_EFFECT_FLIP_DISCARD`), `ResizeBuffers`, reconstrução de swapchain (`recover_swapchain`) e upload de buffers externos (`rgba8_unorm` e `bgra8_unorm`, com `row_pitch_bytes` compacto ou alinhado) sem realocação por frame em regime estável.
 - Isolamento de proveniência (`FrameOrigin::synthetic_test`, `external_host_buffer`, `systemos_component`): quadros sintéticos e buffers externos prefixam a janela com `[SYNTHETIC TEST - NOT SYSTEMOS]` e mantêm `authentic_systemos_frames = 0`. A origem `systemos_component` e o descritor `SystemOsSurfaceHandoffDesc` exigem SHA-256 hexadecimal de 64 caracteres e revisão bruta não nula.
 - Interfaces `BackendKind::vulkan` e `BackendKind::metal` preparadas na mesma fachada C++20; retornam erro explícito de backend ainda não implementado, sem stubs de sucesso falso.
@@ -155,6 +232,6 @@ O build da Área de Trabalho passou em oito testes focados, no roundtrip CPU e n
 
 Para alcançar a primeira imagem autêntica, são necessários um componente original do SystemOS **legalmente legível** e seus recursos da mesma versão, mais um mapa de dependências (PE/WinRT/NT, pacote, composição, broker e dispositivos). O XVD reconhecido pelo inspetor não fornece esses componentes automaticamente.
 
-**Próximo incremento:** [docs/NEXT-TASK.md](docs/NEXT-TASK.md). O diagnóstico por pacote, as referências SystemOS e o backend de apresentação Windows x64 (`xboxone_presentation`) já existem. Falta um conjunto original legível para identificar o shell, fixar seu manifesto por versão, mapear PE/WinRT/NT/recursos/dispositivos e entregar sua superfície gráfica verificada ao `Presenter`. A pré-checagem retorna bloqueio explícito; não simula a dashboard.
+**Próximo incremento:** [docs/NEXT-TASK.md](docs/NEXT-TASK.md). O diagnóstico por pacote e as referências SystemOS já existem. Falta um conjunto original legível para identificar o shell, fixar seu manifesto por versão, mapear PE/WinRT/NT/recursos/dispositivos e apresentar sua superfície gráfica verificada. A pré-checagem retorna bloqueio explícito; não simula a dashboard.
 
 **Regra de leitura:** status acima é evidência de ferramentas de inspeção e infraestrutura gráfica sintética, não compatibilidade de software Xbox One. Toda nova afirmação de boot, imagem ou jogabilidade precisa de teste real e versão/hash identificados.

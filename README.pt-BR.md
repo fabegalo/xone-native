@@ -2,18 +2,14 @@
 
 [English](README.md) · [Tutorial](https://fabegalo.github.io/native-projects/pt-br/tutorials/#xone-native) · [Resultados](STATUS.md)
 
-Explore software do Xbox One no Windows x64 com uma dashboard local, um inspetor de arquivos e o ambiente experimental xone-era.
+Explore software do Xbox One no Windows x64 com a dashboard original do console, um inspetor de arquivos e o ambiente experimental xone-era.
 
 <p align="center">
   <img src="docs/assets/screenshots/sonic-mania-title.png" alt="Tela inicial de Sonic Mania" width="49%" />
   <img src="docs/assets/screenshots/forza-horizon-2-title.webp" alt="Tela inicial de Forza Horizon 2" width="49%" />
 </p>
 
-<p align="center">
-  <img src="docs/assets/screenshots/local-dashboard-home.png" alt="Dashboard local após suspender um título" width="760" />
-</p>
-
-*Sonic Mania e Forza Horizon 2 chegaram às telas de título pelo xone-era. A dashboard local exibida abaixo é uma recriação.*
+*Sonic Mania e Forza Horizon 2 chegaram às telas de título pelo xone-era.*
 
 ## Estado atual
 
@@ -21,7 +17,7 @@ A inicialização do SystemOS original e a jogabilidade de títulos comerciais s
 
 ## Experimente o inspetor M0
 
-O inspetor somente leitura é uma **ferramenta para desenvolvedores** disponível junto da dashboard local. É necessário CMake e compilador C++20. Na raiz do repositório:
+O inspetor somente leitura é uma **ferramenta para desenvolvedores** disponível junto da dashboard. É necessário CMake e compilador C++20. Na raiz do repositório:
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -43,9 +39,18 @@ No Windows, com gerador multiconfiguração, o executável normalmente fica em `
 
 Use somente arquivos que você tem autorização para usar. O projeto não inclui jogos, firmware do console ou chaves.
 
-### Dashboard local
+### Dashboard original
 
-Execute `xone-native` sem argumentos (ou `xone-native dashboard`). Crie um perfil local e use **Meus jogos e apps → Importar pasta** para escolher uma pasta com pacotes de títulos extraídos (cada um com seu `AppxManifest.xml`). Os títulos iniciam pelo `xone-era`, que precisa estar compilado ao lado do `xone-native` (MSVC x64). Teclado: setas, Enter = A, Esc = B, F2 = Menu, Del = X, Home = Guia (Ctrl+Home quando um título tem o foco), PageUp/PageDown = bumpers, `[`/`]` = LT/RT (RT vai aos Fixados). Um título que não inicia mostra o erro real do runtime. Perfis, configurações, biblioteca e saves ficam em `%LOCALAPPDATA%\xone-native` (altere com `XONE_NATIVE_HOME`).
+A dashboard original do Xbox One roda a partir dos arquivos de console que você mesmo extraiu. É preciso Windows 11 x64 com o Modo de Desenvolvedor ligado e Python 3. Prepare uma vez, escolha um perfil e adicione pastas com pacotes de títulos extraídos (cada um com seu `AppxManifest.xml`):
+
+```sh
+python tools/systemos_shell.py /caminho/para/Xbox-extraido
+xone-native profile "Jogador"
+xone-native import /caminho/para/jogos
+xone-native
+```
+
+Os títulos iniciam pela dashboard através do `xone-era`, que precisa estar compilado ao lado do `xone-native` (MSVC x64), e permanecem na pasta de origem. O botão Guia abre o Guide original do console sobre a dashboard ou o título em execução; "Início", nele, ou Home no teclado, volta para a dashboard. Contas, rede e loja não funcionam. Perfis, biblioteca e saves ficam em `%LOCALAPPDATA%\xone-native` (altere com `XONE_NATIVE_HOME`).
 
 [Documentação](docs/README.md) · [Progresso](docs/M1-STATUS.md) · [Contribuir](CONTRIBUTING.md)
 

@@ -2,18 +2,14 @@
 
 [Português (Brasil)](README.pt-BR.md) · [Setup guide](https://fabegalo.github.io/native-projects/tutorials/#xone-native) · [Test results](STATUS.md)
 
-Explore Xbox One software on Windows x64 with a local dashboard, a read-only inspector and the experimental xone-era runtime.
+Explore Xbox One software on Windows x64 with the console's original dashboard, a read-only inspector and the experimental xone-era runtime.
 
 <p align="center">
   <img src="docs/assets/screenshots/sonic-mania-title.png" alt="Sonic Mania title screen" width="49%" />
   <img src="docs/assets/screenshots/forza-horizon-2-title.webp" alt="Forza Horizon 2 title screen" width="49%" />
 </p>
 
-<p align="center">
-  <img src="docs/assets/screenshots/local-dashboard-home.png" alt="Local dashboard after suspending a title" width="760" />
-</p>
-
-*Sonic Mania and Forza Horizon 2 reached their title screens through xone-era. The local dashboard below is a recreation.*
+*Sonic Mania and Forza Horizon 2 reached their title screens through xone-era.*
 
 ## Current status
 
@@ -21,7 +17,7 @@ The original SystemOS boot and full commercial gameplay are still under investig
 
 ## Try the current M0 inspector
 
-The read-only inspector is a **developer tool** alongside the local dashboard. You need CMake and a C++20 compiler. From the repository root:
+The read-only inspector is a **developer tool** alongside the dashboard. You need CMake and a C++20 compiler. From the repository root:
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -41,9 +37,18 @@ With a Windows multi-config generator, the executable is typically `build\Releas
 
 Use only files you have permission to use. Games, console firmware and keys are not included.
 
-### Local dashboard
+### Original dashboard
 
-Run `xone-native` with no arguments (or `xone-native dashboard`). Create a local profile, then use **My games & apps → Import folder** to pick a folder with extracted title packages (each with its `AppxManifest.xml`). Titles start through `xone-era`, which must be built next to `xone-native` (MSVC x64). Keyboard: arrows, Enter = A, Esc = B, F2 = Menu, Del = X, Home = Guide (Ctrl+Home while a title has focus), PageUp/PageDown = bumpers, `[`/`]` = LT/RT (RT jumps to Pins). A title that cannot start shows the runtime's real error. Profiles, settings, the library and title saves live in `%LOCALAPPDATA%\xone-native` (override with `XONE_NATIVE_HOME`).
+The retail Xbox One dashboard runs from console files you extracted yourself. It needs Windows 11 x64 with Developer Mode on and Python 3. Prepare it once, choose a profile and add folders with extracted title packages (each with its `AppxManifest.xml`):
+
+```sh
+python tools/systemos_shell.py /path/to/extracted/Xbox
+xone-native profile "Player"
+xone-native import /path/to/games
+xone-native
+```
+
+Titles start from the dashboard through `xone-era`, which must be built next to `xone-native` (MSVC x64), and stay in place. The Guide button opens the console's own Guide over the dashboard or a running title; its Home entry, or Home on the keyboard, returns to the dashboard. Accounts, the network and the store do not work. Profiles, the library and title saves live in `%LOCALAPPDATA%\xone-native` (override with `XONE_NATIVE_HOME`).
 
 There are **no downloadable user releases** at this stage. Do not present the repository source archive as a playable application.
 

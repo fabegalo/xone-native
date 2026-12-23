@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "xboxone_native/era_loader.h"
+#include "../loader/title_modules.h"
 #include "../audio/era_audio.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -38,7 +39,16 @@ std::size_t capture_registered_stack(void** frames,std::size_t capacity) {
 }
 namespace {
 
+void fatal_note(const char* text);
+
 HRESULT WINAPI title_CoCreateInstance(REFCLSID clsid, IUnknown* outer, DWORD context, REFIID iid, void** out) {
+    // No title reaches the Internet from here: the services library of a title would otherwise call the real Xbox servers.
+    constexpr CLSID http_client{0x88d96a09, 0xf192, 0x11d4, {0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5}}; // FreeThreadedXMLHTTP60
+    if (clsid == http_client) {
+        fatal_note("xone-era: HTTP client refused: the title runs offline\n");
+        if (out) *out = nullptr;
+        return HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE);
+    }
     if (clsid != __uuidof(MMDeviceEnumerator)) return CoCreateInstance(clsid, outer, context, iid, out);
     if (!out) return E_POINTER;
     *out = nullptr;
@@ -166,7 +176,9 @@ void* resolve_host_module(const ImportRequest& request) {
                 "__CxxFrameHandler3", "_CxxThrowException", "??1type_info@@UEAA@XZ", "?what@exception@@UEBAPEBDXZ",
                 "??1exception@@UEAA@XZ", "??0exception@@QEAA@AEBV0@@Z", "??0exception@@QEAA@AEBQEBD@Z"}) supported |= request.name == name;
         } else {
-            for (const auto* name : {"RtlLookupFunctionEntry", "RtlCaptureContext", "RtlVirtualUnwind"}) supported |= request.name == name;
+            if (void* const call = resolve_module_call(request.name)) return call;
+            for (const auto* name : {"RtlLookupFunctionEntry", "RtlCaptureContext", "RtlVirtualUnwind", "RtlUnwindEx", "RtlAllocateHeap", "RtlFreeHeap", "NtClose", "__C_specific_handler",
+                                     "RtlSetLastWin32ErrorAndNtStatusFromNtStatus"}) supported |= request.name == name;
         }
         if (!supported) return nullptr;
         const HMODULE module = LoadLibraryExW(same_library(request.library, "msvcrt.dll") ? L"msvcrt.dll" : L"ntdll.dll",
@@ -187,8 +199,23 @@ void* resolve_host_module(const ImportRequest& request) {
         const HMODULE module = LoadLibraryExW(L"bcrypt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         return module ? reinterpret_cast<void*>(GetProcAddress(module, "BCryptGenRandom")) : nullptr;
     }
+    // The console keeps the BSTR functions in combase.dll; Windows has them in oleaut32.dll.
+    if (same_library(request.library, "combase.dll"))
+        for (const auto* name : {"SysAllocString", "SysAllocStringLen", "SysFreeString", "SysStringLen"})
+            if (request.name == name) {
+                const HMODULE module = LoadLibraryExW(L"oleaut32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+                return module ? reinterpret_cast<void*>(GetProcAddress(module, name)) : nullptr;
+            }
+    // What the original ucrtbase.dll delay-loads: this process has no package, and Windows' own generator.
+    if (same_library(request.library, "appmodel.dll") && request.name == "GetCurrentPackageId")
+        return reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetCurrentPackageId"));
+    if (same_library(request.library, "bcryptprimitives.dll") && request.name == "SystemFunction036") {
+        const HMODULE module = LoadLibraryExW(L"advapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        return module ? reinterpret_cast<void*>(GetProcAddress(module, "SystemFunction036")) : nullptr;
+    }
     if (same_library(request.library, "combase.dll") && LoadLibraryExW(L"combase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         if (request.name == "CoCreateInstance") return reinterpret_cast<void*>(&title_CoCreateInstance);
+        if (request.name == "RoGetActivationFactory") return title_activation_entry();
         if (request.name == "RoFailFastWithErrorContext") return reinterpret_cast<void*>(&era_RoFailFastWithErrorContext);
         if (request.name == "RoReportUnhandledError") return reinterpret_cast<void*>(&era_RoReportUnhandledError);
     }
@@ -211,6 +238,7 @@ void* resolve_host_module(const ImportRequest& request) {
 }
 
 void* resolve_title_import(const ImportRequest& request) {
+    if (uses_title_module(request.library)) return resolve_title_module(request);
     if (void* address = resolve_kernelx(request)) return address;
     if (void* address = resolve_acp(request)) return address;
     if (void* address = resolve_audio_device(request)) return address;

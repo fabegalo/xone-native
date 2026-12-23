@@ -77,10 +77,11 @@ private:
     std::uint32_t export_base_ = 0;
     std::vector<std::uint32_t> export_rvas_;
     std::vector<std::pair<std::string, std::uint32_t>> named_exports_;
+    std::vector<std::pair<std::uint32_t, void*>> forwarded_exports_;
 };
 
-// kernelx.dll contract. Exports whose console semantics match the same-named
-// Win32 API are forwarded; GetModuleHandleW(NULL) names the title image;
+// kernelx.dll contract. Reviewed exports come from the original in the title's package, or from the
+// same-named Win32 API without one; GetModuleHandleW(NULL) names the title image;
 // Owned VirtualAlloc/VirtualFree, XMem callbacks and writable-root file APIs
 // are handled here; unsupported physical/GPU memory and services stay explicit.
 void* resolve_kernelx(const ImportRequest& request);
@@ -98,6 +99,13 @@ HRESULT bind_d3d11x_abi(const std::wstring& original_combase);
 HRESULT bind_xg_module(const std::wstring& original_xg);
 HRESULT initialize_xg_module();
 void* resolve_xg_module(const ImportRequest& request);
+// The package's own kernelx.dll and C/C++ runtimes (EmbeddedXvd/Windows/System32), used unchanged in place of Windows'.
+// Binding only remembers the folder; loading the title maps what it imports; starting runs their DllMain.
+void bind_title_modules(const std::wstring& system32);
+bool initialize_title_modules();
+const char* title_module_containing(const void* address, std::uintptr_t& offset); // nullptr outside them
+// RoGetActivationFactory for title code: the title activation boundary, which logs and forwards to the host.
+void* title_activation_entry();
 // Redirects a loaded host module's RoGetActivationFactory import (vccorlib110/140)
 // to the title activation boundary, which logs and forwards to the host.
 bool hook_winrt_activation(void* module_base);

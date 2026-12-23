@@ -6,6 +6,7 @@
 // activation is logged.
 #include "xboxone_native/era_loader.h"
 #include "era_winrt_classes.h"
+#include "../loader/title_modules.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -82,6 +83,7 @@ HRESULT get_title_activation_factory(HSTRING class_id, REFIID iid, void** factor
     const wchar_t* name = WindowsGetStringRawBuffer(class_id, &length);
     for (const auto& c : title_classes)
         if (c.name == std::wstring_view(name, length)) return c.factory(iid, factory);
+    if (const HRESULT declared = package_class_factory(class_id, iid, factory); declared != REGDB_E_CLASSNOTREG) return declared;
     const HRESULT hr = host_get_factory ? host_get_factory(class_id, iid, factory) :
         RoGetActivationFactory(class_id, iid, factory);
     if (hr == REGDB_E_CLASSNOTREG && stop_on_missing_activation.load()) {
@@ -95,6 +97,8 @@ HRESULT get_title_activation_factory(HSTRING class_id, REFIID iid, void** factor
 
 void set_stop_on_missing_activation(bool stop) { stop_on_missing_activation.store(stop); }
 bool stop_on_missing_service() { return stop_on_missing_activation.load(); }
+
+void* title_activation_entry() { return reinterpret_cast<void*>(&era_RoGetActivationFactory); }
 
 bool hook_winrt_activation(void* module_base) {
     auto* base = static_cast<std::uint8_t*>(module_base);

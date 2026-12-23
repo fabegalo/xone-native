@@ -168,6 +168,13 @@ std::wstring title_package_root() {
     return package_root;
 }
 
+std::wstring title_executable_path() {
+    std::lock_guard lock(package_mutex);
+    if (package_root.empty() || package_executable.empty()) return {};
+    const std::u8string name(package_executable.begin(), package_executable.end());
+    return (std::filesystem::path(package_root) / name).wstring();
+}
+
 void set_title_package_root(const std::wstring& root, const std::string& executable, const std::string& sha256) {
     std::lock_guard lock(package_mutex);
     package_root = root;

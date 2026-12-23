@@ -67,6 +67,7 @@ void* Image::find_export(std::string_view name, std::uint16_t ordinal) const {
     } else {
         for (const auto& item : named_exports_) if (item.first == name) { rva = item.second; break; }
     }
+    for (const auto& [target, address] : forwarded_exports_) if (rva && target == rva) return address;
     return rva ? base_ + rva : nullptr;
 }
 
@@ -81,7 +82,7 @@ void Image::release() {
     if (function_table_) RtlDeleteFunctionTable(static_cast<PRUNTIME_FUNCTION>(function_table_));
     if (base_) { if (kind_ == ImageKind::title) set_title_module(nullptr); VirtualFree(base_, 0, MEM_RELEASE); }
     base_ = nullptr; size_ = 0; entry_ = nullptr; function_table_ = nullptr;
-    export_rvas_.clear(); named_exports_.clear(); export_base_ = 0;
+    export_rvas_.clear(); named_exports_.clear(); forwarded_exports_.clear(); export_base_ = 0;
 }
 
 bool Image::load(const std::vector<std::uint8_t>& file, const Resolver& resolver, LoadResult& result, ImageKind kind) {
@@ -114,8 +115,6 @@ bool Image::load(const std::vector<std::uint8_t>& file, const Resolver& resolver
     if (count == 0 || count > 96 || !within<IMAGE_SECTION_HEADER>(sections_at, count, opt.SizeOfHeaders))
         return fail("invalid section table");
     const auto& dirs = opt.DataDirectory;
-    if (dirs[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].VirtualAddress)
-        return fail("delay-load imports not implemented");
     if (dirs[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR].VirtualAddress)
         return fail("CLR images not supported");
 
@@ -172,28 +171,23 @@ bool Image::load(const std::vector<std::uint8_t>& file, const Resolver& resolver
     // Imports: collect every unresolved symbol before failing.
     if (!dir(IMAGE_DIRECTORY_ENTRY_IMPORT, rva, bytes)) return fail("import directory outside image");
     std::size_t total = 0;
-    for (std::size_t at = rva; rva; at += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
-        if (at > size_ - sizeof(IMAGE_IMPORT_DESCRIPTOR)) return fail("unterminated import directory");
-        IMAGE_IMPORT_DESCRIPTOR d;
-        std::memcpy(&d, base_ + at, sizeof d);
-        if (d.Name == 0 && d.FirstThunk == 0) break;
-        const char* library = image_string(base_, size_, d.Name);
-        if (!library) return fail("invalid import library name");
-        const DWORD lookup = d.OriginalFirstThunk ? d.OriginalFirstThunk : d.FirstThunk;
+    const auto bind_library = [&](DWORD name_rva, DWORD lookup, DWORD table) -> const char* { // returns what is wrong
+        const char* library = image_string(base_, size_, name_rva);
+        if (!library) return "invalid import library name";
         for (std::size_t i = 0;; ++i) {
-            const std::size_t slot = static_cast<std::size_t>(d.FirstThunk) + i * 8, from = lookup + i * 8;
-            if (slot > size_ - 8 || from > size_ - 8 || ++total > max_imports) return fail("invalid import thunk table");
+            const std::size_t slot = static_cast<std::size_t>(table) + i * 8, from = lookup + i * 8;
+            if (slot > size_ - 8 || from > size_ - 8 || ++total > max_imports) return "invalid import thunk table";
             std::uint64_t thunk;
             std::memcpy(&thunk, base_ + from, 8);
             if (thunk == 0) break;
             ImportRequest request{library, {}, 0};
             if (thunk & IMAGE_ORDINAL_FLAG64) {
-                if (thunk & ~(IMAGE_ORDINAL_FLAG64 | 0xffffull)) return fail("invalid import ordinal");
+                if (thunk & ~(IMAGE_ORDINAL_FLAG64 | 0xffffull)) return "invalid import ordinal";
                 request.ordinal = static_cast<std::uint16_t>(thunk & 0xffff);
             } else {
-                if (thunk > size_ - sizeof(WORD)) return fail("import name outside image");
+                if (thunk > size_ - sizeof(WORD)) return "import name outside image";
                 const char* name = image_string(base_, size_, static_cast<DWORD>(thunk + sizeof(WORD)));
-                if (!name) return fail("invalid import name");
+                if (!name) return "invalid import name";
                 request.name = name;
             }
             void* address = resolver ? resolver(request) : nullptr;
@@ -202,6 +196,24 @@ bool Image::load(const std::vector<std::uint8_t>& file, const Resolver& resolver
             std::memcpy(base_ + slot, &value, 8);
             ++result.resolved;
         }
+        return nullptr;
+    };
+    for (std::size_t at = rva; rva; at += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
+        if (at > size_ - sizeof(IMAGE_IMPORT_DESCRIPTOR)) return fail("unterminated import directory");
+        IMAGE_IMPORT_DESCRIPTOR d;
+        std::memcpy(&d, base_ + at, sizeof d);
+        if (d.Name == 0 && d.FirstThunk == 0) break;
+        if (const char* error = bind_library(d.Name, d.OriginalFirstThunk ? d.OriginalFirstThunk : d.FirstThunk, d.FirstThunk)) return fail(error);
+    }
+    // Delay-loaded imports are bound now too, so their first call never searches Windows for the library.
+    if (!dir(IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, rva, bytes)) return fail("delay import directory outside image");
+    for (std::size_t at = rva; rva; at += sizeof(IMAGE_DELAYLOAD_DESCRIPTOR)) {
+        if (at > size_ - sizeof(IMAGE_DELAYLOAD_DESCRIPTOR)) return fail("unterminated delay import directory");
+        IMAGE_DELAYLOAD_DESCRIPTOR d;
+        std::memcpy(&d, base_ + at, sizeof d);
+        if (d.DllNameRVA == 0) break;
+        if (!d.Attributes.RvaBased || !d.ImportNameTableRVA || !d.ImportAddressTableRVA) return fail("invalid delay import descriptor");
+        if (const char* error = bind_library(d.DllNameRVA, d.ImportNameTableRVA, d.ImportAddressTableRVA)) return fail(error);
     }
     if (!result.unresolved.empty())
         return fail(std::to_string(result.unresolved.size()) + " import(s) have no host implementation");
@@ -226,7 +238,17 @@ bool Image::load(const std::vector<std::uint8_t>& file, const Resolver& resolver
         if (exports.NumberOfFunctions) std::memcpy(export_rvas_.data(), base_ + exports.AddressOfFunctions, exports.NumberOfFunctions * sizeof(DWORD));
         for (const auto target : export_rvas_) {
             if (!target) continue;
-            if (target >= rva && target - rva < bytes) return fail("forwarded exports are not implemented");
+            if (target >= rva && target - rva < bytes) { // "library.name": the same export of another library
+                const char* forward = image_string(base_, size_, target);
+                const std::string_view text = forward ? forward : "";
+                const auto dot = text.rfind('.');
+                if (dot == text.npos || dot == 0 || dot + 1 == text.size() || text[dot + 1] == '#') return fail("invalid export forwarder");
+                const ImportRequest request{std::string(text.substr(0, dot)) + ".dll", std::string(text.substr(dot + 1)), 0};
+                void* const address = resolver ? resolver(request) : nullptr;
+                if (!address) { result.unresolved.push_back(request); return fail("forwarded export has no host implementation"); }
+                forwarded_exports_.emplace_back(target, address);
+                continue;
+            }
             bool accessible = false;
             for (const auto& section : sections) {
                 const auto span = (std::max)(section.Misc.VirtualSize, section.SizeOfRawData);

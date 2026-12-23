@@ -6,6 +6,7 @@
 #include "../audio/era_audio.h"
 #include "../../graphics/presentation/era_display.h"
 #include "../services/era_winrt_classes.h"
+#include "../loader/title_modules.h"
 #include "xboxone_native/appmodel.h"
 #include "../../platform/file_path.h"
 #include "../../content/sha256.h"
@@ -38,9 +39,10 @@
 namespace xboxone::era {
 namespace {
 
-// Same-name Win32 exports with identical ABI and semantics for a title process.
+// Reviewed functions of kernelx.dll that need nothing of the runtime. They come from the original library in the
+// title's package; without one, or where the original must not be used, from the same-name Win32 export.
 // Memory (Virtual*), device, file-deletion and Xbox-only exports are absent on
-// purpose: they need title-memory/storage contracts, not a host forward.
+// purpose: they need title-memory/storage contracts, not a forward.
 constexpr std::string_view forwarded[]{
     "SuspendThread",
     "CreateFiber", "DeleteFiber", "ConvertThreadToFiber", "ConvertFiberToThread", "SwitchToFiber",
@@ -69,7 +71,30 @@ constexpr std::string_view forwarded[]{
     "SleepConditionVariableCS", "SleepConditionVariableSRW", "SleepEx", "SwitchToThread", "SystemTimeToFileTime",
     "TerminateProcess", "TlsAlloc", "TlsFree", "TlsGetValue", "TlsSetValue", "TryEnterCriticalSection",
     "UnhandledExceptionFilter", "WaitForMultipleObjects", "WaitForSingleObject", "WaitForSingleObjectEx",
-    "WakeAllConditionVariable", "WakeConditionVariable"};
+    "WakeAllConditionVariable", "WakeConditionVariable",
+    // Asked for by the C and C++ runtimes in the title's own package.
+    "CompareStringEx", "FindNextFileW", "FreeEnvironmentStringsW", "GetACP", "GetCPInfo", "GetConsoleCP",
+    "GetConsoleMode", "GetCurrentDirectoryA", "GetCurrentDirectoryW", "GetDateFormatW", "GetDiskFreeSpaceW",
+    "GetDriveTypeW", "GetEnabledXStateFeatures", "GetEnvironmentStringsW", "GetExitCodeProcess",
+    "GetFileInformationByHandle", "GetFileType", "GetFullPathNameA", "GetFullPathNameW", "GetLocaleInfoEx",
+    "GetLogicalDrives", "GetNumberOfConsoleInputEvents", "GetOEMCP", "GetStdHandle", "GetStringTypeW",
+    "GetSystemInfo", "GetNativeSystemInfo", "GetSystemTimePreciseAsFileTime", "GetTimeFormatW",
+    "GetTimeZoneInformation", "GetXStateFeaturesMask", "HeapCompact", "HeapQueryInformation", "HeapValidate",
+    "HeapWalk", "InterlockedFlushSList", "InterlockedPushEntrySList", "InterlockedPopEntrySList", "QueryDepthSList",
+    "IsValidCodePage", "IsValidLocaleName", "EnumSystemLocalesEx", "LCMapStringEx", "LocalAlloc",
+    "LocateXStateFeature", "LockFileEx", "UnlockFileEx", "PeekConsoleInputA", "PeekNamedPipe", "CreatePipe",
+    "ReadConsoleInputA", "ReadConsoleInputW", "ReadConsoleW", "WriteConsoleW", "SetConsoleCtrlHandler",
+    "SetConsoleMode", "SetCurrentDirectoryA", "SetCurrentDirectoryW", "SetEnvironmentVariableA",
+    "SetEnvironmentVariableW", "SetErrorMode", "SetStdHandle", "SetThreadStackGuarantee",
+    "SystemTimeToTzSpecificLocalTime", "TzSpecificLocalTimeToSystemTime", "LocalFileTimeToFileTime",
+    "VirtualProtect", "VirtualQuery", "Beep", "CreateThreadpoolWork", "SubmitThreadpoolWork", "CloseThreadpoolWork",
+    "CreateThreadpoolTimer", "SetThreadpoolTimer", "CloseThreadpoolTimer", "WaitForThreadpoolTimerCallbacks",
+    "CreateThreadpoolWait", "SetThreadpoolWait", "CloseThreadpoolWait", "InitOnceExecuteOnce",
+    "RtlCaptureStackBackTrace", "RtlUnwindEx", "TryAcquireSRWLockExclusive", "TryAcquireSRWLockShared",
+    "FlushProcessWriteBuffers", "SignalObjectAndWait",
+    "GetDriveTypeA", "HeapCreate", "HeapDestroy", "HeapSetInformation", "LockFile", "UnlockFile",
+    "CompareStringW", "GetLocaleInfoA", "GetLocaleInfoW", "LCMapStringW", "IsValidLocale", "GetUserDefaultLCID",
+    "EnumSystemLocalesA", "GetDateFormatA", "GetTimeFormatA"};
 
 std::atomic<HMODULE> title_module{nullptr};
 // Reference 140171750/140171860/1401719d0/140171ae0: guest placement never pins host CPUs.
@@ -1079,6 +1104,8 @@ HANDLE WINAPI era_CreateFileA(LPCSTR path, DWORD access, DWORD share, LPSECURITY
     return era_CreateFileW(wide.c_str(), access, share, security, disposition, flags, template_file);
 }
 FARPROC WINAPI era_GetProcAddress(HMODULE module,LPCSTR name) {
+    if (void* const original = title_module_export(module,name)) return reinterpret_cast<FARPROC>(original);
+    if (module && module != title_module.load() && title_module_at(module) == module) { SetLastError(ERROR_PROC_NOT_FOUND); return nullptr; }
     if (const auto audio = resolve_xaudio2_export(module,name)) return audio;
     return GetProcAddress(module,name);
 }
@@ -1127,10 +1154,25 @@ BOOL WINAPI era_CreateDirectoryA(LPCSTR path, LPSECURITY_ATTRIBUTES security) {
     return !wide.empty() && era_CreateDirectoryW(wide.c_str(), security);
 }
 
+BOOL WINAPI era_RemoveDirectoryW(LPCWSTR path) {
+    const auto translated = title_path(path);
+    return !translated.empty() && writable_path(translated.c_str()) && RemoveDirectoryW(translated.c_str());
+}
 BOOL WINAPI era_RemoveDirectoryA(LPCSTR path) {
     const auto wide = wide_path(path);
-    const auto translated = wide.empty() ? std::wstring{} : title_path(wide.c_str());
-    return !translated.empty() && writable_path(translated.c_str()) && RemoveDirectoryW(translated.c_str());
+    return !wide.empty() && era_RemoveDirectoryW(wide.c_str());
+}
+BOOL WINAPI era_SetFileAttributesW(LPCWSTR path, DWORD attributes) {
+    const auto translated = title_path(path);
+    return !translated.empty() && writable_path(translated.c_str()) && SetFileAttributesW(translated.c_str(), attributes);
+}
+BOOL WINAPI era_SetFileTime(HANDLE file, const FILETIME* created, const FILETIME* accessed, const FILETIME* written) {
+    return writable_handle(file) && SetFileTime(file, created, accessed, written);
+}
+BOOL WINAPI era_SetFileInformationByHandle(HANDLE file, FILE_INFO_BY_HANDLE_CLASS kind, LPVOID data, DWORD size) {
+    // Renaming could leave the title's storage; no title or runtime has been seen asking for it.
+    if (kind == FileRenameInfo || kind == FileRenameInfoEx) { SetLastError(ERROR_NOT_SUPPORTED); return FALSE; }
+    return writable_handle(file) && SetFileInformationByHandle(file, kind, data, size);
 }
 
 BOOL WINAPI era_MoveFileExW(LPCWSTR source, LPCWSTR destination, DWORD flags) {
@@ -1143,6 +1185,19 @@ BOOL WINAPI era_MoveFileExW(LPCWSTR source, LPCWSTR destination, DWORD flags) {
     // Deferred moves escape the session's storage lifetime.
     if (flags & MOVEFILE_DELAY_UNTIL_REBOOT) { SetLastError(ERROR_NOT_SUPPORTED); return FALSE; }
     return MoveFileExW(source, destination, flags);
+}
+
+// kernelx.dll 180003830: only COPY_FILE_FAIL_IF_EXISTS is accepted; the cancel flag and
+// progress routine of the extended parameters are never read.
+HRESULT WINAPI era_CopyFile2(PCWSTR source, PCWSTR destination, COPYFILE2_EXTENDED_PARAMETERS* parameters) {
+    if (parameters && (parameters->dwSize != sizeof *parameters || (parameters->dwCopyFlags & ~DWORD{COPY_FILE_FAIL_IF_EXISTS})))
+        return E_INVALIDARG;
+    const auto from = title_path(source);
+    if (from.empty()) return HRESULT_FROM_WIN32(GetLastError());
+    const auto to = title_path(destination);
+    if (to.empty() || !writable_path(to.c_str())) return HRESULT_FROM_WIN32(GetLastError());
+    COPYFILE2_EXTENDED_PARAMETERS host{sizeof host, parameters ? parameters->dwCopyFlags : 0, nullptr, nullptr, nullptr};
+    return CopyFile2(from.c_str(), to.c_str(), &host);
 }
 
 BOOL WINAPI era_DeleteFileW(LPCWSTR path) {
@@ -1168,10 +1223,27 @@ BOOL WINAPI era_GetFileAttributesExA(LPCSTR path, GET_FILEEX_INFO_LEVELS level, 
     const auto wide = wide_path(path);
     return !wide.empty() && era_GetFileAttributesExW(wide.c_str(), level, data);
 }
+DWORD WINAPI era_GetFileAttributesW(LPCWSTR path) {
+    const auto translated = title_path(path);
+    return translated.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(translated.c_str());
+}
+DWORD WINAPI era_GetFileAttributesA(LPCSTR path) {
+    const auto wide = wide_path(path);
+    return wide.empty() ? INVALID_FILE_ATTRIBUTES : era_GetFileAttributesW(wide.c_str());
+}
+BOOL WINAPI era_SetFileAttributesA(LPCSTR path, DWORD attributes) {
+    const auto wide = wide_path(path);
+    return !wide.empty() && era_SetFileAttributesW(wide.c_str(), attributes);
+}
 BOOL WINAPI era_GetDiskFreeSpaceExW(LPCWSTR path, PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free) {
     if (!path) return GetDiskFreeSpaceExW(path, available, total, free);
     const auto translated = title_path(path);
     return !translated.empty() && GetDiskFreeSpaceExW(translated.c_str(), available, total, free);
+}
+HANDLE WINAPI era_FindFirstFileExW(LPCWSTR path, FINDEX_INFO_LEVELS level, LPVOID data,
+                                  FINDEX_SEARCH_OPS search, LPVOID filter, DWORD flags) {
+    const auto translated = title_path(path);
+    return translated.empty() ? INVALID_HANDLE_VALUE : FindFirstFileExW(translated.c_str(), level, data, search, filter, flags);
 }
 HANDLE WINAPI era_FindFirstFileExA(LPCSTR path, FINDEX_INFO_LEVELS level, LPVOID data,
                                   FINDEX_SEARCH_OPS search, LPVOID filter, DWORD flags) {
@@ -1197,13 +1269,22 @@ HANDLE WINAPI era_FindFirstFileExA(LPCSTR path, FINDEX_INFO_LEVELS level, LPVOID
     return handle;
 }
 
-// ERA semantics: the title is the process image, so NULL names the title, not
-// the launcher. Named lookups are host modules.
-HMODULE WINAPI era_GetModuleHandleW(LPCWSTR name) {
-    if (!name) {
-        if (HMODULE title = title_module.load()) return title;
-    }
-    return GetModuleHandleW(name);
+HANDLE WINAPI era_FindFirstFileW(LPCWSTR path, LPWIN32_FIND_DATAW data) {
+    return era_FindFirstFileExW(path, FindExInfoStandard, data, FindExSearchNameMatch, nullptr, 0);
+}
+HANDLE WINAPI era_FindFirstFileA(LPCSTR path, LPWIN32_FIND_DATAA data) {
+    return era_FindFirstFileExA(path, FindExInfoStandard, data, FindExSearchNameMatch, nullptr, 0);
+}
+
+// kernelx.dll 1800071c4: LoadLibraryExW without a file handle or flags.
+HMODULE WINAPI era_LoadLibraryW(LPCWSTR name) {
+    const HMODULE original = name ? title_module_named(name) : nullptr;
+    const HMODULE module = original ? original : LoadLibraryExW(name, nullptr, 0);
+    const DWORD error = GetLastError();
+    static std::atomic<unsigned> reported{0};
+    if (reported.fetch_add(1) < 16) std::fprintf(stderr, "xone-era: LoadLibraryW %ls -> %s\n", name ? name : L"(null)", module ? "loaded" : "not found");
+    SetLastError(error);
+    return module;
 }
 
 } // namespace
@@ -4601,6 +4682,7 @@ void unpin_title_audio_memory(void* address) {
     if (!--found->second.gpu_pins && found->second.retiring) (void)destroy_region(found);
 }
 
+void* mapped_title_module() { return title_module.load(); }
 void set_title_module(void* base) {
     if(title_module.exchange(static_cast<HMODULE>(base))!=base) {
         std::lock_guard lock(placement_mutex);thread_placements.clear();process_placement=title_processor_mask;
@@ -4628,6 +4710,8 @@ HRESULT set_title_storage_root(const std::wstring& root) {
 }
 std::wstring title_storage_root() { std::lock_guard lock(storage_mutex); return storage_root; }
 bool title_writable_path(const std::wstring& path) { return writable_path(path.c_str()); }
+bool title_writable_handle(HANDLE file) { return writable_handle(file); }
+std::wstring title_host_path(LPCWSTR path) { return title_path(path); }
 
 // Reference 140183bd0: the title's own CRT (FMOD's default file system) opens title paths with the
 // CreateFile translation and storage-only writes; the FILE stays owned by that CRT for fread/fclose.
@@ -4707,12 +4791,24 @@ void* resolve_kernelx(const ImportRequest& request) {
     if(request.name=="SetProcessAffinityMask")return reinterpret_cast<void*>(&era_SetProcessAffinityMask);
     if(request.name=="SetThreadAffinityMask")return reinterpret_cast<void*>(&era_SetThreadAffinityMask);
     if(request.name=="SetThreadIdealProcessorEx")return reinterpret_cast<void*>(&era_SetThreadIdealProcessorEx);
+    if (title_kernel_file_function(request.name) && uses_title_kernel()) return resolve_title_kernel(request.name);
     if(request.name=="ExitProcess")return reinterpret_cast<void*>(&era_ExitProcess);
     if (request.name == "GetFileAttributesExA") return reinterpret_cast<void*>(&era_GetFileAttributesExA);
     if (request.name == "GetFileAttributesExW") return reinterpret_cast<void*>(&era_GetFileAttributesExW);
     if (request.name == "GetDiskFreeSpaceExW") return reinterpret_cast<void*>(&era_GetDiskFreeSpaceExW);
     if (request.name == "FindFirstFileExA") return reinterpret_cast<void*>(&era_FindFirstFileExA);
-    if (request.name == "GetModuleHandleW") return reinterpret_cast<void*>(&era_GetModuleHandleW);
+    if (void* const call = resolve_module_call(request.name)) return call;
+    if (request.name == "FindFirstFileExW") return reinterpret_cast<void*>(&era_FindFirstFileExW);
+    if (request.name == "FindFirstFileW") return reinterpret_cast<void*>(&era_FindFirstFileW);
+    if (request.name == "FindFirstFileA") return reinterpret_cast<void*>(&era_FindFirstFileA);
+    if (request.name == "GetFileAttributesW") return reinterpret_cast<void*>(&era_GetFileAttributesW);
+    if (request.name == "GetFileAttributesA") return reinterpret_cast<void*>(&era_GetFileAttributesA);
+    if (request.name == "SetFileAttributesA") return reinterpret_cast<void*>(&era_SetFileAttributesA);
+    if (request.name == "RemoveDirectoryW") return reinterpret_cast<void*>(&era_RemoveDirectoryW);
+    if (request.name == "SetFileAttributesW") return reinterpret_cast<void*>(&era_SetFileAttributesW);
+    if (request.name == "SetFileTime") return reinterpret_cast<void*>(&era_SetFileTime);
+    if (request.name == "SetFileInformationByHandle") return reinterpret_cast<void*>(&era_SetFileInformationByHandle);
+    if (request.name == "LoadLibraryW") return reinterpret_cast<void*>(&era_LoadLibraryW);
     if (request.name == "VirtualAlloc") return reinterpret_cast<void*>(&era_VirtualAlloc);
     if (request.name == "TitleMemoryStatus") return reinterpret_cast<void*>(&era_TitleMemoryStatus);
     if (request.name == "VirtualFree") return reinterpret_cast<void*>(&era_VirtualFree);
@@ -4734,8 +4830,10 @@ void* resolve_kernelx(const ImportRequest& request) {
     if (request.name == "CreateDirectoryW") return reinterpret_cast<void*>(&era_CreateDirectoryW);
     if (request.name == "CreateDirectoryA") return reinterpret_cast<void*>(&era_CreateDirectoryA);
     if (request.name == "RemoveDirectoryA") return reinterpret_cast<void*>(&era_RemoveDirectoryA);
+    if (request.name == "CopyFile2") return reinterpret_cast<void*>(&era_CopyFile2);
     if (request.name == "MoveFileExW") return reinterpret_cast<void*>(&era_MoveFileExW);
     if (std::find(std::begin(forwarded), std::end(forwarded), request.name) == std::end(forwarded)) return nullptr;
+    if (uses_title_kernel() && title_kernel_answers(request.name)) return resolve_title_kernel(request.name);
     // ETW provider APIs live in advapi32; everything else in kernel32.
     for (const wchar_t* host : {L"kernel32.dll", L"advapi32.dll"}) {
         const HMODULE module = LoadLibraryExW(host, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);

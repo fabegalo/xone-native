@@ -130,7 +130,11 @@ LONG CALLBACK on_exception(EXCEPTION_POINTERS* info) {
     else {
         HMODULE module = nullptr;
         char name[MAX_PATH] = "?";
-        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        std::uintptr_t offset = 0;
+        if (const char* original = xboxone::era::title_module_containing(reinterpret_cast<const void*>(at), offset)) {
+            std::snprintf(name, sizeof name, "original %s", original);
+            module = reinterpret_cast<HMODULE>(at - offset);
+        } else if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                reinterpret_cast<LPCSTR>(at), &module))
             GetModuleFileNameA(module, name, MAX_PATH);
         std::snprintf(line, sizeof line, "xone-era: exception 0x%08lX at %s+0x%llX\n", code, name,
@@ -266,6 +270,7 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     const std::filesystem::path title = std::filesystem::absolute(argv[2]);
+    xboxone::era::bind_title_modules((title.parent_path().parent_path() / L"EmbeddedXvd/Windows/System32").wstring());
     const HRESULT acp_binding = xboxone::era::bind_acp_module((title.parent_path().parent_path() /
         L"EmbeddedXvd/Windows/System32/AcpHal.dll").wstring());
     // An unverified revision stays unbound: its AcpHal imports remain unresolved.
@@ -332,7 +337,7 @@ int wmain(int argc, wchar_t** argv) {
     title_end = title_base + image.size();
     AddVectoredExceptionHandler(1, on_exception);
     std::atexit(on_exit);
-    // Guide "quit" from a supervising dashboard: Suspending first, then termination.
+    // Ended by the system UI: Suspending first, then termination.
     xboxone::era::start_suspend_watch();
     if (deadline) {
         HANDLE dog = CreateThread(nullptr, 0, watchdog, reinterpret_cast<void*>(static_cast<std::uintptr_t>(timeout)), 0, nullptr);
@@ -341,6 +346,7 @@ int wmain(int argc, wchar_t** argv) {
         std::cout << "running title at 0x" << std::hex << title_base << std::dec << " (deadline " << timeout << " ms)\n";
     } else std::cout << "running title at 0x" << std::hex << title_base << std::dec << " (supervised, no deadline)\n";
     std::cout << std::flush;
+    if (!xboxone::era::initialize_title_modules()) return 1;
     if (FAILED(xboxone::era::initialize_xg_module())) { report("xone-era: XG module initialization failed\n"); return 1; }
     image.process_attach();
     reinterpret_cast<void (*)()>(image.entry())();

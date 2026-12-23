@@ -19,6 +19,8 @@ extern "C" __declspec(dllexport) __declspec(noinline) void era_test_stack_bridge
     capture(state);
     Sleep(0); // Keep a real, non-tail frame in the loader-registered image.
 }
+// Stands for a component of a package: the distinctive answer proves that this library was asked.
+extern "C" __declspec(dllexport) HRESULT WINAPI DllGetActivationFactory(void*, void**) { return CLASS_E_CLASSNOTAVAILABLE; }
 extern "C" BOOL WINAPI era_test_dll_main(HINSTANCE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) { ++attaches; Sleep(0); }
     if (reason == DLL_PROCESS_DETACH && detach_receipt) ++*detach_receipt;

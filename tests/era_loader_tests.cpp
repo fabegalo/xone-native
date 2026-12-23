@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include <winsock2.h>
 #include "xboxone_native/era_loader.h"
+#include "../src/era/loader/title_modules.h"
 #include "../src/era/services/era_winrt_classes.h"
 #include "../src/era/services/era_winrt_object.h"
 #include "../src/era/memory/era_memory.h"
@@ -16,6 +17,7 @@
 #include <GameInput.h>
 #include <xinput.h>
 
+#include <winternl.h>
 #include <evntprov.h>
 #include <d3dcommon.h>
 #include <d3dcompiler.h>
@@ -225,6 +227,257 @@ std::vector<std::uint8_t> read(const char* path) {
     return {std::istreambuf_iterator<char>(in), {}};
 }
 } // namespace
+
+// The storage policy of file functions: run with the runtime's own ones and, given a package, with its kernelx.dll.
+void storage_rules() {
+    using namespace xboxone::era;
+    // The original kernelx.dll answers "path not found" for every path that has no system name.
+    const bool original = uses_title_kernel();
+    const auto unnamed = [original](DWORD own) { return GetLastError() == (original ? static_cast<DWORD>(ERROR_PATH_NOT_FOUND) : own); };
+    const auto remove = reinterpret_cast<BOOL (WINAPI*)(LPCWSTR)>(resolve_kernelx({"kernelx.dll", "DeleteFileW", 0}));
+    check(remove != nullptr, "DeleteFileW bound to the title storage policy");
+    const auto close_search = reinterpret_cast<decltype(&FindClose)>(resolve_kernelx({"kernelx.dll", "FindClose", 0}));
+    wchar_t temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    const std::wstring base = std::wstring(temp) + L"xone-era-storage-" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring root = base + L"\\root", outside = base + L"\\outside.bin", inside = root + L"\\save.bin";
+    CreateDirectoryW(base.c_str(), nullptr);
+    CreateDirectoryW(root.c_str(), nullptr);
+    const auto touch = [](const std::wstring& p) {
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        return h != INVALID_HANDLE_VALUE && CloseHandle(h);
+    };
+    const auto exists = [](const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; };
+    check(touch(inside) && touch(outside), "storage fixtures created");
+    const auto open = reinterpret_cast<decltype(&CreateFileW)>(resolve_kernelx({"kernelx.dll", "CreateFileW", 0}));
+    const auto write = reinterpret_cast<decltype(&WriteFile)>(resolve_kernelx({"kernelx.dll", "WriteFile", 0}));
+    const auto truncate = reinterpret_cast<decltype(&SetEndOfFile)>(resolve_kernelx({"kernelx.dll", "SetEndOfFile", 0}));
+    const auto flush = reinterpret_cast<decltype(&FlushFileBuffers)>(resolve_kernelx({"kernelx.dll", "FlushFileBuffers", 0}));
+    check(open && write && truncate && flush, "storage handle APIs bound");
+    if (open && write && truncate && flush) {
+        set_title_package_root(root);
+        HANDLE content=open(L"/save.bin",GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+        check(content!=INVALID_HANDLE_VALUE,"package-rooted content opens from the bound package, not the host drive root");
+        if(content!=INVALID_HANDLE_VALUE)CloseHandle(content);
+        const auto videos=root+L"\\videos",movie=videos+L"\\intro.bk2";
+        check(CreateDirectoryW(videos.c_str(),nullptr) && touch(movie),"nested package content fixture created");
+        for(const auto* path:{L"/videos//intro.bk2",L"/videos\\\\intro.bk2",L"gAmE:\\videos\\intro.bk2",L"GAME:/videos//intro.bk2"}) {
+            content=open(path,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+            check(content!=INVALID_HANDLE_VALUE,"package file APIs normalize repeated separators and the GAME volume");
+            if(content!=INVALID_HANDLE_VALUE)CloseHandle(content);
+        }
+        for(const auto* path:{L"/videos//../outside.bin",L"GAME:\\videos\\..\\outside.bin",L"GAME:videos\\intro.bk2",L"GAME:\\videos\\intro.bk2:stream"})
+            check(open(path,GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr)==INVALID_HANDLE_VALUE && unnamed(ERROR_INVALID_NAME),
+                "package namespace normalization still refuses traversal, relative drives and alternate streams");
+        check(DeleteFileW(movie.c_str()) && RemoveDirectoryW(videos.c_str()),"nested package content fixture removed");
+        check(open(L"/../outside.bin",GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr)==INVALID_HANDLE_VALUE && unnamed(ERROR_INVALID_NAME),
+            "package-rooted content rejects traversal instead of escaping to the host");
+        check(open(L"/save.bin:stream",GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr)==INVALID_HANDLE_VALUE && unnamed(ERROR_INVALID_NAME),
+            "package-rooted content rejects alternate streams");
+        set_title_package_root({});
+        check(open(L"/save.bin",GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr)==INVALID_HANDLE_VALUE && unnamed(ERROR_ACCESS_DENIED),
+            "unbound package-rooted content has no host fallback");
+        check(open(L"GAME:\\save.bin",GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr)==INVALID_HANDLE_VALUE && unnamed(ERROR_ACCESS_DENIED),
+            "unbound GAME volume has no host fallback");
+        set_title_storage_root({});
+        check(open(inside.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr) == INVALID_HANDLE_VALUE &&
+                  GetLastError() == ERROR_ACCESS_DENIED, "no storage: destructive open denied");
+        set_title_storage_root(root);
+        const auto mkdir = reinterpret_cast<decltype(&CreateDirectoryW)>(resolve_kernelx({"kernelx.dll", "CreateDirectoryW", 0}));
+        const auto attributes = reinterpret_cast<decltype(&GetFileAttributesExA)>(resolve_kernelx({"kernelx.dll", "GetFileAttributesExA", 0}));
+        const auto enumerate = reinterpret_cast<decltype(&FindFirstFileExA)>(resolve_kernelx({"kernelx.dll", "FindFirstFileExA", 0}));
+        const auto move = reinterpret_cast<decltype(&MoveFileExW)>(resolve_kernelx({"kernelx.dll", "MoveFileExW", 0}));
+        check(mkdir && attributes && enumerate && move, "temporary volume uses shared filesystem APIs");
+        if (mkdir && attributes && enumerate && move) {
+            check(mkdir(L"T:\\cache\\", nullptr), "temporary directory created inside session storage");
+            HANDLE temporary = open(L"t:\\cache\\data.bin", GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+            check(temporary != INVALID_HANDLE_VALUE, "temporary volume open shares directory translation");
+            if (temporary != INVALID_HANDLE_VALUE) {
+                DWORD written = 0;
+                check(write(temporary, "temp", 4, &written, nullptr) && written == 4, "temporary handle passes storage write policy");
+                CloseHandle(temporary);
+            }
+            WIN32_FILE_ATTRIBUTE_DATA info{};
+            check(attributes("T:\\cache\\data.bin", GetFileExInfoStandard, &info) && info.nFileSizeLow == 4,
+                  "temporary attributes query observes actual bytes");
+            WIN32_FIND_DATAA found{};
+            HANDLE search = enumerate("T:\\cache\\*.bin", FindExInfoStandard, &found, FindExSearchNameMatch, nullptr, 0);
+            check(search != INVALID_HANDLE_VALUE && std::string(found.cFileName) == "data.bin", "temporary enumeration shares namespace");
+            if (search != INVALID_HANDLE_VALUE) close_search(search);
+            const auto copy = reinterpret_cast<decltype(&CopyFile2)>(resolve_kernelx({"kernelx.dll", "CopyFile2", 0}));
+            check(copy != nullptr, "CopyFile2 bound to the title storage policy");
+            if (copy) {
+                COPYFILE2_EXTENDED_PARAMETERS once{sizeof once, COPY_FILE_FAIL_IF_EXISTS, nullptr, nullptr, nullptr};
+                check(copy(L"T:\\cache\\data.bin", L"T:\\cache\\copy.bin", &once) == S_OK &&
+                      attributes("T:\\cache\\copy.bin", GetFileExInfoStandard, &info) && info.nFileSizeLow == 4, "title copy shares namespace");
+                check(copy(L"T:\\cache\\data.bin", L"T:\\cache\\copy.bin", &once) == HRESULT_FROM_WIN32(ERROR_FILE_EXISTS) &&
+                      copy(L"T:\\cache\\data.bin", L"T:\\cache\\copy.bin", nullptr) == S_OK, "existing destination follows the copy flag");
+                once.dwCopyFlags = COPY_FILE_RESTARTABLE;
+                check(copy(L"T:\\cache\\data.bin", L"T:\\cache\\copy.bin", &once) == E_INVALIDARG, "console copy accepts no other flag");
+                check(copy(L"T:\\cache\\data.bin", (base + L"\\escape.bin").c_str(), nullptr) == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED),
+                      "copy cannot write outside title storage");
+                check(remove(L"T:\\cache\\copy.bin"), "copied file is removed");
+            }
+            check(move(L"T:\\cache\\data.bin", L"T:\\cache\\moved.bin", 0), "temporary rename shares namespace");
+            check(remove(L"T:\\cache\\moved.bin"), "temporary delete shares namespace");
+            check(!mkdir(L"T:\\..\\escape", nullptr) && unnamed(ERROR_ACCESS_DENIED),
+                  "temporary traversal cannot reach saves or host paths");
+            check(open(L"T:relative", GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr) == INVALID_HANDLE_VALUE &&
+                  unnamed(ERROR_INVALID_NAME), "temporary drive-relative paths are explicit errors");
+            set_title_storage_root({});
+            check(!mkdir(L"T:\\unbound", nullptr) && unnamed(ERROR_ACCESS_DENIED), "temporary volume requires session storage");
+            set_title_storage_root(root);
+            const auto unicode_root = base + L"\\\u7f13\u5b58";
+            check(CreateDirectoryW(unicode_root.c_str(), nullptr), "Unicode storage root created");
+            set_title_storage_root(unicode_root);
+            check(mkdir(L"T:\\root-test", nullptr), "temporary root rebind supports Unicode host paths");
+            check(attributes("T:\\root-test", GetFileExInfoStandard, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY),
+                  "ANSI guest queries preserve Unicode host root");
+            search = enumerate("T:\\root-*", FindExInfoStandard, &found, FindExSearchNameMatch, nullptr, 0);
+            check(search != INVALID_HANDLE_VALUE && std::string(found.cFileName) == "root-test", "ANSI enumeration supports Unicode host root");
+            if (search != INVALID_HANDLE_VALUE) close_search(search);
+            RemoveDirectoryW((unicode_root + L"\\temp\\root-test").c_str());
+            RemoveDirectoryW((unicode_root + L"\\temp").c_str());
+            RemoveDirectoryW(unicode_root.c_str());
+            set_title_storage_root(root);
+            RemoveDirectoryW((root + L"\\temp\\cache").c_str());
+            RemoveDirectoryW((root + L"\\temp").c_str());
+        }
+        std::wstring short_root(32768, L'\0');
+        const DWORD short_length = GetShortPathNameW(root.c_str(), short_root.data(), static_cast<DWORD>(short_root.size()));
+        check(short_length && short_length < short_root.size(), "storage root resolves its short-name alias");
+        if (short_length && short_length < short_root.size()) {
+            short_root.resize(short_length);
+            set_title_storage_root(short_root);
+        }
+        const auto created = root + L"\\new-save.bin";
+        HANDLE fresh = open(created.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+        check(fresh != INVALID_HANDLE_VALUE, "short-name root allows creation through its long-name alias");
+        if (fresh != INVALID_HANDLE_VALUE) {
+            DWORD bytes = 0;
+            check(write(fresh, "new", 3, &bytes, nullptr) && bytes == 3 && flush(fresh),
+                  "new save persists through normalized handle validation");
+            CloseHandle(fresh);
+        }
+        DeleteFileW(created.c_str());
+        const DWORD mutation_access[]{GENERIC_WRITE, GENERIC_ALL, MAXIMUM_ALLOWED, DELETE, FILE_APPEND_DATA};
+        for (DWORD access : mutation_access)
+            check(open(outside.c_str(), access, 0, nullptr, OPEN_EXISTING, 0, nullptr) == INVALID_HANDLE_VALUE &&
+                      GetLastError() == ERROR_ACCESS_DENIED, "package mutation access denied");
+        check(open(outside.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, nullptr) ==
+                  INVALID_HANDLE_VALUE, "read access cannot request package deletion on close");
+        check(open((inside + L":stream").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr) ==
+                  INVALID_HANDLE_VALUE, "alternate data streams refused");
+        HANDLE inherited = CreateFileW(outside.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        DWORD written = 0;
+        check(inherited != INVALID_HANDLE_VALUE, "outside handle fixture opened");
+        if (inherited != INVALID_HANDLE_VALUE) {
+            check(!write(inherited, "x", 1, &written, nullptr) && GetLastError() == ERROR_ACCESS_DENIED,
+                  "outside handle cannot bypass write policy");
+            check(!truncate(inherited) && !flush(inherited), "outside handle cannot truncate or flush");
+            CloseHandle(inherited);
+        }
+        HANDLE save = open(inside.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        check(save != INVALID_HANDLE_VALUE, "writable save opened");
+        if (save != INVALID_HANDLE_VALUE) {
+            check(write(save, "save", 4, &written, nullptr) && written == 4 && flush(save),
+                  "save data written and flushed");
+            SetFilePointer(save, 2, nullptr, FILE_BEGIN);
+            check(truncate(save) && GetFileSize(save, nullptr) == 2, "save truncates at current offset");
+            CloseHandle(save);
+        }
+        save = open(inside.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (save != INVALID_HANDLE_VALUE) {
+            char data[4]{};
+            DWORD count = 0;
+            check(ReadFile(save, data, sizeof data, &count, nullptr) && count == 2 && data[0] == 's' && data[1] == 'a',
+                  "save bytes persist across handle reopen");
+            CloseHandle(save);
+        } else check(false, "saved data reopens");
+        const auto bound = [](const char* name) { return resolve_kernelx({"kernelx.dll", name, 0}); };
+        const auto next = reinterpret_cast<decltype(&FindNextFileW)>(bound("FindNextFileW"));
+        const auto first = reinterpret_cast<decltype(&FindFirstFileW)>(bound("FindFirstFileW"));
+        const auto mark = reinterpret_cast<decltype(&SetFileAttributesW)>(bound("SetFileAttributesW"));
+        const auto unmake = reinterpret_cast<decltype(&RemoveDirectoryW)>(bound("RemoveDirectoryW"));
+        const auto change = reinterpret_cast<decltype(&SetFileInformationByHandle)>(bound("SetFileInformationByHandle"));
+        const auto stamp = reinterpret_cast<decltype(&SetFileTime)>(bound("SetFileTime"));
+        const auto space = reinterpret_cast<decltype(&GetDiskFreeSpaceExW)>(bound("GetDiskFreeSpaceExW"));
+        const auto read_back = reinterpret_cast<decltype(&ReadFile)>(bound("ReadFile"));
+        check(next && first && mark && unmake && change && stamp && space && read_back, "every other file function is bound");
+        if (next && first && mark && unmake && change && stamp && space && read_back) {
+            set_title_storage_root(root);
+            ULARGE_INTEGER available{};
+            check(space(L"T:\\", &available, nullptr, nullptr) && available.QuadPart, "temporary volume reports its free space");
+            check(touch(root + L"\\one.bin") && touch(root + L"\\two.bin"), "listing fixtures created");
+            WIN32_FIND_DATAW entry{};
+            HANDLE listing = first((root + L"\\*.bin").c_str(), &entry);
+            std::wstring names;
+            if (listing != INVALID_HANDLE_VALUE) { do names += std::wstring(entry.cFileName) + L"|"; while (next(listing, &entry)); }
+            check(names.find(L"one.bin|") != names.npos && names.find(L"two.bin|") != names.npos && GetLastError() == ERROR_NO_MORE_FILES, "a listing walks every entry");
+            if (listing != INVALID_HANDLE_VALUE) check(close_search(listing), "a listing closes");
+            check(!mark(outside.c_str(), FILE_ATTRIBUTE_HIDDEN) && GetLastError() == ERROR_ACCESS_DENIED && !(GetFileAttributesW(outside.c_str()) & FILE_ATTRIBUTE_HIDDEN),
+                  "attributes outside title storage stay");
+            check(mark((root + L"\\one.bin").c_str(), FILE_ATTRIBUTE_READONLY) && mark((root + L"\\one.bin").c_str(), FILE_ATTRIBUTE_NORMAL), "attributes inside title storage change");
+            const auto move_file = reinterpret_cast<decltype(&MoveFileExW)>(bound("MoveFileExW"));
+            check(!move_file((root + L"\\one.bin").c_str(), (base + L"\\escape.bin").c_str(), MOVEFILE_COPY_ALLOWED) && GetLastError() == ERROR_ACCESS_DENIED &&
+                  !exists(base + L"\\escape.bin") && exists(root + L"\\one.bin"), "a move cannot leave title storage");
+            check(!move_file(outside.c_str(), (root + L"\\taken.bin").c_str(), MOVEFILE_COPY_ALLOWED) && exists(outside) && !exists(root + L"\\taken.bin"), "a move cannot take a host file");
+            const auto victim = base + L"\\victim";
+            CreateDirectoryW(victim.c_str(), nullptr);
+            check(!unmake(victim.c_str()) && GetLastError() == ERROR_ACCESS_DENIED && exists(victim), "a folder outside title storage is never removed");
+            // A link inside the storage that leads out of it.
+            const std::wstring link = root + L"\\link";
+            check(_wsystem((L"mklink /J \"" + link + L"\" \"" + victim + L"\" >nul").c_str()) == 0, "link fixture created");
+            check(open((link + L"\\escape.bin").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr) == INVALID_HANDLE_VALUE &&
+                  GetLastError() == ERROR_ACCESS_DENIED && !exists(victim + L"\\escape.bin"), "a link cannot carry a write out of title storage");
+            RemoveDirectoryW(link.c_str());
+            RemoveDirectoryW(victim.c_str());
+            HANDLE host_file = CreateFileW(outside.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 7, nullptr, OPEN_EXISTING, 0, nullptr);
+            FILE_DISPOSITION_INFO gone{TRUE};
+            const FILETIME when{1, 0x01D00000};
+            check(!change(host_file, FileDispositionInfo, &gone, sizeof gone) && !stamp(host_file, nullptr, nullptr, &when), "a host handle cannot delete or restamp its file");
+            CloseHandle(host_file);
+            check(exists(outside), "the host file is still there");
+            HANDLE own = open((root + L"\\one.bin").c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+            OVERLAPPED operation{};
+            operation.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            DWORD count = 0;
+            char data[8]{};
+            const bool sent = write(own, "overlap", 7, nullptr, &operation) || GetLastError() == ERROR_IO_PENDING;
+            check(sent && GetOverlappedResult(own, &operation, &count, TRUE) && count == 7, "an overlapped write completes");
+            ResetEvent(operation.hEvent);
+            const bool asked = read_back(own, data, 7, nullptr, &operation) || GetLastError() == ERROR_IO_PENDING;
+            check(asked && GetOverlappedResult(own, &operation, &count, TRUE) && count == 7 && std::string(data) == "overlap", "an overlapped read completes");
+            CloseHandle(operation.hEvent);
+            check(stamp(own, nullptr, nullptr, &when) && change(own, FileDispositionInfo, &gone, sizeof gone), "an own handle restamps and deletes its file");
+            CloseHandle(own);
+            check(!exists(root + L"\\one.bin"), "the own file is deleted on close");
+            DeleteFileW((root + L"\\two.bin").c_str());
+            RemoveDirectoryW((root + L"\\temp").c_str());
+        }
+        const std::wstring extended = L"\\\\?\\" + inside;
+        save = open(extended.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        check(save != INVALID_HANDLE_VALUE, "extended path uses the same storage policy");
+        if (save != INVALID_HANDLE_VALUE) CloseHandle(save);
+    }
+    if (remove) {
+        set_title_storage_root({});
+        check(!remove(inside.c_str()) && GetLastError() == ERROR_ACCESS_DENIED && exists(inside),
+              "no writable storage: delete denied like a read-only package");
+        set_title_storage_root(root);
+        check(!remove(outside.c_str()) && GetLastError() == ERROR_ACCESS_DENIED && exists(outside),
+              "host path outside title storage is never deleted");
+        check(!remove((root + L"\\..\\outside.bin").c_str()) && exists(outside), "dot-dot cannot escape storage");
+        check(!remove((base + L"\\root-sibling.bin").c_str()) && GetLastError() == ERROR_ACCESS_DENIED,
+              "prefix match requires a path separator");
+        check(remove(inside.c_str()) && !exists(inside), "file inside title storage deleted");
+        check(!remove(inside.c_str()) && GetLastError() == ERROR_FILE_NOT_FOUND, "real host error kept for missing file");
+        set_title_storage_root({});
+    }
+    DeleteFileW(outside.c_str());
+    RemoveDirectoryW(root.c_str());
+    RemoveDirectoryW(base.c_str());
+}
 
 int main(int argc, char** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
@@ -508,6 +761,205 @@ int main(int argc, char** argv) {
             }
         }
         return failures ? 1:0;
+    }
+    if (argc == 3 && std::string(argv[1]) == "--title-modules") {
+        using namespace xboxone::era;
+        namespace fs = std::filesystem;
+        if (FAILED(RoInitialize(RO_INIT_MULTITHREADED))) return 1;
+        const fs::path root = fs::temp_directory_path() / ("xone-title-modules-" + std::to_string(GetCurrentProcessId()));
+        const fs::path system32 = root / "system", package = root / "Mount";
+        fs::create_directories(system32); fs::create_directories(package);
+        fs::copy_file(argv[2], system32 / "vcruntime140.dll");
+        fs::copy_file(argv[2], package / "Owned.dll");
+        const auto import = [](const char* library, const char* name) { return resolve_title_import({library, name, 0}); };
+        const auto host = import("VCRUNTIME140.dll", "memcpy");
+        check(host != nullptr, "a title without its own runtime keeps the host's");
+        bind_title_modules(system32.wstring());
+        check(!import("VCRUNTIME140.dll", "memcpy"), "a name missing from the original is reported, never taken from the host's copy");
+        const auto exported = import("VCRUNTIME140.dll", "era_test_module_export");
+        check(exported && initialize_title_modules() && initialize_title_modules(), "the package's own library is mapped and started");
+        if (exported) check(reinterpret_cast<unsigned long long(*)()>(exported)() == ((1ull << 32) | GetCurrentProcessId()), "its DllMain ran exactly once");
+        check(import("MSVCP140.dll", "?uncaught_exception@std@@YA_NXZ") != nullptr, "a library the package does not bring comes from the host");
+
+        const auto module = reinterpret_cast<decltype(&GetModuleHandleW)>(import("kernelx.dll", "GetModuleHandleW"))(L"vcruntime140");
+        PVOID base = nullptr;
+        const auto find_base = reinterpret_cast<PVOID(WINAPI*)(PVOID, PVOID*)>(import("ntdll.dll", "RtlPcToFileHeader"));
+        check(module && find_base(exported, &base) == module && base == module, "a throw inside the library finds its own image");
+        check(find_base(reinterpret_cast<void*>(&Sleep), &base) == GetModuleHandleW(L"kernel32.dll") ||
+              base == GetModuleHandleW(L"kernelbase.dll"), "a host address still finds the host's image");
+        check(reinterpret_cast<decltype(&LoadLibraryExW)>(import("kernelx.dll", "LoadLibraryExW"))(L"vcruntime140.dll", nullptr, 0) == module &&
+              reinterpret_cast<void*>(reinterpret_cast<decltype(&GetProcAddress)>(import("kernelx.dll", "GetProcAddress"))(module, "era_test_module_export")) == exported &&
+              reinterpret_cast<decltype(&FreeLibrary)>(import("kernelx.dll", "FreeLibrary"))(module), "dynamic lookup reaches the same library");
+        wchar_t path[MAX_PATH]{};
+        const auto file_name = reinterpret_cast<decltype(&GetModuleFileNameW)>(import("kernelx.dll", "GetModuleFileNameW"));
+        check(file_name(module, path, MAX_PATH) && system32 / "vcruntime140.dll" == path, "its file name is the package's file");
+        check(file_name(module, path, 4) == 4 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && !path[3], "a short name buffer is truncated and reported");
+        STARTUPINFOW startup{sizeof startup};
+        PROCESS_INFORMATION process{};
+        check(!reinterpret_cast<decltype(&CreateProcessW)>(import("kernelx.dll", "CreateProcessW"))(L"C:\\Windows\\System32\\whoami.exe", nullptr, nullptr, nullptr,
+              FALSE, 0, nullptr, nullptr, &startup, &process) && GetLastError() == ERROR_ACCESS_DENIED, "a title cannot start a program of the host");
+        void* object = nullptr;
+        const CLSID http_client{0x88d96a09, 0xf192, 0x11d4, {0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5}};
+        check(reinterpret_cast<decltype(&CoCreateInstance)>(import("combase.dll", "CoCreateInstance"))(http_client, nullptr, CLSCTX_INPROC_SERVER,
+              __uuidof(IUnknown), &object) == HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE) && !object, "a title's HTTP client is refused offline");
+
+        { std::ofstream(package / "owned.exe", std::ios::binary) << "owned";
+          std::ofstream(package / "AppxManifest.xml") <<
+            "<Package xmlns=\"http://schemas.microsoft.com/appx/2010/manifest\">"
+            "<Identity Name=\"Owned.Classes\" Publisher=\"CN=Owned\" Version=\"1.0.0.0\" ProcessorArchitecture=\"x64\"/>"
+            "<Properties><DisplayName>Owned</DisplayName><PublisherDisplayName>Owned</PublisherDisplayName><Logo>logo.png</Logo></Properties>"
+            "<Prerequisites><OSMinVersion>6.2</OSMinVersion><OSMaxVersionTested>6.2</OSMaxVersionTested></Prerequisites>"
+            "<Resources><Resource Language=\"en-US\"/></Resources><Applications>"
+            "<Application Id=\"App\" Executable=\"owned.exe\" EntryPoint=\"Owned.App\">"
+            "<VisualElements DisplayName=\"Owned\" Logo=\"logo.png\" SmallLogo=\"small.png\" Description=\"Owned\" ForegroundText=\"light\" BackgroundColor=\"#222222\"><SplashScreen Image=\"splash.png\"/></VisualElements>"
+            "</Application></Applications><Extensions>"
+            "<Extension Category=\"windows.activatableClass.inProcessServer\"><InProcessServer><Path>Owned.dll</Path>"
+            "<ActivatableClass ActivatableClassId=\"Owned.Known\" ThreadingModel=\"both\"/></InProcessServer></Extension>"
+            "</Extensions></Package>"; }
+        std::string hash, error;
+        check(xboxone::inventory::fingerprint(package / "owned.exe", hash, error), "the owned package has an identity");
+        set_title_package_root(package.wstring(), "owned.exe", hash);
+        const auto activate = [](const wchar_t* name) {
+            HSTRING text = nullptr;
+            WindowsCreateString(name, static_cast<UINT32>(wcslen(name)), &text);
+            void* factory = nullptr;
+            const HRESULT hr = get_title_activation_factory(text, __uuidof(IActivationFactory), &factory);
+            WindowsDeleteString(text);
+            return hr;
+        };
+        check(activate(L"Owned.Known") == CLASS_E_CLASSNOTAVAILABLE, "a class the manifest declares is asked of the package's library");
+        check(activate(L"Owned.Unknown") == REGDB_E_CLASSNOTREG, "an undeclared class stays unregistered");
+        std::error_code removed;
+        fs::remove_all(root, removed);
+        return failures ? 1 : 0;
+    }
+    if (argc == 3 && std::string(argv[1]) == "--storage-rules") { // <package>/EmbeddedXvd/Windows/System32
+        using namespace xboxone::era;
+        bind_title_modules(std::filesystem::path(argv[2]).wstring());
+        const auto original = resolve_kernelx({"kernelx.dll", "CreateFileW", 0});
+        std::uintptr_t offset = 0;
+        const char* const owner = original ? title_module_containing(original, offset) : nullptr;
+        check(owner && std::string(owner) == "kernelx.dll" && initialize_title_modules(), "file functions come from the package's kernelx.dll");
+        if (!failures) storage_rules();
+        return failures ? 1 : 0;
+    }
+    if (argc == 3 && std::string(argv[1]) == "--title-kernel") {
+        using namespace xboxone::era;
+        namespace fs = std::filesystem;
+        const fs::path root = fs::temp_directory_path() / ("xone-title-kernel-" + std::to_string(GetCurrentProcessId()));
+        fs::create_directories(root);
+        fs::copy_file(argv[2], root / "kernelx.dll");
+        { std::ofstream(root / "locale.nls", std::ios::binary) << "owned"; }
+        const auto import = [](const char* library, const char* name) { return resolve_title_import({library, name, 0}); };
+        const auto call = [](void* function) { return function ? reinterpret_cast<DWORD(WINAPI*)()>(function)() : 0; };
+        const auto host = [](const char* name) { return reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), name)); };
+        check(import("kernelx.dll", "GetTickCount") == host("GetTickCount"), "a title without its own kernelx.dll keeps the host's");
+        const auto own_memory = import("kernelx.dll", "VirtualAlloc");
+        bind_title_modules(root.wstring());
+        check(call(import("kernelx.dll", "GetTickCount")) == 0x4B58, "a reviewed function comes from the package's kernelx.dll");
+        const auto started = import("kernelx.dll", "GetThreadPriority");
+        check(started && call(started) == 0, "mapping it runs none of its code");
+        check(initialize_title_modules() && initialize_title_modules() && call(started) == 1, "it starts once, with the language tables in place");
+        check(import("kernelx.dll", "HeapAlloc") == reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlAllocateHeap")),
+              "a forwarded export reaches the host's ntdll.dll");
+        check(own_memory && import("kernelx.dll", "VirtualAlloc") == own_memory, "title memory stays with the runtime");
+        check(import("kernelx.dll", "FlsAlloc") == host("FlsAlloc"),
+              "functions that share state with the host stay with it");
+        check(call(import("kernelx.dll", "FindClose")) == 0x4B58 && !import("kernelx.dll", "CreateFileW"), "file functions come only from the package's kernelx.dll");
+        check(!import("kernelx.dll", "GetTickCount64"), "a name missing from the original is reported, never taken from the host");
+        check(!import("kernelx.dll", "CreateRemoteThread"), "an unreviewed function of the original stays unavailable");
+
+        const auto module = reinterpret_cast<decltype(&GetModuleHandleW)>(import("kernelx.dll", "GetModuleHandleW"))(L"kernelx.dll");
+        const auto lookup = reinterpret_cast<decltype(&GetProcAddress)>(import("kernelx.dll", "GetProcAddress"));
+        check(module && reinterpret_cast<void*>(lookup(module, "VirtualAlloc")) == own_memory && call(reinterpret_cast<void*>(lookup(module, "GetTickCount"))) == 0x4B58,
+              "dynamic lookup gives what an import gives");
+        check(!lookup(module, "CreateRemoteThread") && GetLastError() == ERROR_PROC_NOT_FOUND && !lookup(module, MAKEINTRESOURCEA(1)),
+              "dynamic lookup cannot go around the runtime");
+
+        const auto system = [](const char* name) { return resolve_title_kernel_import({"ntdll.dll", name, 0}); };
+        wchar_t directory_name[] = L"\\BaseNamedObjects";
+        UNICODE_STRING text{sizeof directory_name - 2, sizeof directory_name, directory_name};
+        OBJECT_ATTRIBUTES attributes{sizeof attributes, nullptr, &text, 0, nullptr, nullptr};
+        HANDLE directory = nullptr;
+        const auto opened = reinterpret_cast<NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES)>(system("NtOpenDirectoryObject"))(&directory, 1, &attributes);
+        alignas(8) std::array<std::uint8_t, 1024> buffer{};
+        const auto query = reinterpret_cast<decltype(&NtQueryObject)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryObject"));
+        const auto* const actual = reinterpret_cast<const UNICODE_STRING*>(buffer.data());
+        DWORD session = 0;
+        ProcessIdToSessionId(GetCurrentProcessId(), &session);
+        check(opened >= 0 && query(directory, static_cast<OBJECT_INFORMATION_CLASS>(1), buffer.data(), static_cast<ULONG>(buffer.size()), nullptr) >= 0 && actual->Buffer &&
+              (!session || std::wstring(actual->Buffer) == L"\\Sessions\\" + std::to_wstring(session) + L"\\BaseNamedObjects"),
+              "named objects stay in the user's session");
+        if (directory) CloseHandle(directory);
+
+        // The storage rules where every file function of kernelx.dll ends.
+        const fs::path storage = root / "storage";
+        fs::create_directories(storage);
+        { std::ofstream(root / "host.bin", std::ios::binary) << "host"; }
+        check(SUCCEEDED(set_title_storage_root(storage.wstring())), "the owned storage is bound");
+        const auto create = reinterpret_cast<decltype(&NtCreateFile)>(system("NtCreateFile"));
+        const auto open_name = [&](const std::wstring& name, ACCESS_MASK access, ULONG disposition, HANDLE folder = nullptr) {
+            UNICODE_STRING value{static_cast<USHORT>(name.size() * 2), static_cast<USHORT>(name.size() * 2), const_cast<PWSTR>(name.data())};
+            OBJECT_ATTRIBUTES target{sizeof target, folder, &value, 0x40, nullptr, nullptr};
+            IO_STATUS_BLOCK io{};
+            HANDLE file = nullptr;
+            const NTSTATUS status = create(&file, access | SYNCHRONIZE, &target, &io, nullptr, 0, 7, disposition, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, nullptr, 0);
+            return std::pair{status, file};
+        };
+        const auto denied = [](NTSTATUS status) { return (static_cast<ULONG>(status) & 0xFFFF) == ERROR_ACCESS_DENIED && status < 0; };
+        const std::wstring system_name = L"\\??\\" + fs::canonical(root).wstring();
+        const auto [made, own_file] = open_name(system_name + L"\\storage\\own.bin", GENERIC_READ | GENERIC_WRITE | DELETE, FILE_CREATE);
+        check(made >= 0, "a file is created inside the storage");
+        check(denied(open_name(system_name + L"\\new.bin", GENERIC_WRITE, FILE_CREATE).first) && denied(open_name(system_name + L"\\host.bin", GENERIC_READ, FILE_OVERWRITE_IF).first),
+              "nothing is created or emptied outside it");
+        const auto [seen, host_file] = open_name(system_name + L"\\host.bin", GENERIC_READ, FILE_OPEN);
+        check(seen >= 0, "files outside it can be read");
+        wchar_t previous[MAX_PATH]{};
+        GetCurrentDirectoryW(MAX_PATH, previous);
+        SetCurrentDirectoryW(storage.c_str());
+        for (const wchar_t* const name : {L"\\??\\GLOBALROOT\\Device\\Null", L"\\Device\\Null", L"\\??\\NUL", L"\\??\\C:relative.bin"})
+            check(denied(open_name(name, GENERIC_WRITE, FILE_OPEN).first), "another name of a device is never taken for the storage");
+        SetCurrentDirectoryW(previous);
+        for (const wchar_t* const name : {L"\\storage\\new.bin.", L"\\storage\\folder \\new.bin", L"\\storage/new.bin", L"\\storage\\..\\new.bin", L"\\storage\\new.bin:stream", L"\\storage2\\new.bin"})
+            check(denied(open_name(system_name + name, GENERIC_WRITE, FILE_CREATE).first), "a name that the rules and the system read differently is refused");
+        const HANDLE folder = CreateFileW(storage.c_str(), GENERIC_READ, 7, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        const HANDLE outer = CreateFileW(root.c_str(), GENERIC_READ, 7, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        const auto [relative, relative_file] = open_name(L"relative.bin", GENERIC_WRITE, FILE_CREATE, folder);
+        check(relative >= 0 && denied(open_name(L"relative.bin", GENERIC_WRITE, FILE_CREATE, outer).first), "a name relative to an open folder follows that folder");
+        BY_HANDLE_FILE_INFORMATION identity{};
+        check(GetFileInformationByHandle(host_file, &identity), "host file identified");
+        LARGE_INTEGER identifier{};
+        identifier.LowPart = identity.nFileIndexLow;
+        identifier.HighPart = static_cast<LONG>(identity.nFileIndexHigh);
+        UNICODE_STRING identifier_name{sizeof identifier, sizeof identifier, reinterpret_cast<PWSTR>(&identifier)};
+        OBJECT_ATTRIBUTES by_identifier{sizeof by_identifier, folder, &identifier_name, 0x40, nullptr, nullptr};
+        IO_STATUS_BLOCK identified{};
+        HANDLE reached = nullptr;
+        check(denied(create(&reached, GENERIC_WRITE | SYNCHRONIZE, &by_identifier, &identified, nullptr, 0, 7, FILE_OPEN, FILE_OPEN_BY_FILE_ID, nullptr, 0)),
+              "a file identifier cannot reach a host file through a folder of the storage");
+        const auto control = reinterpret_cast<NTSTATUS(NTAPI*)(HANDLE, HANDLE, void*, void*, PIO_STATUS_BLOCK, ULONG, void*, ULONG, void*, ULONG)>(system("NtFsControlFile"));
+        check(control(own_file, nullptr, nullptr, nullptr, &identified, 0x900A4, nullptr, 0, nullptr, 0) == static_cast<NTSTATUS>(0xC0000022), "a title cannot make a link");
+        const auto set = reinterpret_cast<NTSTATUS(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, void*, ULONG, ULONG)>(system("NtSetInformationFile"));
+        const auto rename = [&](HANDLE file, const std::wstring& name, ULONG kind) {
+            struct Rename { ULONG flags; HANDLE folder; ULONG length; WCHAR name[600]; } data{0, nullptr, static_cast<ULONG>(name.size() * 2), {}};
+            wmemcpy(data.name, name.c_str(), name.size());
+            IO_STATUS_BLOCK io{};
+            return set(file, &io, &data, static_cast<ULONG>(offsetof(Rename, name) + name.size() * 2), kind);
+        };
+        check(denied(rename(own_file, system_name + L"\\taken.bin", 10)) || rename(own_file, system_name + L"\\taken.bin", 10) == static_cast<NTSTATUS>(0xC0000022), "a rename cannot leave the storage");
+        check(rename(own_file, system_name + L"\\storage\\linked.bin", 11) < 0 && !fs::exists(root / "taken.bin"), "a hard link is refused");
+        check(rename(own_file, system_name + L"\\storage\\renamed.bin", 10) >= 0 && fs::exists(storage / "renamed.bin"), "a rename inside the storage works");
+        IO_STATUS_BLOCK moved{};
+        LARGE_INTEGER position{};
+        position.QuadPart = 2;
+        check(set(host_file, &moved, &position, sizeof position, 14) >= 0, "a file outside the storage can still be positioned for reading");
+        for (const HANDLE handle : {own_file, host_file, folder, outer, relative_file}) if (handle && handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+        set_title_storage_root({});
+
+        check(reinterpret_cast<NTSTATUS(NTAPI*)()>(system("NtCreateUserProcess"))() == static_cast<NTSTATUS>(0xC0000022), "it cannot start programs of the host");
+        std::error_code removed;
+        fs::remove_all(root, removed);
+        return failures ? 1 : 0;
     }
     if (argc == 4 && std::string(argv[1]) == "--tls-modules") {
         using namespace xboxone::era;
@@ -6617,179 +7069,11 @@ int main(int argc, char** argv) {
                 CloseHandle(port);
             }
         }
-        for (const char* name : {"CopyFile2", "LoadLibraryW"})
-            check(resolve_kernelx({"kernelx.dll", name, 0}) == nullptr,
-                  "storage mutation, title memory and private loading remain explicit gaps");
+        const auto load = reinterpret_cast<decltype(&LoadLibraryW)>(resolve_kernelx({"kernelx.dll", "LoadLibraryW", 0}));
+        check(load && load(L"kernel32.dll") == GetModuleHandleW(L"kernel32.dll"), "library loads return the shared module");
+        check(load && !load(L"xone-native-missing.dll") && GetLastError() == ERROR_MOD_NOT_FOUND, "a missing library keeps its load error");
     }
-    {
-        const auto remove = reinterpret_cast<BOOL (WINAPI*)(LPCWSTR)>(resolve_kernelx({"kernelx.dll", "DeleteFileW", 0}));
-        check(remove != nullptr, "DeleteFileW bound to the title storage policy");
-        wchar_t temp[MAX_PATH];
-        GetTempPathW(MAX_PATH, temp);
-        const std::wstring base = std::wstring(temp) + L"xone-era-storage-" + std::to_wstring(GetCurrentProcessId());
-        const std::wstring root = base + L"\\root", outside = base + L"\\outside.bin", inside = root + L"\\save.bin";
-        CreateDirectoryW(base.c_str(), nullptr);
-        CreateDirectoryW(root.c_str(), nullptr);
-        const auto touch = [](const std::wstring& p) {
-            HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-            return h != INVALID_HANDLE_VALUE && CloseHandle(h);
-        };
-        const auto exists = [](const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; };
-        check(touch(inside) && touch(outside), "storage fixtures created");
-        const auto open = reinterpret_cast<decltype(&CreateFileW)>(resolve_kernelx({"kernelx.dll", "CreateFileW", 0}));
-        const auto write = reinterpret_cast<decltype(&WriteFile)>(resolve_kernelx({"kernelx.dll", "WriteFile", 0}));
-        const auto truncate = reinterpret_cast<decltype(&SetEndOfFile)>(resolve_kernelx({"kernelx.dll", "SetEndOfFile", 0}));
-        const auto flush = reinterpret_cast<decltype(&FlushFileBuffers)>(resolve_kernelx({"kernelx.dll", "FlushFileBuffers", 0}));
-        check(open && write && truncate && flush, "storage handle APIs bound");
-        if (open && write && truncate && flush) {
-            set_title_package_root(root);
-            HANDLE content=open(L"/save.bin",GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
-            check(content!=INVALID_HANDLE_VALUE,"package-rooted content opens from the bound package, not the host drive root");
-            if(content!=INVALID_HANDLE_VALUE)CloseHandle(content);
-            const auto videos=root+L"\\videos",movie=videos+L"\\intro.bk2";
-            check(CreateDirectoryW(videos.c_str(),nullptr) && touch(movie),"nested package content fixture created");
-            for(const auto* path:{L"/videos//intro.bk2",L"/videos\\\\intro.bk2",L"gAmE:\\videos\\intro.bk2",L"GAME:/videos//intro.bk2"}) {
-                content=open(path,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
-                check(content!=INVALID_HANDLE_VALUE,"package file APIs normalize repeated separators and the GAME volume");
-                if(content!=INVALID_HANDLE_VALUE)CloseHandle(content);
-            }
-            for(const auto* path:{L"/videos//../outside.bin",L"GAME:\\videos\\..\\outside.bin",L"GAME:videos\\intro.bk2",L"GAME:\\videos\\intro.bk2:stream"})
-                check(open(path,GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr)==INVALID_HANDLE_VALUE && GetLastError()==ERROR_INVALID_NAME,
-                    "package namespace normalization still refuses traversal, relative drives and alternate streams");
-            check(DeleteFileW(movie.c_str()) && RemoveDirectoryW(videos.c_str()),"nested package content fixture removed");
-            check(open(L"/../outside.bin",GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr)==INVALID_HANDLE_VALUE && GetLastError()==ERROR_INVALID_NAME,
-                "package-rooted content rejects traversal instead of escaping to the host");
-            check(open(L"/save.bin:stream",GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr)==INVALID_HANDLE_VALUE && GetLastError()==ERROR_INVALID_NAME,
-                "package-rooted content rejects alternate streams");
-            set_title_package_root({});
-            check(open(L"/save.bin",GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr)==INVALID_HANDLE_VALUE && GetLastError()==ERROR_ACCESS_DENIED,
-                "unbound package-rooted content has no host fallback");
-            check(open(L"GAME:\\save.bin",GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr)==INVALID_HANDLE_VALUE && GetLastError()==ERROR_ACCESS_DENIED,
-                "unbound GAME volume has no host fallback");
-            set_title_storage_root({});
-            check(open(inside.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr) == INVALID_HANDLE_VALUE &&
-                      GetLastError() == ERROR_ACCESS_DENIED, "no storage: destructive open denied");
-            set_title_storage_root(root);
-            const auto mkdir = reinterpret_cast<decltype(&CreateDirectoryW)>(resolve_kernelx({"kernelx.dll", "CreateDirectoryW", 0}));
-            const auto attributes = reinterpret_cast<decltype(&GetFileAttributesExA)>(resolve_kernelx({"kernelx.dll", "GetFileAttributesExA", 0}));
-            const auto enumerate = reinterpret_cast<decltype(&FindFirstFileExA)>(resolve_kernelx({"kernelx.dll", "FindFirstFileExA", 0}));
-            const auto move = reinterpret_cast<decltype(&MoveFileExW)>(resolve_kernelx({"kernelx.dll", "MoveFileExW", 0}));
-            check(mkdir && attributes && enumerate && move, "temporary volume uses shared filesystem APIs");
-            if (mkdir && attributes && enumerate && move) {
-                check(mkdir(L"T:\\cache\\", nullptr), "temporary directory created inside session storage");
-                HANDLE temporary = open(L"t:\\cache\\data.bin", GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
-                check(temporary != INVALID_HANDLE_VALUE, "temporary volume open shares directory translation");
-                if (temporary != INVALID_HANDLE_VALUE) {
-                    DWORD written = 0;
-                    check(write(temporary, "temp", 4, &written, nullptr) && written == 4, "temporary handle passes storage write policy");
-                    CloseHandle(temporary);
-                }
-                WIN32_FILE_ATTRIBUTE_DATA info{};
-                check(attributes("T:\\cache\\data.bin", GetFileExInfoStandard, &info) && info.nFileSizeLow == 4,
-                      "temporary attributes query observes actual bytes");
-                WIN32_FIND_DATAA found{};
-                HANDLE search = enumerate("T:\\cache\\*.bin", FindExInfoStandard, &found, FindExSearchNameMatch, nullptr, 0);
-                check(search != INVALID_HANDLE_VALUE && std::string(found.cFileName) == "data.bin", "temporary enumeration shares namespace");
-                if (search != INVALID_HANDLE_VALUE) FindClose(search);
-                check(move(L"T:\\cache\\data.bin", L"T:\\cache\\moved.bin", 0), "temporary rename shares namespace");
-                check(remove(L"T:\\cache\\moved.bin"), "temporary delete shares namespace");
-                check(!mkdir(L"T:\\..\\escape", nullptr) && GetLastError() == ERROR_ACCESS_DENIED,
-                      "temporary traversal cannot reach saves or host paths");
-                check(open(L"T:relative", GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr) == INVALID_HANDLE_VALUE &&
-                      GetLastError() == ERROR_INVALID_NAME, "temporary drive-relative paths are explicit errors");
-                set_title_storage_root({});
-                check(!mkdir(L"T:\\unbound", nullptr) && GetLastError() == ERROR_ACCESS_DENIED, "temporary volume requires session storage");
-                set_title_storage_root(root);
-                const auto unicode_root = base + L"\\\u7f13\u5b58";
-                check(CreateDirectoryW(unicode_root.c_str(), nullptr), "Unicode storage root created");
-                set_title_storage_root(unicode_root);
-                check(mkdir(L"T:\\root-test", nullptr), "temporary root rebind supports Unicode host paths");
-                check(attributes("T:\\root-test", GetFileExInfoStandard, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY),
-                      "ANSI guest queries preserve Unicode host root");
-                search = enumerate("T:\\root-*", FindExInfoStandard, &found, FindExSearchNameMatch, nullptr, 0);
-                check(search != INVALID_HANDLE_VALUE && std::string(found.cFileName) == "root-test", "ANSI enumeration supports Unicode host root");
-                if (search != INVALID_HANDLE_VALUE) FindClose(search);
-                RemoveDirectoryW((unicode_root + L"\\temp\\root-test").c_str());
-                RemoveDirectoryW((unicode_root + L"\\temp").c_str());
-                RemoveDirectoryW(unicode_root.c_str());
-                set_title_storage_root(root);
-                RemoveDirectoryW((root + L"\\temp\\cache").c_str());
-                RemoveDirectoryW((root + L"\\temp").c_str());
-            }
-            std::wstring short_root(32768, L'\0');
-            const DWORD short_length = GetShortPathNameW(root.c_str(), short_root.data(), static_cast<DWORD>(short_root.size()));
-            check(short_length && short_length < short_root.size(), "storage root resolves its short-name alias");
-            if (short_length && short_length < short_root.size()) {
-                short_root.resize(short_length);
-                set_title_storage_root(short_root);
-            }
-            const auto created = root + L"\\new-save.bin";
-            HANDLE fresh = open(created.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
-            check(fresh != INVALID_HANDLE_VALUE, "short-name root allows creation through its long-name alias");
-            if (fresh != INVALID_HANDLE_VALUE) {
-                DWORD bytes = 0;
-                check(write(fresh, "new", 3, &bytes, nullptr) && bytes == 3 && flush(fresh),
-                      "new save persists through normalized handle validation");
-                CloseHandle(fresh);
-            }
-            DeleteFileW(created.c_str());
-            const DWORD mutation_access[]{GENERIC_WRITE, GENERIC_ALL, MAXIMUM_ALLOWED, DELETE, FILE_APPEND_DATA};
-            for (DWORD access : mutation_access)
-                check(open(outside.c_str(), access, 0, nullptr, OPEN_EXISTING, 0, nullptr) == INVALID_HANDLE_VALUE &&
-                          GetLastError() == ERROR_ACCESS_DENIED, "package mutation access denied");
-            check(open(outside.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, nullptr) ==
-                      INVALID_HANDLE_VALUE, "read access cannot request package deletion on close");
-            check(open((inside + L":stream").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr) ==
-                      INVALID_HANDLE_VALUE, "alternate data streams refused");
-            HANDLE inherited = CreateFileW(outside.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-            DWORD written = 0;
-            check(inherited != INVALID_HANDLE_VALUE, "outside handle fixture opened");
-            if (inherited != INVALID_HANDLE_VALUE) {
-                check(!write(inherited, "x", 1, &written, nullptr) && GetLastError() == ERROR_ACCESS_DENIED,
-                      "outside handle cannot bypass write policy");
-                check(!truncate(inherited) && !flush(inherited), "outside handle cannot truncate or flush");
-                CloseHandle(inherited);
-            }
-            HANDLE save = open(inside.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-            check(save != INVALID_HANDLE_VALUE, "writable save opened");
-            if (save != INVALID_HANDLE_VALUE) {
-                check(write(save, "save", 4, &written, nullptr) && written == 4 && flush(save),
-                      "save data written and flushed");
-                SetFilePointer(save, 2, nullptr, FILE_BEGIN);
-                check(truncate(save) && GetFileSize(save, nullptr) == 2, "save truncates at current offset");
-                CloseHandle(save);
-            }
-            save = open(inside.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-            if (save != INVALID_HANDLE_VALUE) {
-                char data[4]{};
-                DWORD count = 0;
-                check(ReadFile(save, data, sizeof data, &count, nullptr) && count == 2 && data[0] == 's' && data[1] == 'a',
-                      "save bytes persist across handle reopen");
-                CloseHandle(save);
-            } else check(false, "saved data reopens");
-            const std::wstring extended = L"\\\\?\\" + inside;
-            save = open(extended.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-            check(save != INVALID_HANDLE_VALUE, "extended path uses the same storage policy");
-            if (save != INVALID_HANDLE_VALUE) CloseHandle(save);
-        }
-        if (remove) {
-            set_title_storage_root({});
-            check(!remove(inside.c_str()) && GetLastError() == ERROR_ACCESS_DENIED && exists(inside),
-                  "no writable storage: delete denied like a read-only package");
-            set_title_storage_root(root);
-            check(!remove(outside.c_str()) && GetLastError() == ERROR_ACCESS_DENIED && exists(outside),
-                  "host path outside title storage is never deleted");
-            check(!remove((root + L"\\..\\outside.bin").c_str()) && exists(outside), "dot-dot cannot escape storage");
-            check(!remove((base + L"\\root-sibling.bin").c_str()) && GetLastError() == ERROR_ACCESS_DENIED,
-                  "prefix match requires a path separator");
-            check(remove(inside.c_str()) && !exists(inside), "file inside title storage deleted");
-            check(!remove(inside.c_str()) && GetLastError() == ERROR_FILE_NOT_FOUND, "real host error kept for missing file");
-            set_title_storage_root({});
-        }
-        DeleteFileW(outside.c_str());
-        RemoveDirectoryW(root.c_str());
-        RemoveDirectoryW(base.c_str());
-    }
+    storage_rules();
     {
         using Register = ULONG (WINAPI*)(const void*, PREGHANDLE);
         using Write = ULONG (WINAPI*)(const void*, const void*, REGHANDLE, ULONG, void*);
@@ -6804,6 +7088,10 @@ int main(int argc, char** argv) {
             check(reg(descriptor, &a) == ERROR_SUCCESS && reg(descriptor, &b) == ERROR_SUCCESS && a && b && a != b,
                   "providers receive distinct handles");
             check(reg(nullptr, &a) == ERROR_INVALID_PARAMETER, "null provider rejected");
+            const auto unregister = reinterpret_cast<Register>(resolve_title_import({"EtwPlus.dll", "EtxUnregister", 0}));
+            const REGHANDLE kept = b;
+            check(reg(descriptor, &b) == ERROR_SUCCESS && b == kept, "a registered provider keeps its handle");
+            check(unregister && unregister(descriptor, &b) == ERROR_SUCCESS && b == 0, "unregistering clears the caller's handle");
             check(write(descriptor, descriptor, a, 0, nullptr) == ERROR_SUCCESS, "event accepted offline");
             check(write(descriptor, descriptor, a, 1, nullptr) == ERROR_INVALID_PARAMETER, "missing event data rejected");
             unsigned char field[16];

@@ -13,6 +13,10 @@ add_library(xboxone_era STATIC
     src/era/kernel/era_etwplus.cpp
     src/era/kernel/era_kernelx.cpp
     src/era/loader/era_loader.cpp
+    src/era/loader/title_files.cpp
+    src/era/loader/title_kernel.cpp
+    src/era/loader/title_module_calls.cpp
+    src/era/loader/title_modules.cpp
     src/era/services/era_core_application.cpp
     src/era/services/era_winrt.cpp
     src/era/services/era_winrt_object.cpp
@@ -99,6 +103,14 @@ if(XBOXONE_NATIVE_BUILD_TESTS)
     target_link_options(era_module_component PRIVATE /NODEFAULTLIB /ENTRY:era_test_dll_main
                         /MANIFEST:NO /INCREMENTAL:NO /DYNAMICBASE /FIXED:NO)
 
+    add_library(era_kernel_component SHARED ${PROJECT_SOURCE_DIR}/tests/era_kernel_component.cpp)
+    target_compile_options(era_kernel_component PRIVATE /GS- /Zl)
+    target_link_libraries(era_kernel_component PRIVATE ntdll)
+    target_link_options(era_kernel_component PRIVATE /NODEFAULTLIB /ENTRY:era_kernel_main /MANIFEST:NO /INCREMENTAL:NO /DYNAMICBASE /FIXED:NO
+        /EXPORT:GetTickCount=era_kernel_answer /EXPORT:VirtualAlloc=era_kernel_answer /EXPORT:FlsAlloc=era_kernel_answer
+        /EXPORT:FindClose=era_kernel_answer /EXPORT:CreateRemoteThread=era_kernel_answer /EXPORT:GetThreadPriority=era_kernel_started
+        /EXPORT:HeapAlloc=NTDLL.RtlAllocateHeap)
+
     add_executable(era_tls_component ${PROJECT_SOURCE_DIR}/tests/era_tls_component.cpp)
     add_dependencies(era_tls_component era_kernelx_imports)
     target_compile_options(era_tls_component PRIVATE /GS- /Zl)
@@ -112,12 +124,16 @@ if(XBOXONE_NATIVE_BUILD_TESTS)
                         /MANIFEST:NO /INCREMENTAL:NO /DYNAMICBASE /FIXED:NO)
 
     add_executable(xboxone_era_loader_tests ${PROJECT_SOURCE_DIR}/tests/era_loader_tests.cpp)
-    add_dependencies(xboxone_era_loader_tests era_module_component era_tls_module_component)
+    add_dependencies(xboxone_era_loader_tests era_module_component era_tls_module_component era_kernel_component)
     target_link_libraries(xboxone_era_loader_tests PRIVATE xboxone_era)
     add_test(NAME era_graphics_stream_regressions COMMAND xboxone_era_loader_tests --graphics-stream)
     add_test(NAME era_transport_regressions COMMAND xboxone_era_loader_tests --game-transport)
     set_tests_properties(era_transport_regressions PROPERTIES TIMEOUT 15 LABELS "windows;synthetic;era;hle")
     set_tests_properties(era_graphics_stream_regressions PROPERTIES TIMEOUT 15 LABELS "windows;synthetic;era;graphics")
+    add_test(NAME era_title_module_regressions COMMAND xboxone_era_loader_tests --title-modules $<TARGET_FILE:era_module_component>)
+    set_tests_properties(era_title_module_regressions PROPERTIES TIMEOUT 15 LABELS "windows;synthetic;era")
+    add_test(NAME era_title_kernel_regressions COMMAND xboxone_era_loader_tests --title-kernel $<TARGET_FILE:era_kernel_component>)
+    set_tests_properties(era_title_kernel_regressions PROPERTIES TIMEOUT 15 LABELS "windows;synthetic;era")
     add_test(NAME era_module_tls_regressions COMMAND xboxone_era_loader_tests --tls-modules
              $<TARGET_FILE:era_tls_module_component> $<TARGET_FILE:era_tls_component>)
     set_tests_properties(era_module_tls_regressions PROPERTIES TIMEOUT 15 LABELS "windows;synthetic;era")

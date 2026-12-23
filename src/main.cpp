@@ -1,19 +1,27 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "xboxone_native/inspection.h"
 #include "xboxone_native/inventory.h"
-#include "xboxone_native/dashboard.h"
+#include "xboxone_native/original_shell.h"
+#include "xboxone_native/title_catalog.h"
 #include "platform/diagnostic_console.h"
 
+#include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <array>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <fcntl.h>
 #include <io.h>
 #endif
@@ -84,11 +92,14 @@ void print_report(const xboxone::inspection::Report& report, bool json) {
 }
 
 void help() {
-    std::cout << "xone-native: local Xbox One-style dashboard and read-only content inspector\n"
-              << "Usage: xone-native [dashboard]   (no arguments: open the local dashboard)\n"
+    std::cout << "xone-native: Xbox One original dashboard and read-only content inspector\n"
+              << "Usage: xone-native                    (original dashboard; prepare it with tools/systemos_shell.py)\n"
+              << "       xone-native profile <name>     (selects the local profile, creating it when new)\n"
+              << "       xone-native import <folder>    (adds extracted title packages, kept in place)\n"
+              << "       xone-native library            (lists profiles and titles)\n"
               << "       xone-native inspect <file> [--json]\n"
 #ifdef _WIN32
-              << "       xone-native logs <session.log>   (live diagnostic console; dashboard: F8 or ~)\n"
+              << "       xone-native logs <session.log>   (live diagnostic console)\n"
 #endif
               << "       xone-native inventory <directory> [--json]\n"
               << "           [--max-file-bytes N] [--max-total-bytes N]\n"
@@ -179,6 +190,113 @@ bool positive_integer(const auto* text, std::uint64_t& value) {
     return result.ec == std::errc{} && result.ptr == ascii.data() + ascii.size() && value > 0;
 }
 
+namespace fs = std::filesystem;
+std::string utf8(const fs::path& path) {
+    const auto text = path.u8string();
+    return {text.begin(), text.end()};
+}
+
+bool open_state(const fs::path& root, xboxone::console::State& state) {
+    std::string error;
+    const bool open = xboxone::console::load(root, state, error);
+    if (!error.empty()) std::cerr << error << '\n';
+    return open;
+}
+
+bool save_state(const fs::path& root, const xboxone::console::State& state) {
+    std::string error;
+    if (xboxone::console::save(root, state, error)) return true;
+    std::cerr << "Console state was not saved: " << error << '\n';
+    return false;
+}
+
+int select_profile(std::string name) {
+    name.erase(0, std::min(name.find_first_not_of(' '), name.size()));
+    name.erase(name.find_last_not_of(' ') + 1);
+    if (name.empty()) { std::cerr << "The profile needs a name\n"; return 2; }
+    const auto root = xboxone::console::default_root();
+    xboxone::console::State state;
+    if (!open_state(root, state)) return 1;
+    const auto now = static_cast<std::int64_t>(std::time(nullptr));
+    auto known = std::find_if(state.profiles.begin(), state.profiles.end(), [&](const auto& p) { return p.name == name; });
+    const bool created = known == state.profiles.end();
+    if (created) {
+        xboxone::console::Profile profile;
+        profile.id = xboxone::console::new_profile_id();
+        profile.name = name;
+        profile.avatar = static_cast<std::uint32_t>(state.profiles.size() % 12);
+        profile.created = now;
+        known = state.profiles.insert(state.profiles.end(), profile);
+    }
+    known->last_signin = now;
+    state.settings.last_profile = known->id;
+    if (!save_state(root, state)) return 1;
+    std::cout << (created ? "Created and selected: " : "Selected: ") << name << '\n';
+    return 0;
+}
+
+// The runtime maps each new title without running it, so a missing service shows up here.
+void check_title(const fs::path& root, xboxone::console::Title& title) {
+    using namespace xboxone;
+    fs::path program;
+#ifdef _WIN32
+    std::wstring self(32768, L'\0');
+    self.resize(GetModuleFileNameW(nullptr, self.data(), static_cast<DWORD>(self.size())));
+    program = fs::path(self).parent_path();
+#endif
+    const auto host = session::create_host();
+    session::Result result;
+    std::string error;
+    std::error_code ec;
+    fs::create_directories(root / "logs", ec);
+    if (!host->start({session::Mode::check, program / "xone-era.exe", fs::path(std::u8string(title.executable.begin(), title.executable.end())),
+                      {}, root / "logs" / "last-check.log"}, error)) {
+        title.check_detail = error;
+        return;
+    }
+    for (int i = 0; !host->poll(result); ++i) {
+        if (i == 4800) host->terminate(); // 120 s
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    title.readiness = result.mapped ? console::Readiness::ready : console::Readiness::blocked;
+    title.resolved = result.resolved;
+    title.unresolved = result.unresolved;
+    title.check_detail = result.summary;
+}
+
+int import_titles(const fs::path& folder) {
+    using namespace xboxone;
+    const auto root = console::default_root();
+    console::State state;
+    if (!open_state(root, state)) return 1;
+    const auto found = catalog::scan(folder);
+    for (const auto& error : found.errors) std::cerr << error << '\n';
+    if (found.titles.empty()) { std::cerr << "No usable title packages (AppxManifest.xml) in " << utf8(folder) << '\n'; return 1; }
+    const auto added = catalog::merge(state, found, static_cast<std::int64_t>(std::time(nullptr)));
+    const auto source = utf8(fs::absolute(folder));
+    auto& folders = state.settings.library_folders;
+    if (std::find(folders.begin(), folders.end(), source) == folders.end()) folders.push_back(source);
+    for (const auto& scanned : found.titles) {
+        auto* title = console::find_title(state, scanned.id);
+        if (!title) continue;
+        check_title(root, *title);
+        std::cout << title->name << ": " << title->check_detail << '\n';
+    }
+    if (!save_state(root, state)) return 1;
+    std::cout << added << " added, " << found.titles.size() << " found\n";
+    return 0;
+}
+
+int list_library() {
+    xboxone::console::State state;
+    if (!open_state(xboxone::console::default_root(), state)) return 1;
+    for (const auto& profile : state.profiles)
+        std::cout << "Profile: " << profile.name << (profile.id == state.settings.last_profile ? " (selected)" : "") << '\n';
+    for (const auto& title : state.titles)
+        std::cout << "Title: " << title.name << ' ' << title.version << "  " << title.executable << '\n';
+    return 0;
+}
+
 bool argument_is(const auto* text, std::string_view expected) {
     for (const auto c : expected) {
         if (*text == 0 || *text++ != c) return false;
@@ -190,7 +308,13 @@ int run(int argc, const auto* const* argv) {
 #ifdef _WIN32
     if(argc==3 && argument_is(argv[1],"logs"))return xboxone::diagnostics::run_console(std::filesystem::path(argv[2]));
 #endif
-    if (argc == 1 || (argc == 2 && argument_is(argv[1], "dashboard"))) return xboxone::dashboard::run_host();
+    if (argc == 1) return xboxone::shell::run_host();
+    const bool profile = argc == 3 && argument_is(argv[1], "profile"), import = argc == 3 && argument_is(argv[1], "import");
+    if (profile || import) {
+        if (xboxone::shell::session_open()) { std::cerr << "Close the dashboard first\n"; return 1; }
+        return profile ? select_profile(utf8(argv[2])) : import_titles(argv[2]);
+    }
+    if (argc == 2 && argument_is(argv[1], "library")) return list_library();
     if (argc == 2 && (argument_is(argv[1], "--help") || argument_is(argv[1], "-h"))) {
         help(); return 0;
     }

@@ -157,7 +157,7 @@ struct Console::Impl {
         auto* self=reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
         if(msg==WM_KEYDOWN) {
             if(wp==VK_RETURN){self->execute();return 0;}
-            if(wp==VK_ESCAPE || wp==VK_F8){ShowWindow(self->window,SW_HIDE);return 0;}
+            if(wp==VK_ESCAPE){ShowWindow(self->window,SW_HIDE);return 0;}
             if(wp==VK_UP || wp==VK_DOWN) {
                 if(wp==VK_UP && self->history_at) --self->history_at;
                 if(wp==VK_DOWN && self->history_at<self->history.size())++self->history_at;
@@ -213,7 +213,6 @@ struct Console::Impl {
                 }
                 break;
             case WM_CLOSE:ShowWindow(hwnd,SW_HIDE);return 0;
-            case WM_KEYDOWN:if(wp==VK_F8){ShowWindow(hwnd,SW_HIDE);return 0;}break;
             case WM_COMMAND:
                 switch(LOWORD(wp)) {
                     case search_id:if(HIWORD(wp)==EN_CHANGE)self->dirty=true;break;
@@ -232,19 +231,18 @@ struct Console::Impl {
 };
 Console::Console():impl_(std::make_unique<Impl>()){}
 Console::~Console()=default;
-bool Console::show(const std::filesystem::path& source,std::uintptr_t owner) {
+bool Console::show(const std::filesystem::path& source) {
     if(impl_->source!=source){impl_->source=source;impl_->offset=0;impl_->identity={};impl_->session_marker.clear();impl_->buffer.clear();impl_->dirty=true;}
     if(!impl_->window) {
         WNDCLASSW cls{};cls.lpfnWndProc=&Impl::procedure;cls.hInstance=GetModuleHandleW(nullptr);
         cls.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));cls.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);cls.lpszClassName=window_class;
         if(!RegisterClassW(&cls) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return false;
-        if(!CreateWindowExW(0,window_class,L"xone-native — Diagnostic console (F8)",WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,CW_USEDEFAULT,1200,650,reinterpret_cast<HWND>(owner),nullptr,cls.hInstance,impl_.get()))return false;
+        if(!CreateWindowExW(0,window_class,L"xone-native — Diagnostic console",WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,CW_USEDEFAULT,1200,650,nullptr,nullptr,cls.hInstance,impl_.get()))return false;
     }
     ShowWindow(impl_->window,SW_SHOWNORMAL);impl_->dirty=true;impl_->poll();impl_->refresh();
     SetForegroundWindow(impl_->window);SetFocus(impl_->command);return true;
 }
-void Console::hide(){if(impl_->window)ShowWindow(impl_->window,SW_HIDE);}
 int run_console(const std::filesystem::path& source) {
     Console console;if(!console.show(source))return 1;
     MSG message{};

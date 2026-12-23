@@ -75,10 +75,17 @@ void xml_contracts(IStream* stream, Manifest& manifest) {
     XmlNodeType type{};
     HRESULT hr;
     unsigned nodes = 0;
+    bool in_path = false;   // inside <Path> of an in-process server extension
+    std::string server;     // that library, for the classes declared after it
     while ((hr = xml->Read(&type)) == S_OK) {
         if (++nodes > 8192) throw std::runtime_error("XML node limit exceeded");
         if (type == XmlNodeType_ProcessingInstruction || type == XmlNodeType_DocumentType)
             throw std::runtime_error("XML processing instructions/DTD prohibited");
+        if (type == XmlNodeType_Text && in_path) {
+            LPCWSTR text = nullptr;
+            require(xml->GetValue(&text, nullptr), "in-process server path");
+            server = utf8(text);
+        }
         if (type == XmlNodeType_Element) {
             LPCWSTR raw = nullptr, uri_raw = nullptr;
             require(xml->GetLocalName(&raw, nullptr), "XML name");
@@ -87,6 +94,8 @@ void xml_contracts(IStream* stream, Manifest& manifest) {
             if (!((uri == foundation && ordinary.count(local)) || (uri == uap && local == L"VisualElements") ||
                   (uri == restricted && local == L"Capability")))
                 manifest.unsupported_contracts.push_back(utf8(uri.c_str()) + ":" + utf8(local.c_str()));
+            in_path = local == L"Path";
+            if (local == L"InProcessServer") server.clear();
             unsigned count = 0;
             auto attr = xml->MoveToFirstAttribute();
             while (attr == S_OK) {
@@ -100,6 +109,14 @@ void xml_contracts(IStream* stream, Manifest& manifest) {
                     (*au || allowed == attributes.end() || !allowed->second.count(an)))
                     manifest.unsupported_contracts.push_back(utf8(local.c_str()) + "@" + utf8(au) + ":" + utf8(an));
                 if (paths.count(an)) manifest.resource_paths.push_back(utf8(value));
+                const std::wstring_view name(an);
+                const auto keep = [&](std::string& field) { if (field.empty()) field = utf8(value); };
+                if (local == L"XboxLive" && name == L"TitleId") keep(manifest.title_id);
+                else if (local == L"XboxLive" && name == L"PrimaryServiceConfigId") keep(manifest.service_config_id);
+                else if (local == L"SplashScreen" && name == L"Image") keep(manifest.splash_screen);
+                else if (name == L"WideLogo" || name == L"Wide310x150Logo") keep(manifest.wide_logo);
+                else if (name == L"SmallLogo" || name == L"Square44x44Logo") keep(manifest.small_logo);
+                if (local == L"ActivatableClass" && name == L"ActivatableClassId") manifest.package_classes.push_back({utf8(value), server});
                 if (local == L"Capability" && std::wstring_view(an) == L"Name")
                     manifest.capabilities.push_back({utf8(value), utf8(uri.c_str())});
                 attr = xml->MoveToNextAttribute();

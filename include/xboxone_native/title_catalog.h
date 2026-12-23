@@ -22,4 +22,7 @@ std::size_t merge(console::State& state, const ScanResult& result, std::int64_t 
 // Size/time check, re-hashing only when they changed. Fails if the content is gone or different.
 bool verify(const console::Title& title, std::string& error);
 
+// Package image reference -> its largest qualified file; empty when unsafe or absent.
+std::string resolve_image(const std::filesystem::path& package, const std::string& reference);
+
 } // namespace xboxone::catalog

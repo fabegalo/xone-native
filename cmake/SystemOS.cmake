@@ -37,6 +37,18 @@ if(WIN32 AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
     target_compile_options(xboxone_xvd_mount_probe PRIVATE /W4 /permissive-)
     target_link_libraries(xboxone_xvd_mount_probe PRIVATE advapi32)
     target_link_options(xboxone_xvd_mount_probe PRIVATE /ENTRY:wmainCRTStartup)
+
+    # Original dashboard backend: the classes the prepared stage takes from this project.
+    add_library(xone_shell_provider SHARED ${PROJECT_SOURCE_DIR}/src/systemos/shell/provider.cpp
+                ${PROJECT_SOURCE_DIR}/src/systemos/shell/provider_state.cpp
+                ${PROJECT_SOURCE_DIR}/src/systemos/shell/provider_settings.cpp
+                ${PROJECT_SOURCE_DIR}/src/systemos/shell/provider.def)
+    target_compile_features(xone_shell_provider PRIVATE cxx_std_20)
+    set_target_properties(xone_shell_provider PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+        RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:xone-native>/shell")
+    target_compile_options(xone_shell_provider PRIVATE /W4 /permissive- /utf-8)
+    target_link_libraries(xone_shell_provider PRIVATE ole32 runtimeobject)
 endif()
 
 if(XBOXONE_NATIVE_BUILD_TESTS)
@@ -59,6 +71,12 @@ if(XBOXONE_NATIVE_BUILD_TESTS)
     endif()
     if(WIN32 AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
        CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
+        if(Python3_Interpreter_FOUND AND TARGET xone_shell_provider)
+            add_test(NAME systemos_shell_regressions
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/systemos_shell_tests.py"
+                        $<TARGET_FILE:xone_shell_provider>)
+            set_tests_properties(systemos_shell_regressions PROPERTIES TIMEOUT 60 LABELS "synthetic;systemos;windows")
+        endif()
         if(Python3_Interpreter_FOUND)
             add_test(NAME xvd_probe_safety
                 COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/xvd_probe_tests.py"

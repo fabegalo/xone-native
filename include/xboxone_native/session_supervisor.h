@@ -2,12 +2,12 @@
 #pragma once
 // System UI <-> title lifecycle. Starts the existing ERA launcher (xone-era) as
 // a supervised child process, observes its end and reports its real result.
-// Any system UI backend (local dashboard, future original SystemOS) uses it.
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
+#include "console_state.h"
 #include "session_surface.h"
 
 namespace xboxone::session {
@@ -51,9 +51,21 @@ public:
     virtual void terminate() = 0;
     // Brings the title's window to the foreground; false when it has none.
     virtual bool focus_title() = 0;
-    // System UI pixels and input ownership follow the same supervised session.
-    virtual bool present_system_ui(const SystemUiFrame&) { return false; }
+    // Gives the screen and the input to the system UI or back to the title.
+    virtual bool select_surface(SurfaceMode) { return false; }
 };
+
+// The one way a system UI opens a verified title: the profile's storage root, the ERA
+// runtime and play records. The caller persists state.
+struct TitleLaunch {
+    std::filesystem::path root, runtime; // console root, xone-era executable
+    std::uint32_t time_limit_minutes = 0;
+    std::uintptr_t session_window = 0;
+    std::int64_t now = 0;
+};
+bool start_title(Host&, const TitleLaunch&, const console::Profile&, console::Title&, std::string& error);
+// last_result text for an ended session.
+std::string result_text(const Result&);
 
 // Windows x64: process + kill-on-close job. Other hosts: start() fails explicitly.
 std::unique_ptr<Host> create_host();

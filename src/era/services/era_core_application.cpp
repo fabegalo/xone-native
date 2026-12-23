@@ -249,11 +249,14 @@ HRESULT core_window_query(WinrtObject* self,REFIID iid,void** out) {
 void raise_suspending();
 constexpr UINT suspend_message = WM_APP + 0x53;
 std::atomic<HWND> suspend_window{nullptr};
+std::atomic<HANDLE> suspend_event{nullptr}; // Owned by the suspend watch for the process lifetime.
 
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == suspend_message) { raise_suspending(); return 0; }
+    // Console titles never end themselves when their window goes away: closing takes the system's suspend path.
+    if (message == WM_CLOSE) if (const HANDLE event = suspend_event) { SetEvent(event); return 0; }
     if (auto parent = session_parent()) {
-        if (message == WM_KEYDOWN && (wparam == VK_HOME || wparam == VK_F1 || wparam == VK_F8 || wparam == VK_OEM_3)) {
+        if (message == WM_KEYDOWN && (wparam == VK_HOME || wparam == VK_F1)) {
             if (!(lparam & (1LL << 30))) PostMessageW(parent, WM_KEYDOWN, wparam, lparam);
             return 0;
         }
@@ -615,11 +618,12 @@ bool start_suspend_watch() {
     // Created by the session supervisor (session_supervisor.cpp) before this process resumes.
     wchar_t name[64];
     std::swprintf(name, std::size(name), L"Local\\xone-era-suspend-%lu", GetCurrentProcessId());
-    HANDLE event = OpenEventW(SYNCHRONIZE, FALSE, name);
+    HANDLE event = OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, name);
     if (!event) return false; // Not supervised: nothing can ask for suspension.
     HANDLE thread = CreateThread(nullptr, 0, suspend_watch, event, 0, nullptr);
     if (!thread) { CloseHandle(event); return false; }
     CloseHandle(thread);
+    suspend_event = event;
     return true;
 }
 

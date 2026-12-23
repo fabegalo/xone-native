@@ -56,27 +56,6 @@ std::int64_t mtime(const fs::path& path, std::error_code& ec) {
     return static_cast<std::int64_t>(fs::last_write_time(detail::file_path(path), ec).time_since_epoch().count());
 }
 
-// Package resources may carry qualifiers (Logo.scale-200.png); take the largest variant.
-std::string resolve_logo(const fs::path& package, const std::string& reference) {
-    fs::path relative;
-    if (reference.empty() || !appmodel::package_relative_path(reference, relative)) return {};
-    const auto exact = package / relative;
-    std::error_code ec;
-    if (fs::is_regular_file(detail::file_path(exact), ec)) return utf8(exact);
-    const auto stem = relative.stem().wstring() + L".", extension = relative.extension().wstring();
-    fs::path best;
-    std::uintmax_t best_size = 0;
-    for (fs::directory_iterator it(detail::file_path(exact.parent_path()), ec), end; !ec && it != end; it.increment(ec)) {
-        const auto name = it->path().filename().wstring();
-        if (!it->is_regular_file(ec) || name.size() <= stem.size() + extension.size() ||
-            !same_text(std::wstring_view(name).substr(0, stem.size()), stem) ||
-            !same_text(std::wstring_view(name).substr(name.size() - extension.size()), extension)) continue;
-        const auto size = it->file_size(ec);
-        if (!ec && size > best_size) { best_size = size; best = exact.parent_path() / it->path().filename(); }
-    }
-    return best.empty() ? std::string{} : utf8(best);
-}
-
 void identify(const fs::path& manifest_path, ScanResult& out) {
     const auto package = manifest_path.parent_path();
     std::string manifest_hash, error;
@@ -118,14 +97,35 @@ void identify(const fs::path& manifest_path, ScanResult& out) {
         t.package_name = manifest.name;
         t.version = version_text(manifest.version);
         t.application_id = app.id;
-        t.logo = resolve_logo(package, app.logo);
-        if (t.logo.empty() && !manifest.resource_paths.empty()) t.logo = resolve_logo(package, manifest.resource_paths.front());
+        t.logo = resolve_image(package, app.logo);
+        if (t.logo.empty() && !manifest.resource_paths.empty()) t.logo = resolve_image(package, manifest.resource_paths.front());
         t.background_color = app.background_color;
         t.manifest_sha256 = manifest_hash;
         out.titles.push_back(std::move(t));
     }
 }
 } // namespace
+
+// Package resources may carry qualifiers (Logo.scale-200.png); take the largest variant.
+std::string resolve_image(const fs::path& package, const std::string& reference) {
+    fs::path relative;
+    if (reference.empty() || !appmodel::package_relative_path(reference, relative)) return {};
+    const auto exact = package / relative;
+    std::error_code ec;
+    if (fs::is_regular_file(detail::file_path(exact), ec)) return utf8(exact);
+    const auto stem = relative.stem().wstring() + L".", extension = relative.extension().wstring();
+    fs::path best;
+    std::uintmax_t best_size = 0;
+    for (fs::directory_iterator it(detail::file_path(exact.parent_path()), ec), end; !ec && it != end; it.increment(ec)) {
+        const auto name = it->path().filename().wstring();
+        if (!it->is_regular_file(ec) || name.size() <= stem.size() + extension.size() ||
+            !same_text(std::wstring_view(name).substr(0, stem.size()), stem) ||
+            !same_text(std::wstring_view(name).substr(name.size() - extension.size()), extension)) continue;
+        const auto size = it->file_size(ec);
+        if (!ec && size > best_size) { best_size = size; best = exact.parent_path() / it->path().filename(); }
+    }
+    return best.empty() ? std::string{} : utf8(best);
+}
 
 ScanResult scan(const fs::path& folder) {
     ScanResult out;

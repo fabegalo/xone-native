@@ -16,14 +16,18 @@ struct PackageDependency {
     std::uint64_t min_version = 0;
 };
 struct Capability { std::string name, namespace_uri; };
+struct PackageClass { std::string id, path; }; // a WinRT class served by a library of the package
 struct Manifest {
     std::string name, publisher, resource_id, full_name, family_name;
     std::string display_name, publisher_display_name; // presentation metadata only
+    // Console shell metadata as declared (first occurrence); empty when absent.
+    std::string title_id, service_config_id, wide_logo, small_logo, splash_screen;
     std::uint64_t version = 0;
     std::uint32_t architecture = 0;
     std::vector<Application> applications;
     std::vector<PackageDependency> dependencies;
     std::vector<Capability> capabilities;
+    std::vector<PackageClass> package_classes;
     std::vector<std::string> device_families, resource_paths, unsupported_contracts;
 };
 // Windows SDK adapter. No registration, deployment, extraction or network I/O.

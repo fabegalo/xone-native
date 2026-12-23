@@ -41,6 +41,25 @@ std::string first_line_with(const std::vector<std::string>& lines, const char* n
 }
 } // namespace
 
+bool start_title(Host& host, const TitleLaunch& launch, const console::Profile& profile, console::Title& title, std::string& error) {
+    Request request;
+    request.mode = Mode::run;
+    request.session_window = launch.session_window;
+    request.runtime = launch.runtime;
+    request.title = std::filesystem::path(std::u8string(title.executable.begin(), title.executable.end()));
+    request.storage = console::title_storage(launch.root, profile, title);
+    request.log = launch.root / "logs" / "last-session.log";
+    request.time_limit_ms = launch.time_limit_minutes * 60000u;
+    if (!console::prepare_title_storage(request.storage, profile, error) || !host.start(request, error)) return false;
+    title.last_played = launch.now;
+    ++title.play_count;
+    return true;
+}
+
+std::string result_text(const Result& result) {
+    return result.summary + " (" + std::to_string(result.duration_ms / 1000) + " s)";
+}
+
 Result interpret(int exit_code, bool terminated, const std::string& output) {
     Result r;
     r.exit_code = exit_code;
@@ -62,7 +81,7 @@ Result interpret(int exit_code, bool terminated, const std::string& output) {
     const bool returned = !first_line_with(lines, "title entry returned").empty() || !first_line_with(lines, "title called exit").empty();
     char code[32];
     std::snprintf(code, sizeof code, "0x%08X", static_cast<unsigned>(exit_code));
-    if (terminated) {
+    if (terminated || !first_line_with(lines, "xone-era: system UI requested suspend").empty()) {
         r.summary = "Closed by the system UI";
         if (!first_line_with(lines, "xone-era: title suspended").empty()) r.summary += " after the title suspended";
         else if (!first_line_with(lines, "suspend deadline reached").empty()) r.summary += "; the title did not finish suspending in time";
@@ -247,9 +266,9 @@ public:
         return SetForegroundWindow(search.found) != FALSE;
     }
 
-    bool present_system_ui(const SystemUiFrame& frame) override {
-        if (!parent_ || !surface_.publish(frame)) return false;
-        mode_ = frame.mode;
+    bool select_surface(SurfaceMode mode) override {
+        if (!parent_ || !surface_.select(mode)) return false;
+        mode_ = mode;
         sync_window();
         return true;
     }

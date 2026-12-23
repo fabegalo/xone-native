@@ -535,8 +535,6 @@ struct DxgiObject : GraphicsObject {
     Device* device = nullptr; // Owns one device reference.
     IUnknown* host = nullptr; // Owned host DXGI object, if any (swapchain).
     std::unique_ptr<DisplayTransfer> display;
-    GuideComposition guide;
-    bool guide_presented = false;
     DXGI_SWAP_CHAIN_DESC1 requested_desc{}; // Includes consumed Xbox display flags.
     std::array<Texture*, 16> backbuffers{}; // Owned logical surfaces; host buffers are presentation targets.
     std::mutex swapchain_mutex;
@@ -3377,7 +3375,7 @@ BOOL STDMETHODCALLTYPE device_fence_pending(Device* self, UINT64 token) {
 }
 
 // The registry lease waits on the real transfer fence before dropping the source and its upload.
-// Keep the flip buffer and the swap chain's allocator, descriptors and Guide state alive until then.
+// Keep the flip buffer and the swap chain's allocator, and descriptors alive until then.
 void retire_present_transfer(DxgiObject* self,bool wait) {
     if(!self->present_memory)return;
     if(!wait && self->present_fence->GetCompletedValue()<self->present_fence_value)return;
@@ -3585,7 +3583,7 @@ void diagnose_presented_pixels(Texture* source,UINT64 frame,const char* boundary
         if(capture) {
             std::vector<BYTE> rgb;
             if(!packed11 && desc.SampleDesc.Count==1)rgb.resize(SIZE_T(desc.Width)*desc.Height*3);
-            // Bounded diagnostic preview of the title's actual present source, before the local Guide.
+            // Bounded diagnostic preview of the title's actual present source.
             // Packed floating-point targets retain hash diagnostics; their display conversion is not approximated.
             if(packed11 || desc.SampleDesc.Count!=1)std::fputs("xone-era: frame capture requires a normalized single-sample present source\n",stderr);
             else if(FILE* file=nullptr; !_wfopen_s(&file,capture,L"wb") && file) {
@@ -3612,7 +3610,7 @@ void diagnose_presented_pixels(Texture* source,UINT64 frame,const char* boundary
             static_cast<unsigned long long>(nonblack),static_cast<unsigned long long>(pixels.size()),hash.finish().c_str(),source,source->canonical,GetCurrentThreadId());
     } catch(const std::bad_alloc&) {std::fputs("xone-era: frame pixel verification allocation failed\n",stderr);}
 }
-HRESULT transfer_present_image(DxgiObject* self,Texture* source,ID3D12Resource* output,bool include_guide,bool ordered=false) {
+HRESULT transfer_present_image(DxgiObject* self,Texture* source,ID3D12Resource* output,bool ordered=false) {
     // 14004dae0 / 14004d4f0: the previous frame owns the recording storage until its transfer retires.
     // The existing graphics queue also drives this swap chain, so its order covers both the source and the flip.
     const auto before=frame_timing() && self->present_memory ? timing_tick():0;
@@ -3654,16 +3652,6 @@ HRESULT transfer_present_image(DxgiObject* self,Texture* source,ID3D12Resource* 
         hr=self->display->record(self->present_list.Get(),self->present_source.Get(),self->present_source->GetGPUDescriptorHandleForHeapStart(),
             self->present_target->GetCPUDescriptorHandleForHeapStart(),UINT(desc.Width),desc.Height,true);
     } else self->present_list->CopyResource(output,source->gpu.resource);
-    if(SUCCEEDED(hr) && include_guide) {
-        // System UI shares the host presentation. It never modifies the title's backing texture.
-        D3D12_RESOURCE_BARRIER guide_target=barrier;
-        guide_target.Transition.StateBefore=target_state;
-        guide_target.Transition.StateAfter=D3D12_RESOURCE_STATE_RENDER_TARGET;
-        if(target_state!=D3D12_RESOURCE_STATE_RENDER_TARGET)self->present_list->ResourceBarrier(1,&guide_target);
-        barrier.Transition.StateAfter=D3D12_RESOURCE_STATE_RENDER_TARGET;
-        try {hr=self->guide.record(self->device->d3d12,self->present_list.Get(),output);}
-        catch(const std::bad_alloc&) {hr=E_OUTOFMEMORY;}
-    }
     // A failed composition still owns a source read. Finish it synchronously and return the original error.
     const HRESULT composed=hr;
     std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);
@@ -3673,7 +3661,7 @@ HRESULT transfer_present_image(DxgiObject* self,Texture* source,ID3D12Resource* 
     if(FAILED(hr))return hr;
     const UINT64 value=++self->present_fence_value;
     std::shared_ptr<void> memory;
-    if(ordered && SUCCEEDED(composed) && !self->guide.active()) {
+    if(ordered && SUCCEEDED(composed)) {
         TitleGpuResource* resources[]{&source->gpu};
         // Reserve before submitting. If retention is unavailable the synchronous path owns this read.
         if(prepare_title_gpu_submission(resources,memory)==S_OK) {
@@ -3729,17 +3717,12 @@ HRESULT present_frame(DxgiObject* self,UINT interval,UINT flags,const DXGI_PRESE
     const bool sample=self->samples.requested();
     // Only the sampled image needs a synchronous transfer before readback.
     const bool ordered=legacy && !graphics_diagnostics.load() && !sample;
-    hr=transfer_present_image(self,source,output.Get(),true,ordered);if(FAILED(hr))return hr;
+    hr=transfer_present_image(self,source,output.Get(),ordered);if(FAILED(hr))return hr;
     const auto value=self->present_value;
     hr=self->clock.pace(interval);
     // Reference 14004d4f0 verifies the buffer selected during recording immediately before the OS flip.
     if(SUCCEEDED(hr) && chain->GetCurrentBackBufferIndex()!=flip_index)hr=DXGI_ERROR_INVALID_CALL;
     if(SUCCEEDED(hr))hr=chain->Present(0,0);
-    if(hr==S_OK && self->guide.active() && !self->guide_presented) {
-        self->guide_presented=true;
-        std::fprintf(stderr,"xone-era: local_recreation Guide composited on title output at frame %llu\n",value);
-        std::fflush(stderr);
-    }
     // The opaque +0x28 cookie belongs only to a successful OS flip whose transfer fence has retired.
     if(self->present_memory) {
         self->pending_present_cookie=cookie;

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
-#include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <memory>
@@ -39,8 +38,7 @@ public:
     ~Console();
     Console(const Console&)=delete;
     Console& operator=(const Console&)=delete;
-    bool show(const std::filesystem::path& source,std::uintptr_t owner=0);
-    void hide();
+    bool show(const std::filesystem::path& source);
 private:
     friend int run_console(const std::filesystem::path& source);
     struct Impl;

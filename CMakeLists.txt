@@ -53,6 +53,7 @@ add_library(xboxone_console STATIC
     src/content/title_catalog.cpp
     src/era/session/session_supervisor.cpp
     src/systemos/shell/original_shell.cpp
+    src/launcher/library.cpp
 )
 target_include_directories(xboxone_console PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -76,6 +77,14 @@ endif()
 target_link_libraries(xone-native PRIVATE xboxone_console)
 if(TARGET xone_shell_provider)
     add_dependencies(xone-native xone_shell_provider)
+endif()
+if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    # The management window, drawn by the XAML that comes with Windows.
+    add_executable(xone-launcher WIN32 src/launcher/launcher.cpp src/launcher/launcher.manifest)
+    target_compile_options(xone-launcher PRIVATE /W4 /permissive- /utf-8 /bigobj)
+    target_compile_definitions(xone-launcher PRIVATE NOMINMAX UNICODE)
+    target_link_libraries(xone-launcher PRIVATE xboxone_console windowsapp user32 dwmapi shell32 shcore shlwapi ole32 xinput)
+    add_dependencies(xone-launcher xone-native)
 endif()
 
 if(XBOXONE_NATIVE_BUILD_TESTS)

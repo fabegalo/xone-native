@@ -26,6 +26,7 @@ struct Settings {
     bool vibration = true;
     std::uint32_t stick_deadzone = 40; // percent
     std::uint32_t time_limit_minutes = 0; // 0 = supervised without ERA deadline
+    bool original_driver = false;      // titles use the graphics driver of their own package
     std::string last_profile;
     std::vector<std::string> library_folders; // UTF-8 absolute paths
 };

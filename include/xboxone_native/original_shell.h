@@ -61,8 +61,13 @@ private:
     double loaded_at_ = 0;
 };
 
+// Package pictures of a title: the wide tile and the start-up screen. Empty when absent.
+struct Artwork { std::string wide, splash; };
+Artwork artwork(const console::Title&);
+
 // Opens the prepared dashboard and serves it until it closes. Failures are shown to the user.
-int run_host();
+// `title` (console::Title::id) is started as soon as the dashboard is up.
+int run_host(const std::string& title = {});
 // The open session owns the console state; others must not change it meanwhile.
 bool session_open();
 

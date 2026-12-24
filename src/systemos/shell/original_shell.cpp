@@ -51,6 +51,14 @@ std::string local_guid(const std::string& name) {
 }
 } // namespace
 
+Artwork artwork(const console::Title& title) {
+    fs::path package;
+    appmodel::Manifest manifest;
+    std::string error;
+    if (!find_package(title, package, manifest, error)) return {};
+    return {catalog::resolve_image(package, manifest.wide_logo), catalog::resolve_image(package, manifest.splash_screen)};
+}
+
 bool verify_stage(const fs::path& stage, std::string& source, std::string& error) {
     std::ifstream in(detail::file_path(stage / "stage.tsv"), std::ios::binary);
     std::string line;
@@ -196,7 +204,7 @@ std::optional<std::uint32_t> TitleSession::tick(std::int64_t now, double clock) 
 #ifndef _WIN32
 bool session_open() { return false; }
 
-int run_host() {
+int run_host(const std::string&) {
     std::fputs("xone-native: the original dashboard needs Windows\n", stderr);
     return 1;
 }

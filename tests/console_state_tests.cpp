@@ -36,6 +36,7 @@ void test_state_roundtrip() {
     console::State state;
     state.settings.language = "pt-BR";
     state.settings.ui_volume = 30;
+    state.settings.original_driver = true;
     state.settings.library_folders = {"C:\\Jogos\\Pacotes\tcom tab", "/home/deck/Títulos"};
     state.profiles.push_back({console::new_profile_id(), "Ana\nLinha", 3, 10, 20});
     console::Title t;
@@ -51,7 +52,7 @@ void test_state_roundtrip() {
     check(console::save(scratch.path, state, error), "state saves");
     console::State loaded;
     check(console::load(scratch.path, loaded, error) && error.empty(), "state loads");
-    check(loaded.settings.language == "pt-BR" && loaded.settings.ui_volume == 30, "settings persist");
+    check(loaded.settings.language == "pt-BR" && loaded.settings.ui_volume == 30 && loaded.settings.original_driver, "settings persist");
     check(loaded.settings.library_folders == state.settings.library_folders, "folders with tabs/Unicode persist");
     check(loaded.profiles.size() == 1 && loaded.profiles[0].name == "Ana\nLinha" && loaded.profiles[0].avatar == 3, "profile persists");
     check(loaded.titles.size() == 1 && loaded.titles[0].name == t.name && loaded.titles[0].pinned &&

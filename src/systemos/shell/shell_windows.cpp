@@ -409,7 +409,7 @@ private:
     bool busy_ = false;
 };
 
-void serve() {
+void serve(const std::string& wanted) {
     const auto root = console::default_root();
     std::string error, source;
     console::State state;
@@ -418,6 +418,9 @@ void serve() {
     if (!profile && !state.profiles.empty()) profile = &state.profiles.front();
     if (!profile) throw Failure("create a profile first with: xone-native profile <name>");
     if (!verify_stage(root / "systemos", source, error)) throw Failure(error);
+    // The launcher's choice reaches the titles this process starts. A value already in the environment wins.
+    constexpr wchar_t driver[] = L"XONE_ERA_ORIGINAL_DRIVER";
+    if (state.settings.original_driver && !GetEnvironmentVariableW(driver, nullptr, 0)) SetEnvironmentVariableW(driver, L"1");
 
     std::wstring self(32768, L'\0');
     self.resize(GetModuleFileNameW(nullptr, self.data(), static_cast<DWORD>(self.size())));
@@ -513,6 +516,12 @@ void serve() {
     if (compositor::dashboard_shown()) note("original dashboard open after " + std::string(took) + " s");
     if (compositor::dashboard_shown() && !dashboard.tied()) note("the dashboard is not tied to this process");
 
+    if (compositor::dashboard_shown() && !wanted.empty()) {
+        const auto entry = std::find_if(entries.begin(), entries.end(), [&](const auto& e) { return e.title == wanted; });
+        if (entry != entries.end()) compositor::open_title(wide(entry->aumid));
+        else note("the title asked for is not in the library");
+    }
+
     const auto titles = session::create_host(); // ends the title before its screen goes
     TitleSession session_model(root, program / "xone-era.exe", state, *profile, entries, *titles,
                                reinterpret_cast<std::uintptr_t>(screen.window()));
@@ -588,7 +597,7 @@ bool session_open() {
     return open != nullptr;
 }
 
-int run_host() {
+int run_host(const std::string& title) {
     DWORD processes[2];
     const bool own_console = GetConsoleProcessList(processes, 2) == 1; // Explorer double-click
     if (own_console) FreeConsole();
@@ -601,7 +610,7 @@ int run_host() {
         return code;
     };
     try {
-        serve();
+        serve(title);
         return finish(0);
     } catch (const std::exception& failure) {
         std::cerr << "xone-native: " << failure.what() << std::endl;

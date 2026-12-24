@@ -22,6 +22,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -161,9 +162,8 @@ void hide_guide() {
     if (SUCCEEDED(hr)) hr = guide ? invoke(guide.Get(), hide_slot) : E_NOINTERFACE;
     log("hiding the Guide: 0x%08lx", hr);
 }
-void leave(std::size_t application) {
-    renew(applications[application]);
-    if (focus != &applications[application]) return;
+namespace {
+HRESULT ask_server(const wchar_t* aumid) {
     const auto& server = console_proxy::shared[0];
     constexpr int activate = 6; // the server's side of ApplicationManagement.ActivateApplicationEx
     ComPtr<IActivationFactory> factory;
@@ -171,9 +171,25 @@ void leave(std::size_t application) {
     UINT32 event = 0;
     HRESULT hr = registered_factory(Microsoft::WRL::Wrappers::HStringReference(server.name, static_cast<unsigned>(wcslen(server.name))).Get(), &factory);
     if (SUCCEEDED(hr)) hr = factory->QueryInterface(server.interfaces[0], reinterpret_cast<void**>(management.GetAddressOf()));
-    const Microsoft::WRL::Wrappers::HStringReference home(applications[dashboard_index].id, static_cast<unsigned>(wcslen(applications[dashboard_index].id)));
-    if (SUCCEEDED(hr)) hr = invoke(management.Get(), activate, home.Get(), HSTRING{}, 0, static_cast<IUnknown*>(nullptr), 0u, HSTRING{}, &event);
-    log("%s is gone, back to the dashboard: 0x%08lx", applications[application].label, hr);
+    const Microsoft::WRL::Wrappers::HStringReference wanted(aumid, static_cast<unsigned>(wcslen(aumid)));
+    if (SUCCEEDED(hr)) hr = invoke(management.Get(), activate, wanted.Get(), HSTRING{}, 0, static_cast<IUnknown*>(nullptr), 0u, HSTRING{}, &event);
+    return hr;
+}
+} // namespace
+void leave(std::size_t application) {
+    renew(applications[application]);
+    if (focus != &applications[application]) return;
+    log("%s is gone, back to the dashboard: 0x%08lx", applications[application].label, ask_server(applications[dashboard_index].id));
+}
+void open_title(std::wstring aumid) { // the server returns once the title runs, which the host's own thread sees to
+    std::thread([aumid = std::move(aumid)] {
+        HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
+        if (SUCCEEDED(hr)) {
+            hr = ask_server(aumid.c_str());
+            RoUninitialize();
+        }
+        log("opening %ls for the launcher: 0x%08lx", aumid.c_str(), hr);
+    }).detach();
 }
 bool take_home() { return home_wanted.exchange(false); }
 LONG NTAPI publish_state(Word name, void*, const void* data, DWORD size, const void*) {

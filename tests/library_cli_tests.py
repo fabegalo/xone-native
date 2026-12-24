@@ -56,6 +56,12 @@ class LibraryCli(unittest.TestCase):
         self.assertEqual(len(titles), 1)
         self.assertEqual(before, sorted((p.name, p.read_bytes()) for p in package.iterdir()))
 
+    def test_only_a_known_title_is_played(self):
+        self.run_cli("profile", "Ana")
+        code, _, error = self.run_cli("play", "Missing")
+        self.assertEqual(code, 1)
+        self.assertIn("Not in the library", error)
+
     def test_a_folder_without_packages_changes_nothing(self):
         (self.root / "empty").mkdir()
         code, _, error = self.run_cli("import", str(self.root / "empty"))

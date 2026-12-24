@@ -62,6 +62,7 @@ bool guide_open(); // the focus manager gave them to the Guide
 bool application_open(); // or to an application that takes the dashboard's place, such as Settings
 bool take_opened(); // true once after such an application was opened, also when it was there already
 void hide_guide(); // as the console does once a title it opened runs
+void open_title(std::wstring aumid); // asks the console's launch server, as the dashboard does; it answers on a thread of its own
 void leave(std::size_t application); // its process has ended: opens the dashboard if it had the focus
 bool take_home(); // true once after the compositor brought the dashboard up, as "Home" in the Guide asks
 // A title is a window above the compositor's picture. While covered, that picture is above the title instead,

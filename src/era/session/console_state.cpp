@@ -108,6 +108,7 @@ bool parse(std::istream& in, State& state, std::string& error) {
             else if (k == "vibration") s.vibration = v == "1";
             else if (k == "stick_deadzone") ok = number(v, s.stick_deadzone) && s.stick_deadzone <= 90;
             else if (k == "time_limit_minutes") ok = number(v, s.time_limit_minutes) && s.time_limit_minutes <= 10;
+            else if (k == "original_driver") s.original_driver = v == "1";
             else if (k == "last_profile") s.last_profile = v;
             // Unknown keys come from newer revisions; ignoring them keeps the file usable.
         } else if (f[0] == "folder" && f.size() == 2) {
@@ -198,6 +199,7 @@ bool save(const std::filesystem::path& root, const State& state, std::string& er
     setting("vibration", s.vibration ? "1" : "0");
     setting("stick_deadzone", std::to_string(s.stick_deadzone));
     setting("time_limit_minutes", std::to_string(s.time_limit_minutes));
+    setting("original_driver", s.original_driver ? "1" : "0");
     setting("last_profile", s.last_profile);
     for (const auto& folder : s.library_folders) out << "folder\t" << escape(folder) << '\n';
     for (const auto& p : state.profiles)

@@ -16,6 +16,7 @@
 #include "../session/era_session.h"
 
 #include <activation.h>
+#include <timeapi.h>
 #include <winstring.h>
 #include <windows.ui.core.h>
 #include <wrl.h>
@@ -26,6 +27,8 @@
 #include <deque>
 #include <iterator>
 #include <new>
+
+#pragma comment(lib, "winmm.lib")
 
 namespace xboxone::era {
 namespace {
@@ -100,7 +103,7 @@ WinrtEvent window_closed;
 WinrtEvent window_visibility;
 WinrtEvent window_activated;
 WinrtEvent window_key_down,window_key_up;
-bool last_visible=false;
+bool last_visible=false,last_active=false;
 HRESULT window_event_error=S_OK;
 struct PendingWindowEvent {WinrtEvent* event;Microsoft::WRL::ComPtr<IInspectable> args;};
 std::deque<PendingWindowEvent> pending_window_events;
@@ -175,6 +178,21 @@ void notify_visibility(HWND hwnd) {
     if(!args){window_event_error=E_OUTOFMEMORY;return;}
     queue_window_event(window_visibility,static_cast<ABI::Windows::UI::Core::IVisibilityChangedEventArgs*>(args.Get()));
 }
+void notify_activation(ABI::Windows::UI::Core::CoreWindowActivationState state) {
+    auto args=Microsoft::WRL::Make<WindowActivationArgs>(state);
+    if(args)queue_window_event(window_activated,static_cast<ABI::Windows::UI::Core::IWindowActivatedEventArgs*>(args.Get()));
+    else window_event_error=E_OUTOFMEMORY;
+}
+// Windows never sends WM_ACTIVATE to a child window, which is what a title is inside a session. A console activates the
+// title that owns the screen and deactivates it for the Guide or Home; a title that was never activated stays paused.
+void update_session_activation() {
+    using namespace ABI::Windows::UI::Core;
+    if(!session_parent() || !GetForegroundWindow())return; // no window is in front for a moment while it changes
+    const bool active=session_title_input();
+    if(active==last_active)return;
+    last_active=active;
+    notify_activation(active ? CoreWindowActivationState_CodeActivated : CoreWindowActivationState_Deactivated);
+}
 
 HRESULT STDMETHODCALLTYPE thread_access(WinrtObject*, boolean* value) {
     if (!value) return E_POINTER;
@@ -185,6 +203,7 @@ HRESULT STDMETHODCALLTYPE process_events(WinrtObject*, INT32 option) {
     if (option < 0 || option > 3) return E_INVALIDARG;
     if (!window_thread || GetCurrentThreadId() != window_thread) return RPC_E_WRONG_THREAD;
     if (dispatcher_quit) return S_OK;
+    update_session_activation();
     const bool had_pending=!pending_window_events.empty();
     drain_window_events();
     if(FAILED(window_event_error))return window_event_error;
@@ -202,6 +221,7 @@ HRESULT STDMETHODCALLTYPE process_events(WinrtObject*, INT32 option) {
         if (message.message == WM_QUIT) { dispatcher_quit = true; return S_OK; }
         TranslateMessage(&message);
         DispatchMessageW(&message);
+        update_session_activation();
         drain_window_events();
         if(FAILED(window_event_error))return window_event_error;
         if (option == 1) return S_OK;
@@ -274,18 +294,15 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     if(message==WM_WINDOWPOSCHANGED)notify_visibility(hwnd);
     if(message==WM_ACTIVATE) {
         using namespace ABI::Windows::UI::Core;
-        const auto state=LOWORD(wparam)==WA_INACTIVE ? CoreWindowActivationState_Deactivated :
-            LOWORD(wparam)==WA_CLICKACTIVE ? CoreWindowActivationState_PointerActivated : CoreWindowActivationState_CodeActivated;
-        auto args=Microsoft::WRL::Make<WindowActivationArgs>(state);
-        if(args)queue_window_event(window_activated,static_cast<IWindowActivatedEventArgs*>(args.Get()));
-        else window_event_error=E_OUTOFMEMORY;
+        notify_activation(LOWORD(wparam)==WA_INACTIVE ? CoreWindowActivationState_Deactivated :
+            LOWORD(wparam)==WA_CLICKACTIVE ? CoreWindowActivationState_PointerActivated : CoreWindowActivationState_CodeActivated);
     }
     return result;
 }
 
 HRESULT create_window() {
     pending_window_events.clear();
-    last_visible=false;window_event_error=S_OK;
+    last_visible=false;last_active=false;window_event_error=S_OK;
     WNDCLASSEXW wc{sizeof wc};
     wc.lpfnWndProc = window_proc;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -374,6 +391,7 @@ WinrtObject& launch_args() {
 // --- ICoreApplication::Run(IFrameworkViewSource*) ------------------------------
 HRESULT STDMETHODCALLTYPE run(WinrtObject*, IUnknown* source_unknown) {
     if (!source_unknown) return E_INVALIDARG;
+    timeBeginPeriod(1); // titles sleep for a millisecond and mean it; Windows would make that a sixtieth of a second
     void* source = nullptr;
     HRESULT hr = source_unknown->QueryInterface(iid_view_source, &source);
     if (FAILED(hr)) return hr;

@@ -275,6 +275,7 @@ HRESULT add_declared_bindings(const std::vector<std::uint8_t>& code,std::vector<
                 if((op==88 || op==156) && cursor<at+length)binding.ReturnType=D3D_RESOURCE_RETURN_TYPE(words[cursor]&15);
                 if((op==162 || op==158) && cursor<at+length)binding.NumSamples=words[cursor]; // Reflection reports the stride here.
                 if(op==88 && (resource==4 || resource==9))binding.NumSamples=(token>>16)&127;
+                if(op==90 && ((token>>11)&15)==1)binding.uFlags=D3D_SIF_COMPARISON_SAMPLER; // D3D10_SB_SAMPLER_MODE_COMPARISON
                 if(op!=89 && op!=90 && binding.Dimension==D3D_SRV_DIMENSION_UNKNOWN)return E_INVALIDARG;
                 if(!present(group_kind,binding.BindPoint)){bindings.push_back(binding);added=true;}
             }

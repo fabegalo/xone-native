@@ -14,7 +14,9 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -84,9 +86,11 @@ template <class Check> void run(const Check& check) {
     const float background[]{0.25f, 0.5f, 0.75f, 1};
     const D3D11_VIEWPORT view{0, 0, 200, 100, 0, 1};
     const UINT stride = 16, offset = 0;
+    void* depth_view = nullptr;
     const auto draw = [&](void* on, bool bundle) { // a bundle draws to the targets of the context that runs it, and may take slots from it
         if (!bundle) {
-            method(on, 33, 1u, &target_view, static_cast<void*>(nullptr));
+            method(on, 33, 1u, &target_view, depth_view);
+            if (depth_view) method(on, 53, depth_view, UINT{D3D11_CLEAR_DEPTH}, 1.0f, UINT8{0});
             method(on, 44, 1u, &view);
             method(on, 50, target_view, background);
         }
@@ -178,6 +182,99 @@ template <class Check> void run(const Check& check) {
         original::wait_idle();
         verify("a level drawn by its own address is part of its texture");
     }
+    // A title puts a new texture where a level of an old, compressed one was. The driver makes its levels, and the
+    // address is all that both have in common.
+    const auto allocate = reinterpret_cast<decltype(&VirtualAlloc)>(resolve_kernelx({"kernelx.dll", "VirtualAlloc", 0}));
+    auto* const room = allocate ? static_cast<std::uint8_t*>(allocate(nullptr, 65536, 0x10000000 | MEM_LARGE_PAGES | MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) : nullptr;
+    TitleTextureLayout old_layout;
+    TitleTextureRange third;
+    constexpr UINT rows_of_tiles = 13;
+    made = room && SUCCEEDED(create_xg_texture_layout(128, 128, 4, 1, DXGI_FORMAT_BC5_UNORM, rows_of_tiles, old_layout, D3D11_BIND_SHADER_RESOURCE, 1)) && old_layout.subresource_range &&
+        SUCCEEDED(old_layout.subresource_range(old_layout.context.get(), 3, &third)) && third.offset % 256 == 0;
+    void *old_texture = nullptr, *old_view = nullptr, *new_texture = nullptr, *new_view = nullptr, *small_view = nullptr;
+    TextureDesc placed{{128, 128, 4, 1, DXGI_FORMAT_BC5_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0}, {}};
+    made = made && SUCCEEDED(method<HRESULT>(device, 64, &placed, rows_of_tiles, 0u, static_cast<void*>(room), &old_texture)) && SUCCEEDED(method<HRESULT>(device, 7, old_texture, static_cast<void*>(nullptr), &old_view));
+    placed.d.Width = placed.d.Height = 16; placed.d.Format = DXGI_FORMAT_R8G8B8A8_UNORM; placed.d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET; placed.d.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    const D3D11_SHADER_RESOURCE_VIEW_DESC smaller{.Format = placed.d.Format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = {1, 1}};
+    made = made && SUCCEEDED(method<HRESULT>(device, 64, &placed, rows_of_tiles, 0u, static_cast<void*>(room + third.offset), &new_texture)) && SUCCEEDED(method<HRESULT>(device, 7, new_texture, static_cast<void*>(nullptr), &new_view)) &&
+        SUCCEEDED(method<HRESULT>(device, 7, new_texture, &smaller, &small_view));
+    check(made, "it creates textures in memory of the title");
+    if (!made) return;
+    std::swap(image_view, old_view);
+    bool shown = draw(context, false); // the renderer knows the old one
+    std::swap(image_view, old_view);
+    method(context, 111);
+    original::wait_idle();
+    constexpr UINT paint = 0xFF4080C0;
+    for (UINT i = 0; i < 16 * 16; ++i) std::memcpy(room + third.offset + i * 4, &paint, 4); // its first level, whatever the order of the texels
+    method(context, 54, new_view); // makes the levels
+    std::swap(image_view, small_view);
+    shown = shown && draw(context, false);
+    std::swap(image_view, small_view);
+    if (!shown) return;
+    method(context, 111);
+    original::wait_idle();
+    std::vector<std::uint8_t> pixels;
+    original::Word row = 0;
+    UINT got = 0;
+    if (original::read_target((static_cast<UINT64>(reinterpret_cast<const UINT*>(static_cast<char*>(target_view) + 0x60)[0])) << 8, pixels, row) && pixels.size() == 80000) std::memcpy(&got, pixels.data() + 50 * row + 50 * 4, 4);
+    if (got != paint) std::printf("  the level shows %08X, not %08X\n", got, paint);
+    check(got == paint, "the levels of a new texture are made where an old one was");
+
+    // Titles read how the console compressed their depth, and clear that memory with a command of the GPU. Nothing is
+    // compressed here, so after the next draw it has to say that again, though the processor still sees the last time's.
+    TextureDesc depth_desc{{200, 100, 1, 1, DXGI_FORMAT_D32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_DEPTH_STENCIL, 0, 0}, {}};
+    void* depth = nullptr;
+    made = SUCCEEDED(method<HRESULT>(device, 5, &depth_desc, static_cast<void*>(nullptr), &depth)) && SUCCEEDED(method<HRESULT>(device, 10, depth, static_cast<void*>(nullptr), &depth_view));
+    check(made, "it creates a depth target");
+    if (!made) return;
+    constexpr UINT nothing_compressed = 0xFFFC000F, tile_bytes = 1024;
+    const auto render = [&] { const bool drawn = draw(context, false); method(context, 111); return drawn; };
+    if (!render()) return;
+    original::wait_idle();
+    const UINT* tiles = nullptr;
+    TitleMemoryBlock block;
+    for (std::uintptr_t at = 0; !tiles && title_memory_block(at, UINTPTR_MAX, block); at = block.address + block.bytes) {
+        const auto *const first = reinterpret_cast<const UINT*>(block.address), *const end = first + block.bytes / 4;
+        if (const auto* const found = std::search_n(first, end, tile_bytes / 4, nothing_compressed); found != end) tiles = found;
+    }
+    check(tiles, "the memory for compressed depth says that nothing is");
+    if (!tiles) return;
+    const auto place = reinterpret_cast<std::uintptr_t>(tiles);
+    const std::array<original::Word, 7> clear{0xC0055000, 0x40000000, 0, 0, original::Word(place), original::Word(place >> 32), tile_bytes};
+    bool said = true;
+    for (int i = 0; i < 4; ++i) {
+        original::submit({reinterpret_cast<std::uintptr_t>(clear.data()), original::Word(clear.size())}, {});
+        if (!render()) return;
+        original::wait_idle();
+        said = said && std::all_of(tiles, tiles + tile_bytes / 4, [](UINT word) { return word == nothing_compressed; });
+    }
+    check(said, "it says so after every clear");
+    // ESRAM is one memory: what the driver places in it is what the title finds through a window of its own.
+    constexpr UINT part = 131072, first_place = 0x30000, second_place = 0x60000;
+    const auto reserve = reinterpret_cast<decltype(&VirtualAlloc)>(resolve_title_import({"kernelx.dll", "VirtualAlloc", 0}));
+    auto* const window = reserve ? static_cast<std::uint8_t*>(reserve(nullptr, 32u << 20, 0x30002000, PAGE_READWRITE)) : nullptr;
+    std::vector<UINT> pages(512), written(part / 4);
+    for (UINT i = 0; i < pages.size(); ++i) pages[i] = i;
+    for (UINT i = 0; i < written.size(); ++i) written[i] = i * 2654435761u;
+    init = {written.data(), 0, 0};
+    void *ordinary = nullptr, *first_part = nullptr, *second_part = nullptr;
+    const auto in_esram = [&](UINT place, void** out) {
+        const BufferDesc desc{{part, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS | 0x20000, 0}, place | UINT64{part} << 32};
+        return SUCCEEDED(method<HRESULT>(device, 3, &desc, static_cast<void*>(nullptr), out)) && *out;
+    };
+    const BufferDesc plain{{part, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0}, 0};
+    const bool shared = window && SUCCEEDED(map_title_esram(1, window, 512, pages.data())) && SUCCEEDED(method<HRESULT>(device, 3, &plain, &init, &ordinary)) &&
+                        in_esram(first_place, &first_part) && in_esram(second_place, &second_part);
+    check(shared, "the driver places buffers in ESRAM and the title maps it too");
+    if (!shared) return;
+    const auto copy = [&](void* to, void* from) { method(context, 47, to, from); method(context, 111); original::wait_idle(); };
+    copy(first_part, ordinary);
+    check(!std::memcmp(window + first_place, written.data(), part), "the title sees what the GPU wrote to ESRAM");
+    for (UINT& word : written) word = ~word;
+    std::memcpy(window + first_place, written.data(), part);
+    copy(second_part, first_part);
+    check(!std::memcmp(window + second_place, written.data(), part), "the GPU sees what the title wrote to ESRAM");
     check(!original::failed(), "no command was left out");
 }
 
@@ -257,5 +354,50 @@ template <class Check> void memory(const Check& check) {
     fence->SetEventOnCompletion(sent, nullptr);
     original::wait_idle();
     check(release(at, 0, MEM_RELEASE) && !original::failed(), "the reservation is given back");
+}
+
+// Several threads take textures out of title memory through one layout, and every level lies where its range says.
+template <class Check> void layouts(const Check& check) {
+    using namespace xboxone::era;
+    struct Shape { UINT width, height, mips, layers; DXGI_FORMAT format; UINT block, element; };
+    constexpr Shape shapes[]{{256, 256, 9, 1, DXGI_FORMAT_BC1_TYPELESS, 4, 8}, {300, 100, 5, 2, DXGI_FORMAT_BC7_TYPELESS, 4, 16}, {130, 70, 8, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 4}, {64, 64, 1, 6, DXGI_FORMAT_R8_UNORM, 1, 1}, {512, 256, 10, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, 8}};
+    bool same = true, placed = true, known = true;
+    for (const Shape& s : shapes) for (const UINT tile_mode : {UINT_MAX, 8u}) { // the best one, and one row after the other
+        if (tile_mode == 8 && s.block > 1) continue; // it keeps no compressed textures that way
+        TitleTextureLayout layout;
+        if (FAILED(create_xg_texture_layout(s.width, s.height, s.mips, s.layers, s.format, tile_mode, layout, D3D11_BIND_SHADER_RESOURCE, 1))) { known = false; continue; }
+        std::vector<std::uint8_t> tiled(layout.bytes);
+        for (SIZE_T i = 0; i < tiled.size(); ++i) tiled[i] = std::uint8_t(i * 2654435761ull >> 13);
+        const auto size_of = [&](UINT i) {
+            const UINT rows = ((std::max)(1u, s.height >> i % s.mips) + s.block - 1) / s.block, pitch = ((std::max)(1u, s.width >> i % s.mips) + s.block - 1) / s.block * s.element;
+            return std::pair{pitch, rows};
+        };
+        const auto take = [&](UINT i, std::vector<std::uint8_t>& out) {
+            const auto [pitch, rows] = size_of(i);
+            out.assign(SIZE_T{pitch} * rows, 0);
+            return SUCCEEDED(layout.copy(layout.context.get(), false, out.data(), tiled.data(), i, pitch, pitch * rows, nullptr));
+        };
+        const UINT count = s.mips * s.layers;
+        std::vector<std::vector<std::uint8_t>> alone(count);
+        for (UINT i = 0; i < count; ++i) same = take(i, alone[i]) && same;
+        std::atomic<bool> alike{true};
+        std::vector<std::thread> threads;
+        for (UINT t = 0; t < 8; ++t) threads.emplace_back([&, t] { std::vector<std::uint8_t> mine; for (UINT i = 0; i < count * 8; ++i) if (const UINT at = (i + t) % count; !take(at, mine) || mine != alone[at]) alike = false; });
+        for (auto& thread : threads) thread.join();
+        same = same && alike;
+        for (UINT i = 0; i < count; ++i) {
+            const auto [pitch, rows] = size_of(i);
+            TitleTextureRange range;
+            std::fill(tiled.begin(), tiled.end(), std::uint8_t{0});
+            std::fill(alone[i].begin(), alone[i].end(), std::uint8_t{0xff});
+            if (!layout.subresource_range || FAILED(layout.subresource_range(layout.context.get(), i, &range)) ||
+                FAILED(layout.copy(layout.context.get(), true, alone[i].data(), tiled.data(), i, pitch, pitch * rows, nullptr))) { placed = false; continue; }
+            const auto first = std::find(tiled.begin(), tiled.end(), std::uint8_t{0xff}) - tiled.begin(), last = tiled.rend() - std::find(tiled.rbegin(), tiled.rend(), std::uint8_t{0xff});
+            placed = placed && SIZE_T(first) == range.offset && SIZE_T(last - first) == range.size;
+        }
+    }
+    check(known, "the package's library lays out textures of all these shapes");
+    check(same, "several threads read textures as one does");
+    check(placed, "every part of a texture lies where its range says");
 }
 } // namespace original_driver_scene

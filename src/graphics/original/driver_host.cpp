@@ -30,6 +30,18 @@ std::uint8_t* gpu_memory(SIZE_T bytes) { // graphics memory the kernel owns: out
     if (out) std::memset(out, 0, bytes);
     return out;
 }
+std::uint8_t* esram_window(SIZE_T bytes, SIZE_T alignment) {
+    constexpr SIZE_T page = 65536, pages = 512;
+    if (bytes != page * pages || alignment & (alignment - 1)) return nullptr;
+    alignment = (std::max)(alignment, page);
+    static const auto reserve = reinterpret_cast<decltype(&VirtualAlloc)>(resolve_kernelx({"kernelx.dll", "VirtualAlloc", 0}));
+    void* const room = reserve ? reserve(nullptr, bytes + alignment, 0x30002000, PAGE_READWRITE) : nullptr;
+    if (!room) return nullptr;
+    const auto at = (reinterpret_cast<std::uintptr_t>(room) + alignment - 1) & ~(alignment - 1);
+    UINT32 all[pages];
+    for (UINT32 i = 0; i < pages; ++i) all[i] = i;
+    return SUCCEEDED(map_title_esram(1, reinterpret_cast<void*>(at), pages, all)) ? reinterpret_cast<std::uint8_t*>(at) : nullptr;
+}
 // The driver counts how often it presents a buffer; the buffer is free again when the kernel's number gets there.
 UINT32* display_counters() {
     static UINT32* const counters = reinterpret_cast<UINT32*>(gpu_memory(0x10000));
@@ -42,9 +54,13 @@ BOOL WINAPI device_control(HANDLE device, DWORD code, LPVOID in, DWORD in_bytes,
     const auto fail = [](DWORD error) { SetLastError(error); return FALSE; };
     switch (code) {
     case request(0x190): case request(0x194): case request(0x19C): case request(0x1C4): break; // open, close, debugging, idle
-    case request(0x198): { // memory for the driver's rings: GPU address, CPU address, status
-        if (in_bytes < 8 || out_bytes < 0x18) return fail(ERROR_INSUFFICIENT_BUFFER);
-        std::uint8_t* const memory = gpu_memory(static_cast<SIZE_T>(*static_cast<const UINT64*>(in)));
+    case request(0x198): { // memory for the driver itself: GPU address, CPU address, status
+        struct Wanted { UINT64 bytes, unused; UINT32 kind, rest; UINT64 alignment; };
+        static_assert(sizeof(Wanted) == 0x20);
+        if (in_bytes < sizeof(Wanted) || out_bytes < 0x18) return fail(ERROR_INSUFFICIENT_BUFFER);
+        const auto& want = *static_cast<const Wanted*>(in);
+        // What it asks for without an address for the processor is its window onto ESRAM; the rest are its rings.
+        std::uint8_t* const memory = want.kind >> 31 ? esram_window(static_cast<SIZE_T>(want.bytes), static_cast<SIZE_T>(want.alignment)) : gpu_memory(static_cast<SIZE_T>(want.bytes));
         if (!memory) return fail(ERROR_NOT_ENOUGH_MEMORY);
         words[0] = words[1] = reinterpret_cast<UINT64>(memory); words[2] = 0;
         written = 0x18;

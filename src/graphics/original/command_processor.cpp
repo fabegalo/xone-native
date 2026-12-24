@@ -3,7 +3,7 @@
 
 #include "../../era/memory/era_memory.h"
 #include "copy_engine.h"
-#include "renderer.h"
+#include "render_queue.h"
 
 #include <Windows.h>
 
@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <deque>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -48,7 +49,7 @@ struct Reader { // one buffer of packets
     std::uint64_t base = 0; // where the tables of recorded commands stand
 };
 
-// The GPU's engines work side by side. Here they share one thread and one renderer: an engine that has to wait lets the
+// The GPU's engines work side by side. Here one thread reads their commands: an engine that has to wait lets the
 // others go on, so each has a stack of its own.
 struct Engine { std::deque<std::function<void()>> jobs; std::function<void()> job; void* stack = nullptr; bool busy = false, finished = false; };
 // Memory the title is giving back; its thread waits until the renderer let go, whatever the engines are doing.
@@ -59,16 +60,16 @@ struct Releases {
     std::atomic<bool> any{false};
     void serve(Renderer& renderer) {
         if (!any.load(std::memory_order_acquire)) return;
-        { const std::lock_guard lock(guard); for (const auto memory : std::exchange(asked, {})) renderer.release(memory); any = false; }
+        { const std::lock_guard lock(guard); any = false; for (const auto memory : std::exchange(asked, {})) renderer.release(memory); }
         done.notify_all();
     }
 } releases;
 void* scheduler = nullptr; // where the thread picks the next engine
 std::uint64_t moves = 0;   // pieces of work the engines finished
-void wait_for(Renderer& renderer, const std::function<bool()>& reached, std::uint64_t address) {
+void wait_for(RenderQueue& renderer, const std::function<bool()>& reached, std::uint64_t address) {
     auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    for (auto seen = moves; !reached();) {
-        if (seen != moves) { seen = moves; limit = std::chrono::steady_clock::now() + std::chrono::seconds(5); } // another engine may still get there
+    for (auto seen = moves + renderer.played(); !reached();) {
+        if (const auto now = moves + renderer.played(); seen != now) { seen = now; limit = std::chrono::steady_clock::now() + std::chrono::seconds(5); } // another engine or the renderer may still get there
         if (std::chrono::steady_clock::now() > limit) { renderer.unsupported("wait for memory that never came", address); return; }
         SwitchToFiber(scheduler);
     }
@@ -76,7 +77,7 @@ void wait_for(Renderer& renderer, const std::function<bool()>& reached, std::uin
 }
 // What the title wrote before it submitted has to be seen. One look serves all that was submitted before it.
 std::atomic<std::uint64_t> submissions;
-void notice(Renderer& renderer, std::uint64_t submission) {
+void notice(RenderQueue& renderer, std::uint64_t submission) {
     static std::uint64_t seen = 0;
     if (submission <= seen) return;
     seen = submissions;
@@ -85,16 +86,16 @@ void notice(Renderer& renderer, std::uint64_t submission) {
 
 class Processor {
 public:
-    explicit Processor(Renderer& shared) : renderer(shared) {}
+    explicit Processor(RenderQueue& shared) : renderer(shared) {}
     void run(Commands draw, Commands constant) {
         constants_.assign(1, reader(constant));
         tables_done_ = draws_done_ = 0;
-        recorded_tables_.clear();
+        while (!recorded_tables_.empty()) { spare_tables_.push_back(recorded_tables_.extract(recorded_tables_.begin())); RenderQueue::drop(spare_tables_.back().mapped()); }
         execute(reader(draw), 0);
         while (advance_tables()) {}
         renderer.flush();
     }
-    Renderer& renderer;
+    RenderQueue& renderer;
 
 private:
     static Reader reader(Commands commands, std::uint64_t base = 0) {
@@ -124,34 +125,35 @@ private:
         case load_constants: {
             const Word to = bits(body[3], 0, 16), bytes = bits(body[2], 0, 15) * 4;
             if (count < 4 || to + bytes > memory_.size()) { renderer.unsupported("constant memory load", to); break; }
-            renderer.settle(address(body), bytes);
+            if (const auto saved = saved_.find(address(body)); saved == saved_.end() || saved->second < bytes) renderer.settle(address(body), bytes);
             std::memcpy(memory_.data() + to, reinterpret_cast<const void*>(address(body)), bytes);
             break;
         }
         case dump_constants: {
-            Table& table = tables_of(constants_.back().base)[constants_.back().base | body[0]];
-            table.data.clear();
             std::size_t all = 0;
             for (Word i = 1; i < count; ++i) all += body[i] >> 16;
-            table.data.reserve(all);
+            std::uint8_t* to = renderer.make(new_table(constants_.back().base, body[0]), all);
             for (Word i = 1; i < count; ++i) {
                 const Word from = bits(body[i], 0, 16), bytes = body[i] >> 16;
                 if (!bytes) continue;
-                if (from + bytes > memory_.size()) { renderer.unsupported("constant memory table", body[i]); break; }
-                table.data.insert(table.data.end(), memory_.begin() + from, memory_.begin() + from + bytes);
+                if (from + bytes > memory_.size()) { renderer.unsupported("constant memory table", body[i]); std::memset(to, 0, bytes); }
+                else std::memcpy(to, memory_.data() + from, bytes);
+                to += bytes;
             }
             break;
         }
         case dump_table: { // the same in newer packages, which count here too
             if (count < 2) { renderer.unsupported("constant memory table", count); break; }
-            Table& table = tables_of(constants_.back().base)[constants_.back().base | body[1]];
-            table.data.clear();
+            std::size_t all = 0;
+            for (Word i = 0; i < count; i = i ? i + 1 : 2) all += body[i] >> 21;
+            std::uint8_t* to = renderer.make(new_table(constants_.back().base, body[1]), all);
             Word last = 0;
             for (Word i = 0; i < count; i = i ? i + 1 : 2) {
                 last = body[i];
                 const Word from = bits(last, 0, 16), bytes = last >> 21;
-                if (from + bytes > memory_.size()) { renderer.unsupported("constant memory table", last); break; }
-                table.data.insert(table.data.end(), memory_.begin() + from, memory_.begin() + from + bytes);
+                if (from + bytes > memory_.size()) { renderer.unsupported("constant memory table", last); std::memset(to, 0, bytes); }
+                else std::memcpy(to, memory_.data() + from, bytes);
+                to += bytes;
             }
             if (bits(last, 20, 1)) { ++tables_done_; return true; }
             break;
@@ -180,6 +182,8 @@ private:
             const Word from = bits(body[0], 0, 16), bytes = bits(body[1], 0, 15) * 4;
             if (count < 4 || from + bytes > memory_.size()) { renderer.unsupported("constant memory save", from); break; }
             std::memcpy(reinterpret_cast<void*>(address(body + 2)), memory_.data() + from, bytes);
+            if (saved_.size() >= 1024) saved_.clear();
+            saved_[address(body + 2)] = bytes;
             break;
         }
         case nop: case 0x88: case surface_sync: case switch_buffer: case table_ring: break; // counters: the order above already holds
@@ -192,12 +196,23 @@ private:
     void wait_tables() {
         while (tables_done_ <= draws_done_) if (!advance_tables()) { renderer.unsupported("draw without tables", draws_done_); tables_done_ = draws_done_ + 1; }
     }
-    const Table* table(std::uint64_t offset) {
+    using Held = RenderQueue::Held;
+    const Held* table(std::uint64_t offset) {
         const auto& tables = tables_of(offset);
         const auto found = tables.find(offset);
         return found == tables.end() ? nullptr : &found->second;
     }
-    std::unordered_map<std::uint64_t, Table>& tables_of(std::uint64_t offset) { return offset >> 32 ? recorded_tables_ : tables_; }
+    Held& new_table(std::uint64_t base, Word place) {
+        auto& tables = tables_of(base);
+        const std::uint64_t offset = base | place;
+        if (!base || spare_tables_.empty()) return tables[offset];
+        if (const auto found = tables.find(offset); found != tables.end()) return found->second;
+        auto spare = std::move(spare_tables_.back()); // with the room it had
+        spare_tables_.pop_back();
+        spare.key() = offset;
+        return tables.insert(std::move(spare)).position->second;
+    }
+    std::unordered_map<std::uint64_t, Held>& tables_of(std::uint64_t offset) { return offset >> 32 ? recorded_tables_ : tables_; }
 
     void write(const Word* body, Word count) {
         if (count < 4 || bits(body[0], 8, 4) != 5) { renderer.unsupported("data write", body[0]); return; }
@@ -206,28 +221,25 @@ private:
 
     void draw(bool indexed, const Word* body, std::uint64_t base = 0) {
         Draw call;
+        const Held *vertex, *pixel;
         call.indexed = indexed;
         if (indexed) wait_tables();
         if (indexed) {
             call.instances = body[0] == 0xffffffff ? 1 : body[0];
             call.first = body[1]; call.count = body[2]; call.base_vertex = static_cast<std::int32_t>(body[3]); call.first_instance = body[4];
-            call.vertex = table(base | body[5]); call.pixel = table(base | (body[5] + 0x200));
+            vertex = table(base | body[5]); pixel = table(base | (body[5] + 0x200));
         } else {
             call.count = body[0]; call.instances = state_.instances;
             call.first = state_.shader[shader::vertex_data]; call.first_instance = state_.shader[shader::vertex_data + 1];
-            call.vertex = table(vertex_table_); call.pixel = table(pixel_table_);
+            vertex = table(vertex_table_); pixel = table(pixel_table_);
         }
-        if (bits(state_.context[reg::stages], 5, 1)) call.geometry = table(geometry_table_);
-        renderer.draw(state_, call);
+        renderer.draw(state_, call, vertex, pixel, geometry());
         if (indexed) ++draws_done_; // this packet does the counting itself
     }
 
     // Commands that find their tables in the registers instead of naming them; the title counts these itself.
-    void draw_from_registers(Draw call) {
-        call.vertex = table(vertex_table_); call.pixel = table(pixel_table_);
-        if (bits(state_.context[reg::stages], 5, 1)) call.geometry = table(geometry_table_);
-        renderer.draw(state_, call);
-    }
+    void draw_from_registers(const Draw& call) { renderer.draw(state_, call, table(vertex_table_), table(pixel_table_), geometry()); }
+    const Held* geometry() { return bits(state_.context[reg::stages], 5, 1) ? table(geometry_table_) : nullptr; }
 
     void end_operation_now() {
         switch (operation_) {
@@ -238,6 +250,7 @@ private:
         default: break;
         }
         state_.context = outside_; // the title's own registers come back by themselves
+        renderer.touched(RenderQueue::context_registers, 0, Word(outside_.size()));
         operation_ = op_none;
         compressed_ = false;
     }
@@ -245,13 +258,14 @@ private:
     void execute(Reader reader, int depth) {
         Word operation = 0, count = 0;
         const Word* body = nullptr;
-        while (releases.serve(renderer), reader.next(operation, body, count)) switch (operation) {
+        while (reader.next(operation, body, count)) switch (operation) {
         case nop: if (body[0] == fast_clear_note) compressed_ = true; break;
         case context_registers: case shader_registers: {
             auto& to = operation == context_registers ? state_.context : state_.shader;
             const Word at = bits(body[0], 0, 16);
             if (at + count - 1 > to.size()) { renderer.unsupported("register", at); break; }
             std::copy(body + 1, body + count, to.begin() + at);
+            renderer.touched(operation == context_registers ? RenderQueue::context_registers : RenderQueue::shader_registers, at, count - 1);
             if (operation == shader_registers) for (const auto& [where, stage] : program_registers)
                 if (where >= at && where < at + count - 1 && operation_ == op_none) state_.programs[stage] = std::uint64_t{to[where]} << 8;
             break;
@@ -270,11 +284,13 @@ private:
         // A program's fixed registers travel packed; these are the places umd.dll itself unpacks them to.
         case vertex_block:
             if (count < 3) { renderer.unsupported("vertex program registers", count); break; }
+            for (const Word at : {0x290, 0x1B1, 0x2A1, 0x2AD, 0x1C3, 0x2E5, 0x207}) renderer.touched(RenderQueue::context_registers, at, 1);
             state_.context[0x290] = body[0] >> 9; state_.context[0x1B1] = body[0] >> 2 & 0x7E; state_.context[0x2A1] = body[0] >> 2 & 1; state_.context[0x2AD] = body[0] >> 1 & 1;
             state_.context[0x1C3] = body[1] >> 16; state_.context[0x2E5] = (body[1] & 0xFFFF) | body[0] << 31; state_.context[0x207] = body[2];
             break;
         case pixel_block:
             if (count < 6) { renderer.unsupported("pixel program registers", count); break; }
+            for (const Word at : {0x1B0, 0x1C0, 0x200, 0x290, 0x080}) renderer.touched(RenderQueue::context_registers, at, 16);
             state_.context[0x1B3] = state_.context[0x1B4] = body[0] >> 16; state_.context[0x1B6] = body[1] & 0x407F; state_.context[0x1C4] = body[1] >> 8 & 0xF;
             state_.context[0x1B5] = body[1] >> 16 & 0x7FFF; state_.context[0x203] = body[2] & 0x7FFF; state_.context[0x1B8] = (body[2] >> 18 & 0x1111) | (body[2] & 0x1130000);
             state_.context[0x1C5] = body[3]; state_.context[0x293] = body[4]; state_.context[0x08F] = body[5]; state_.context[reg::color_control] = 0xCC0010;
@@ -393,8 +409,10 @@ private:
     std::array<Word, 0x400> outside_{};
     std::vector<Reader> constants_; // the innermost buffer last
     std::vector<std::uint8_t> memory_ = std::vector<std::uint8_t>(constant_memory_bytes);
-    std::unordered_map<std::uint64_t, Table> tables_, recorded_tables_; // by place in the driver's ring, which is small; those of recorded commands last as long as what was submitted with them
+    std::unordered_map<std::uint64_t, Held> tables_, recorded_tables_; // by place in the driver's ring, which is small; those of recorded commands last as long as what was submitted with them
+    std::vector<std::unordered_map<std::uint64_t, Held>::node_type> spare_tables_;
     std::uint64_t vertex_table_ = 0, pixel_table_ = 0, geometry_table_ = 0, compute_table_ = 0;
+    std::unordered_map<std::uint64_t, Word> saved_; // where this engine itself put its memory: the GPU has no part in that
     std::array<Word, 32> late_{};
     std::uint64_t indirect_base_ = 0;
     Operation operation_ = op_none;
@@ -408,7 +426,7 @@ struct Worker {
     std::condition_variable wake, done;
     enum { draws, copies, count = copies + 4 }; // two that move data, one that unpacks it, one that packs it
     std::array<Engine, count> engines;
-    std::unique_ptr<Renderer> renderer;
+    RenderQueue renderer;
     std::unique_ptr<Processor> processor;
     void post(unsigned engine, std::function<void()> job) {
         { const std::lock_guard lock(guard); engines[engine].jobs.push_back(std::move(job)); }
@@ -420,14 +438,13 @@ struct Worker {
     }
     bool idle_now() const { return std::ranges::all_of(engines, [](const Engine& e) { return e.jobs.empty() && !e.busy; }); }
     [[noreturn]] void run() {
-        renderer = std::make_unique<Renderer>();
-        processor = std::make_unique<Processor>(*renderer);
+        renderer.start(releases.any, [](Renderer& all) { releases.serve(all); });
+        processor = std::make_unique<Processor>(renderer);
         scheduler = ConvertThreadToFiberEx(nullptr, FIBER_FLAG_FLOAT_SWITCH);
         for (auto& engine : engines) engine.stack = CreateFiberEx(0, 0, FIBER_FLAG_FLOAT_SWITCH, &work, &engine);
         std::unique_lock lock(guard);
         for (unsigned waits = 0;;) {
-            if (idle_now()) { done.notify_all(); wake.wait(lock, [&] { return !idle_now() || releases.any; }); }
-            lock.unlock(); releases.serve(*renderer); lock.lock();
+            if (idle_now()) { done.notify_all(); wake.wait(lock, [&] { return !idle_now(); }); }
             bool moved = false;
             for (auto& engine : engines) {
                 if (!engine.busy) {
@@ -442,7 +459,7 @@ struct Worker {
                 if (engine.finished) { engine.finished = engine.busy = false; moved = true; ++moves; }
             }
             if (moved) { waits = 0; continue; }
-            lock.unlock(); // every engine waits for the title or for Direct3D 12
+            lock.unlock(); // every engine waits for the title or for the renderer
             if (++waits < 2000) std::this_thread::yield(); else std::this_thread::sleep_for(std::chrono::milliseconds(1));
             lock.lock();
         }
@@ -458,8 +475,7 @@ void release(std::uintptr_t memory) {
     std::unique_lock lock(releases.guard);
     releases.asked.push_back(memory);
     releases.any = true;
-    { const std::lock_guard wake(worker().guard); }
-    worker().wake.notify_one();
+    worker().renderer.call();
     releases.done.wait(lock, [&] { return std::ranges::find(releases.asked, memory) == releases.asked.end(); });
 }
 void post(std::function<void(Processor&)> job) { worker().post(Worker::draws, [job = std::move(job)] { job(*worker().processor); }); }
@@ -467,19 +483,22 @@ void post(std::function<void(Processor&)> job) { worker().post(Worker::draws, [j
 
 void submit(Commands draw, Commands constant) { post([=, submission = ++submissions](Processor& p) { notice(p.renderer, submission); p.run(draw, constant); }); }
 void submit_copies(unsigned engine, Commands commands) {
-    worker().post(Worker::copies + (engine & 3), [=, submission = ++submissions] {
-        Renderer& renderer = *worker().renderer;
-        notice(renderer, submission);
+    worker().post(Worker::copies + (engine & 3), [=] { // reads the memory itself
+        RenderQueue& renderer = worker().renderer;
         run_copies(renderer, commands, [&](const auto& reached, std::uint64_t address) { wait_for(renderer, reached, address); });
     });
 }
 void present(const Frame& frame) { post([=](Processor& p) { p.renderer.present(frame); if (frame.replaced.address) p.renderer.write(frame.replaced); p.renderer.flush(); }); }
-void wait_idle() { post([](Processor& p) { p.renderer.wait(); }); worker().idle(); }
-bool failed() { bool out = false; post([&](Processor& p) { out = p.renderer.failed(); }); worker().idle(); return out; }
+void ask(const std::function<void(Renderer&)>& what) { // after everything that was submitted
+    std::promise<void> done;
+    post([&](Processor& p) { p.renderer.step([&](Renderer& r) { what(r); done.set_value(); }); });
+    done.get_future().wait();
+}
+void wait_idle() { post([](Processor& p) { p.renderer.step([](Renderer& r) { r.wait(); }); }); worker().idle(); ask([](Renderer&) {}); }
+bool failed() { bool out = false; ask([&](Renderer& r) { out = r.failed(); }); return out; }
 bool read_target(std::uint64_t address, std::vector<std::uint8_t>& pixels, Word& row_bytes) {
     bool out = false;
-    post([&](Processor& p) { out = p.renderer.read_target(address, pixels, row_bytes); });
-    worker().idle();
+    ask([&](Renderer& r) { out = r.read_target(address, pixels, row_bytes); });
     return out;
 }
 } // namespace xboxone::era::graphics::original

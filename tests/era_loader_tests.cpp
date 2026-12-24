@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+#include <chrono>
 #include <winsock2.h>
 #include "original_driver_scene.h"
 #include "xboxone_native/era_loader.h"
@@ -510,6 +511,11 @@ int main(int argc, char** argv) {
         truncated=declared;truncated.resize(15);truncated[6]=60;truncated[10]=16;truncated[12]=4;truncated[13]=0x02000059;truncated[14]=0x80208e46;
         check(xboxone::era::add_declared_bindings(bytes(truncated),bindings)==E_INVALIDARG && bindings.size()==1,
             "a truncated extended declaration operand preserves existing bindings");
+        auto sampler=declared;sampler.resize(16);sampler[6]=64;sampler[10]=20;sampler[12]=5;sampler[13]=0x0300085a;sampler[14]=0x00106000;sampler[15]=9;
+        bindings.clear();
+        check(xboxone::era::add_declared_bindings(bytes(sampler),bindings)==S_OK && bindings.size()==1 && bindings[0].Type==D3D_SIT_SAMPLER &&
+            bindings[0].BindPoint==9 && bindings[0].uFlags==D3D_SIF_COMPARISON_SAMPLER,
+            "stripped-reflection declarations tell comparison samplers from ordinary ones");
     }
     if(argc==2 && std::string(argv[1])=="--game-transport") {
         using namespace xboxone::era;
@@ -852,6 +858,7 @@ int main(int argc, char** argv) {
         check(SUCCEEDED(bind_d3d11x_abi((system32 / "combase.dll").wstring())) && SUCCEEDED(bind_xg_module((system32 / "xg_x.dll").wstring())) && initialize_title_modules() && SUCCEEDED(initialize_xg_module()), "the package's texture layouts are available");
         original_driver_scene::run([](bool ok, const char* what) { check(ok, what); });
         original_driver_scene::memory([](bool ok, const char* what) { check(ok, what); });
+        original_driver_scene::layouts([](bool ok, const char* what) { check(ok, what); });
         std::fflush(nullptr);
         ExitProcess(failures ? 1 : 0); // the driver's threads never end
     }
@@ -1639,6 +1646,39 @@ int main(int argc, char** argv) {
                 }
                 check(built && raw[0]==raw[1],"original XG lays out D32_FLOAT and R32_TYPELESS depth byte-for-byte alike");
             }
+            // The map of tiles stands in for the original element-by-element copy, so it has to give the same bytes.
+            std::chrono::steady_clock::duration ours_took{},original_took{};
+            for (const auto [format,block,element] : {std::array<UINT,3>{DXGI_FORMAT_BC1_UNORM,4,8},{DXGI_FORMAT_BC7_UNORM,4,16},{DXGI_FORMAT_R8_UNORM,1,1},
+                {DXGI_FORMAT_R16_UNORM,1,2},{DXGI_FORMAT_R8G8B8A8_TYPELESS,1,4},{DXGI_FORMAT_R16G16B16A16_FLOAT,1,8},{DXGI_FORMAT_R32G32B32A32_FLOAT,1,16}})
+            for (const auto shape : {std::array<UINT,4>{512,512,10,1},{128,128,8,12},{200,120,3,2},{1024,256,11,1}}) for (const UINT mode : {UINT_MAX,8u,13u,14u}) {
+                TitleTextureLayout tiles;
+                if (create_xg_texture_layout(shape[0],shape[1],shape[2],shape[3],DXGI_FORMAT(format),mode,tiles,D3D11_BIND_SHADER_RESOURCE)!=S_OK) { check(mode!=UINT_MAX,"optimal layouts of sampled textures are known"); continue; }
+                const std::array<UINT,15> descriptor{shape[0],shape[1],shape[2],shape[3],format,1,0,0,0,0,0,0,0,tiles.tile_mode,0};
+                void* computer=nullptr;
+                if (FAILED(create_computer(descriptor.data(),&computer)) || !computer) { check(false,"original XG constructs a sampled texture"); continue; }
+                auto** table=*static_cast<void***>(computer);
+                using Copy=HRESULT(*)(void*,void*,UINT,UINT,const void*,UINT,UINT);
+                std::vector<unsigned char> tiled(tiles.bytes);
+                for (SIZE_T i=0;i<tiled.size();++i) tiled[i]=static_cast<unsigned char>((i*2654435761ull)>>13);
+                bool same=true;
+                for (UINT part=0;part<shape[2]*shape[3];++part) {
+                    const UINT columns=((std::max)(1u,shape[0]>>part%shape[2])+block-1)/block,rows=((std::max)(1u,shape[1]>>part%shape[2])+block-1)/block;
+                    const UINT pitch=(columns*element+255)&~255u;
+                    std::vector<unsigned char> ours(SIZE_T(pitch)*rows,0x5a),original=ours,back=tiled,original_back=tiled;
+                    const auto start=std::chrono::steady_clock::now();
+                    same=same && SUCCEEDED(tiles.copy(tiles.context.get(),false,ours.data(),tiled.data(),part,pitch,pitch*rows,nullptr));
+                    const auto between=std::chrono::steady_clock::now();
+                    same=same && SUCCEEDED(reinterpret_cast<Copy>(table[6])(computer,original.data(),0,part,tiled.data(),pitch,pitch*rows)) && ours==original;
+                    ours_took+=between-start;original_took+=std::chrono::steady_clock::now()-between;
+                    for (SIZE_T i=0;i<ours.size();++i) ours[i]=static_cast<unsigned char>((i*2246822519ull)>>11);
+                    same=same && SUCCEEDED(tiles.copy(tiles.context.get(),true,ours.data(),back.data(),part,pitch,pitch*rows,nullptr)) &&
+                        SUCCEEDED(reinterpret_cast<Copy>(table[5])(computer,original_back.data(),0,part,ours.data(),pitch,pitch*rows)) && back==original_back;
+                }
+                reinterpret_cast<ULONG(*)(void*)>(table[1])(computer);
+                if (!same) std::cout<<"tile map differs: format "<<format<<' '<<shape[0]<<'x'<<shape[1]<<" mode "<<tiles.tile_mode<<'\n';
+                check(same,"copies by the map of tiles match the original XG copy");
+            }
+            std::cout<<"copies by the map of tiles, made on first use: "<<std::chrono::duration<double,std::milli>(ours_took).count()<<" ms; original "<<std::chrono::duration<double,std::milli>(original_took).count()<<" ms\n";
             for (const auto dimensions : {std::array<UINT,2>{32,16},std::array<UINT,2>{1920,1080}}) {
                 std::array<UINT,15> descriptor{dimensions[0],dimensions[1],1,1,19,4,0,0,0x40,0,0,0,0,1,0};
                 void* computer = nullptr;

@@ -407,7 +407,11 @@ struct PhysicalGate {
 struct EsramPool {
     Microsoft::WRL::Wrappers::FileHandle mapping;
     std::array<PhysicalGate, 512> pages{};
+    GpuBacking whole{esram_bytes}; // all of it, for the original graphics driver's renderer
+    std::uintptr_t place = 0; // where that is mapped
+    bool holds(std::uintptr_t at) const { return place && at - place < esram_bytes; }
 } esram;
+std::atomic<UINT64> esram_shape{1};
 HRESULT reset_gpu_tracking(std::uintptr_t start,SIZE_T size,std::vector<GpuWindow*>& aliases);
 struct EsramRemapChange { std::uintptr_t address; UINT before, after; bool changed = false; };
 HRESULT reset_esram_tracking(std::uintptr_t at,SIZE_T bytes,const std::vector<UINT>& pages,std::vector<GpuWindow*>& aliases);
@@ -427,6 +431,12 @@ HRESULT reset_gpu_windows(const std::vector<GpuWindow*>& affected);
 void forget_tracked_addresses(std::uintptr_t start,SIZE_T size);
 constexpr UINT64 title_budget = 0x140000000ull;
 std::atomic<UINT64> graphics_shape{1}; // grows when graphics memory is committed or goes away
+std::mutex graphics_changes_mutex; // apart from memory_mutex, which is held while Windows works
+std::array<std::pair<std::uintptr_t,std::uintptr_t>,1024> graphics_changes{}; // the last ranges, by number
+void graphics_changed(std::uintptr_t first,SIZE_T bytes) {
+    std::lock_guard lock(graphics_changes_mutex);
+    graphics_changes[graphics_shape%graphics_changes.size()]={first,first+bytes};++graphics_shape;
+}
 void (*release_gpu_memory)(std::uintptr_t) = nullptr;
 UINT64 title_committed = 0; // Guarded by memory_mutex, including retiring allocations.
 
@@ -890,7 +900,7 @@ LPVOID WINAPI era_VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD pr
                 if (graphics::original::enabled()) { // shared with nothing but the GPU, so Windows can note the writes
                     result = host_allocate2()(GetCurrentProcess(), address, size, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH,
                                               PAGE_READWRITE, nullptr, 0);
-                    entry->second.watched = result != nullptr; entry->second.committed_at = GetTickCount64(); ++graphics_shape;
+                    entry->second.watched = result != nullptr; entry->second.committed_at = GetTickCount64(); graphics_changed(at, size);
                 } else {
                     entry->second.mapping.Attach(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
                         static_cast<DWORD>(static_cast<UINT64>(size) >> 32), static_cast<DWORD>(size), nullptr));
@@ -1039,8 +1049,8 @@ BOOL free_title_memory(LPVOID address, SIZE_T size, DWORD type) {
             if (commit->second.esram_page == UINT_MAX) {
                 region->second.physical_bytes -= commit->second.size;
                 if(!region->second.host_shadow)title_committed -= commit->second.size;
-            }
-            commits.erase(commit);gpu_lookup_cache.clear();++graphics_shape;
+            } else ++esram_shape;
+            commits.erase(commit);gpu_lookup_cache.clear();graphics_changed(at,size);
             return TRUE;
         }
         for (const auto& [base, commit] : commits)
@@ -1052,7 +1062,7 @@ BOOL free_title_memory(LPVOID address, SIZE_T size, DWORD type) {
             if (commit->second.esram_page == UINT_MAX) {
                 region->second.physical_bytes -= commit->second.size;
                 if(!region->second.host_shadow)title_committed -= commit->second.size;
-            }
+            } else ++esram_shape;
             commits.erase(commit);gpu_lookup_cache.clear();
         }
     }
@@ -1071,7 +1081,7 @@ BOOL free_title_memory(LPVOID address, SIZE_T size, DWORD type) {
         region->second.physical_bytes -= released;
         ++region->second.residency_generation;
     }
-    if (ok && type == MEM_RELEASE) {forget_tracked_addresses(region->first,region->second.size);if (region->second.graphics) ++graphics_shape;title_regions.erase(region);gpu_lookup_cache.clear();}
+    if (ok && type == MEM_RELEASE) {forget_tracked_addresses(region->first,region->second.size);if (region->second.graphics) graphics_changed(region->first,region->second.size);title_regions.erase(region);gpu_lookup_cache.clear();}
     return ok;
 }
 std::wstring storage_root; // Full path ending in '\'; empty = no writable storage.
@@ -1513,7 +1523,13 @@ bool title_large_pages(const void* address) {
 }
 HRESULT title_memory_buffer(const void* address,ID3D12Device* device,Microsoft::WRL::ComPtr<ID3D12Resource>& buffer,UINT64& offset) {
     const auto at=reinterpret_cast<std::uintptr_t>(address);
-    std::lock_guard lock(memory_mutex);auto found=title_regions.upper_bound(at);if(found==title_regions.begin())return E_INVALIDARG;--found;
+    std::lock_guard lock(memory_mutex);
+    if(esram.holds(at)) {
+        const auto hr=import_existing_gpu_buffer(esram.whole,esram.place,device,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,true);
+        if(FAILED(hr))return hr;
+        buffer=esram.whole.buffer;offset=at-esram.place;return S_OK;
+    }
+    auto found=title_regions.upper_bound(at);if(found==title_regions.begin())return E_INVALIDARG;--found;
     if(at-found->first>=found->second.size)return E_INVALIDARG;
     auto base=found->first;GpuBacking* backing=&found->second;
     if(found->second.graphics) {
@@ -1529,8 +1545,37 @@ HRESULT title_memory_buffer(const void* address,ID3D12Device* device,Microsoft::
 }
 void set_title_memory_release(void(*release)(std::uintptr_t)) { std::lock_guard lock(memory_mutex); release_gpu_memory = release; }
 UINT64 title_memory_shape() { return graphics_shape; }
+UINT64 title_memory_changes(UINT64 since,std::vector<std::pair<std::uintptr_t,std::uintptr_t>>& ranges) {
+    std::lock_guard lock(graphics_changes_mutex);
+    const UINT64 now=graphics_shape;
+    if(now-since>graphics_changes.size())ranges.emplace_back(0,UINTPTR_MAX);
+    else for(;since!=now;++since)ranges.push_back(graphics_changes[since%graphics_changes.size()]);
+    return now;
+}
+UINT64 title_esram_shape() { return esram_shape; }
+std::vector<TitleEsramWindow> title_esram_windows() {
+    std::lock_guard lock(memory_mutex);
+    std::vector<TitleEsramWindow> windows;
+    if (!esram.mapping.IsValid()) return windows;
+    if (!esram.place) {
+        HANDLE section = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(), esram.mapping.Get(), GetCurrentProcess(), &section, 0, FALSE, DUPLICATE_SAME_ACCESS)) return windows;
+        esram.whole.mapping.Attach(section);
+        esram.whole.watched = true; // what its buffer is for; Windows does not note writes to shared memory
+        esram.place = reinterpret_cast<std::uintptr_t>(MapViewOfFile(esram.mapping.Get(), FILE_MAP_ALL_ACCESS, 0, 0, esram_bytes));
+        if (!esram.place) return windows;
+    }
+    for (const auto& [base, region] : title_regions) for (const auto& [at, commit] : region.commits) {
+        if (commit.esram_page == UINT_MAX) continue;
+        const auto place = esram.place + SIZE_T{commit.esram_page} * esram_page_bytes;
+        if (!windows.empty() && windows.back().first + windows.back().bytes == at && windows.back().place + windows.back().bytes == place) windows.back().bytes += commit.size;
+        else windows.push_back({at, commit.size, place});
+    }
+    return windows;
+}
 bool title_memory_block(std::uintptr_t first, std::uintptr_t end, TitleMemoryBlock& block) {
     std::lock_guard lock(memory_mutex);
+    if (esram.holds(first)) { block = {esram.place, esram_bytes, false}; return true; }
     auto region = title_regions.upper_bound(first);
     if (region != title_regions.begin() && first - std::prev(region)->first < std::prev(region)->second.size) --region;
     for (; region != title_regions.end() && region->first < end; ++region) {
@@ -1715,7 +1760,7 @@ HRESULT map_title_esram(UINT flags, void* address, UINT pages, const UINT* page_
                 commit.esram_page = change.after; commit.guest_protection = PAGE_READWRITE;
             }
         }
-        update_esram_aliases(changes,aliases,false);
+        update_esram_aliases(changes,aliases,false);++esram_shape;
         if(!changes.empty())++region->second.residency_generation;
         return S_OK;
     } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }

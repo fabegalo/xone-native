@@ -30,6 +30,7 @@ struct Compiled {
 struct Known { std::shared_ptr<const Compiled> compiled; std::vector<Word> code; Program program; }; // code: all of it, with what the driver put in front
 std::mutex guard;
 std::unordered_map<std::uint64_t, std::vector<std::shared_ptr<const ShaderSource>>> containers, sources; // by whole content, by instructions
+std::vector<std::shared_ptr<const ShaderSource>> fresh;                                                  // nobody asked for them yet
 std::unordered_multimap<std::uint64_t, std::shared_ptr<const Compiled>> compiled;                        // by the code after the first instruction
 std::array<std::unordered_map<std::uint64_t, Known>, stage_count> programs;                              // by GPU address
 std::unordered_map<std::uint64_t, std::uint64_t> read_ids;
@@ -67,6 +68,7 @@ void record_source(Stage stage, const void* code, std::size_t bytes) {
     source->id = next_id++; source->stage = stage; source->code.assign(data, data + bytes);
     same.push_back(source);
     auto& alike = sources[hash_of(body.data, body.bytes)];
+    fresh.push_back(source);
     alike.push_back(std::move(source));
     ++recorded;
 }
@@ -370,6 +372,7 @@ void* resolve_compiler_import(const ImportRequest& request) {
 }
 
 std::uint64_t recorded_shaders() { return recorded; }
+std::vector<std::shared_ptr<const ShaderSource>> new_shaders() { const std::lock_guard lock(guard); return std::exchange(fresh, {}); }
 std::vector<Alike> shaders_alike(const Program& program) {
     std::vector<Alike> out;
     const auto* const mine = static_cast<const Compiled*>(program.compiled.get());
@@ -391,6 +394,7 @@ Program find_program(Stage stage, std::uint64_t address) {
     if (known.program.shader && still(address, known.code.data(), known.code.size() * 4)) return known.program; // GPU memory is reused
     known = {};
     (void)search(stage, address, known);
+    known.program.code_bytes = known.code.size() * 4;
     return known.program;
 }
 } // namespace xboxone::era::graphics::original

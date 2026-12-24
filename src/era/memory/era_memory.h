@@ -10,6 +10,7 @@
 #include <vector>
 #include <cstdint>
 #include <string>
+#include <utility>
 
 namespace xboxone::era {
 // Publish tracked GPU writes before host-side CPU I/O; preserve CPU/GPU exclusion.
@@ -31,6 +32,8 @@ HRESULT title_memory_buffer(const void* address,ID3D12Device* device,Microsoft::
 struct TitleMemoryBlock { std::uintptr_t address=0; std::size_t bytes=0; bool watched=false; };
 bool title_memory_block(std::uintptr_t first,std::uintptr_t end,TitleMemoryBlock& block);
 UINT64 title_memory_shape(); // grows when pieces come and go
+// Adds the ranges where pieces came or went since the shape was that one, and returns the shape now.
+UINT64 title_memory_changes(UINT64 since,std::vector<std::pair<std::uintptr_t,std::uintptr_t>>& ranges);
 void set_title_memory_release(void(*release)(std::uintptr_t address));
 // Opening a piece for the GPU takes about a millisecond, so it is done ahead of its first use. Opens the next watched
 // piece from an address on, and moves the address past it; false once none is left. Younger pieces than age, in
@@ -100,6 +103,11 @@ struct TitleGpuResource {
 };
 HRESULT set_title_gpu_clear(TitleGpuResource& resource,UINT aspects,UINT32 depth,UINT8 stencil,bool native_write=false);
 HRESULT map_title_esram(UINT flags, void* address, UINT pages, const UINT* page_list);
+// A title may see the same ESRAM at several addresses. The runtime sees all of it at one place, where the calls about
+// title memory above find it as a single block. shape grows whenever the windows change.
+struct TitleEsramWindow { std::uintptr_t first, bytes, place; };
+std::vector<TitleEsramWindow> title_esram_windows();
+UINT64 title_esram_shape();
 // Resource capabilities are fixed by the first binding; later requests never
 // replace a cached resource with an unsynchronized alias.
 HRESULT acquire_title_gpu_buffer(void* address, std::size_t size, ID3D12Device* device, TitleGpuResource& out,

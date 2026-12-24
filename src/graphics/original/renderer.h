@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Carries out what the commands describe on Direct3D 12. Used by the command thread only.
+// Carries out what the commands describe on Direct3D 12. One thread uses it, apart from what says otherwise.
 #pragma once
 #include "gpu_state.h"
 
+#include <Windows.h>
+
+#include <atomic>
 #include <memory>
+#include <vector>
 
 namespace xboxone::era::graphics::original {
 class Renderer {
@@ -24,24 +28,26 @@ public:
     // Of the copy engine: done at once, since it only starts when the numbers in memory say the GPU is ready.
     void fill_range(std::uint64_t to, Word value, Word bytes);
     void move_range(std::uint64_t to, std::uint64_t from, Word bytes);
-    bool unpack(std::uint64_t to, std::uint64_t from, Word bytes);
+    // The engines' LZ streams. The one that unpacks works beside the others: another thread does, and once it is done the result goes to its place.
+    struct Unpacking { std::uint64_t to = 0, from = 0; Word bytes = 0; std::vector<std::uint8_t> out; HRESULT hr = E_FAIL; bool read = false; std::atomic<bool> done{false}; };
+    void unpack(const std::shared_ptr<Unpacking>& job);
+    void unpacked(const Unpacking& job);
     void move_tiles(const TiledPart& to, const TiledPart& from, Word width, Word height, Word depth);
     // The small memory all shaders share holds the counters of append and consume buffers.
     void fill_shared(Word to, Word value, Word bytes);
     void copy_shared(std::uint64_t memory, Word shared, Word bytes, bool out);
-    void write(const MemoryWrite& write, bool event = false); // when everything before it is finished; event: only to tell that
-    bool ordered(std::uint64_t address, Word mask, Word& value); // whether an earlier write() of this value is on its way
+    void write(const MemoryWrite& write); // when everything before it is finished
+    std::uint64_t written() const; // how many of those are in memory; any thread
     void order(); // what follows stays behind what came before
     void settle(std::uint64_t address, std::uint64_t bytes); // before the processor reads what commands may have written
     void look_again(); // the title may have written its memory
-    void reached(std::uint64_t address); // the commands waited for this; if the title answered, it may have written more
     void release(std::uintptr_t memory); // a piece of it the title gives back
     void flush();
     void wait();
     void present(const Frame& frame);
     bool read_target(std::uint64_t address, std::vector<std::uint8_t>& pixels, Word& row_bytes);
     bool failed() const;
-    void unsupported(const char* what, std::uint64_t detail); // reported once per cause; the result is not faithful
+    void unsupported(const char* what, std::uint64_t detail); // reported once per cause; the result is not faithful; any thread
 private:
     struct Device;
     std::unique_ptr<Device> device_;

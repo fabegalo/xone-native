@@ -8,28 +8,34 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
-#include <vector>
 
 namespace xboxone::era::graphics::original {
 using Word = std::uint32_t;
 constexpr Word bits(Word value, unsigned first, unsigned count) { return (value >> first) & ((1u << count) - 1); }
 
 namespace reg { // context registers, relative to 0xA000
-enum : Word { db_render_control = 0x000, db_depth_view = 0x002, db_stencil_clear = 0x00A, db_depth_clear = 0x00B, db_z_info = 0x010,
+enum : Word { db_render_control = 0x000, db_depth_view = 0x002, db_tiles_base = 0x005, db_stencil_clear = 0x00A, db_depth_clear = 0x00B, db_z_info = 0x010,
     db_stencil_info = 0x011, db_z_base = 0x012, db_stencil_base = 0x013, db_depth_size = 0x016, screen_scissor = 0x00D, target_scissor = 0x090, scissor = 0x094,
     depth_range = 0x0B4, step_rates = 0x2A8, blend_constant = 0x105, cb_target_mask = 0x08E, cb_shader_mask = 0x08F, stencil_control = 0x10B, stencil_reference = 0x10C,
     viewport = 0x10F, pixel_depth_format = 0x1C4, pixel_color_format = 0x1C5, blend = 0x1E0, depth_control = 0x200, color_control = 0x202, db_shader_control = 0x203, clip_control = 0x204, raster_control = 0x205,
-    offset_clamp = 0x2DF, offset_front_scale = 0x2E0, offset_front = 0x2E1, restart_enable = 0x2A5, stages = 0x2D5, sample_mask = 0x30E,
-    color_base = 0x318, color_stride = 0xF, color_pitch = 1, color_view = 3, color_info = 4, color_attributes = 5, color_cmask = 7, color_clear = 0xB };
+    offset_clamp = 0x2DF, offset_front_scale = 0x2E0, offset_front = 0x2E1, restart_enable = 0x2A5, stages = 0x2D5, sample_mask = 0x30E, alpha_to_mask = 0x2DC,
+    color_base = 0x318, color_stride = 0xF, color_pitch = 1, color_view = 3, color_info = 4, color_attributes = 5, color_cmask = 7, color_fragments = 9, color_fragments_size = 0xA, color_clear = 0xB };
 }
 namespace shader { // shader registers, relative to 0x2C00
 enum : Word { pixel_program = 0x008, pixel_data = 0x00C, vertex_program = 0x048, vertex_data = 0x04C, geometry_program = 0x088, geometry_data = 0x08C, export_program = 0x0C8, export_data = 0x0CC, thread_groups = 0x207, compute_program = 0x20C, compute_data = 0x240 };
 }
 constexpr Word constant_memory_bytes = 0x10000;
 
+// Titles and the driver have windows of their own onto the same ESRAM; here each piece of it goes by one address.
+struct EsramWindow { std::uint64_t first, bytes, place; };
+inline std::vector<EsramWindow> esram_windows; // the renderer's thread keeps and reads them
+inline std::uint64_t place_of(std::uint64_t address) {
+    for (const auto& window : esram_windows) if (address - window.first < window.bytes) return address - window.first + window.place;
+    return address;
+}
 struct BufferDescriptor { // V#
     std::array<Word, 4> w{};
-    std::uint64_t address() const { return w[0] | (std::uint64_t{bits(w[1], 0, 16)} << 32); }
+    std::uint64_t address() const { return place_of(w[0] | (std::uint64_t{bits(w[1], 0, 16)} << 32)); }
     Word stride() const { return bits(w[1], 16, 14); }
     Word records() const { return w[2]; }
     std::uint64_t bytes() const { return stride() ? std::uint64_t{stride()} * w[2] : w[2]; }
@@ -39,7 +45,7 @@ struct BufferDescriptor { // V#
 };
 struct TextureDescriptor { // T#
     std::array<Word, 8> w{};
-    std::uint64_t address() const { return (w[0] | (std::uint64_t{bits(w[1], 0, 8)} << 32)) << 8; }
+    std::uint64_t address() const { return place_of((w[0] | (std::uint64_t{bits(w[1], 0, 8)} << 32)) << 8); }
     Word data_format() const { return bits(w[1], 20, 6); }
     Word number_format() const { return bits(w[1], 26, 4); }
     float least_level() const { return float(bits(w[1], 8, 12)) / 256; } // more detailed ones are not in memory yet
@@ -60,19 +66,23 @@ struct TextureDescriptor { // T#
 
 // Bindings the driver copied for one draw, packed: where each one stands is the program's affair.
 struct Table {
-    std::vector<std::uint8_t> data;
+    const std::uint8_t* data = nullptr;
+    std::size_t size = 0;
     template <class T> bool read(Word at, T& out) const {
-        if (at + sizeof(T) > data.size()) return false;
-        std::memcpy(&out, data.data() + at, sizeof(T));
+        if (at + sizeof(T) > size) return false;
+        std::memcpy(&out, data + at, sizeof(T));
         return true;
     }
 };
-struct State {
-    std::array<Word, 0x400> context{};
-    std::array<Word, 0x400> shader{};
+struct Settings { // told by commands of their own
     std::array<std::uint64_t, stage_count> programs{};
     std::uint64_t index_address = 0;
     Word index_type = 0, restart_index = 0xffffffff, primitive = 0, instances = 1;
+    bool operator==(const Settings&) const = default;
+};
+struct State : Settings {
+    std::array<Word, 0x400> context{};
+    std::array<Word, 0x400> shader{};
 };
 struct Draw {
     bool indexed = false;

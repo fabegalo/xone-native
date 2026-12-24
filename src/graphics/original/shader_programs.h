@@ -47,8 +47,11 @@ struct Program {
     std::uint64_t reads_id = 0;
     std::shared_ptr<const Places> places;
     std::shared_ptr<const void> compiled;
+    std::uint64_t code_bytes = 0;
 };
 void record_shaders(void* device); // before the title sees the device
+// What the title created since the last call, for those who want to have it ready before a draw asks.
+std::vector<std::shared_ptr<const ShaderSource>> new_shaders();
 bool compiler_revision(std::string_view sha256); // false: what it returns is not known
 void* resolve_compiler_import(const ImportRequest& request); // nullptr for anything but the calls observed here
 Program find_program(Stage stage, std::uint64_t address);

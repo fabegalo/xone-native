@@ -7,7 +7,7 @@
 #include <functional>
 
 namespace xboxone::era::graphics::original {
-class Renderer;
+class RenderQueue;
 // wait_for returns once its condition holds; the other engines go on meanwhile.
-void run_copies(Renderer& renderer, Commands commands, const std::function<void(const std::function<bool()>& reached, std::uint64_t address)>& wait_for);
+void run_copies(RenderQueue& renderer, Commands commands, const std::function<void(const std::function<bool()>& reached, std::uint64_t address)>& wait_for);
 } // namespace xboxone::era::graphics::original

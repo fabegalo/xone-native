@@ -8584,8 +8584,14 @@ void CALLBACK diagnostic_d3d12_message(D3D12_MESSAGE_CATEGORY category,D3D12_MES
         UINT(severity),UINT(category),UINT(id),description ? description:"(no description)");
 }
 HRESULT create_d3d12(D3D_DRIVER_TYPE type, ID3D12Device** out) {
-    static const bool debug_layer=[] { // Diagnostics only: XONE_ERA_D3D12_DEBUG=1.
-        wchar_t value[2]{};if(GetEnvironmentVariableW(L"XONE_ERA_D3D12_DEBUG",value,2)!=1 || value[0]!=L'1')return false;
+    static const bool debug_layer=[] { // Diagnostics only: XONE_ERA_D3D12_DEBUG=1 validates, 2 only notes the commands before a lost device.
+        wchar_t value[2]{};const bool asked=GetEnvironmentVariableW(L"XONE_ERA_D3D12_DEBUG",value,2)==1;
+        // What a lost device was reading is noted always: it is nearly free, and a loss may not happen twice.
+        if(Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedDataSettings> loss;SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&loss)))) {
+            loss->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            if(asked && (value[0]==L'1' || value[0]==L'2'))loss->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        }
+        if(!asked || value[0]!=L'1')return false;
         Microsoft::WRL::ComPtr<ID3D12Debug> debug;
         if(FAILED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))))return false;
         debug->EnableDebugLayer();return true;
@@ -8758,7 +8764,34 @@ void set_graphics_diagnostics(bool enabled, bool warp) {
     diagnostic_warp.store(warp);
 }
 
-namespace graphics { HRESULT create_native_device(ID3D12Device** out) { return create_d3d12(D3D_DRIVER_TYPE_HARDWARE, out); } }
+namespace graphics {
+HRESULT create_native_device(ID3D12Device** out) { return create_d3d12(D3D_DRIVER_TYPE_HARDWARE, out); }
+void describe_lost_device(ID3D12Device* device) {
+    const HRESULT reason=device ? device->GetDeviceRemovedReason():S_OK;
+    static std::atomic<bool> told{false};
+    if(SUCCEEDED(reason) || told.exchange(true))return;
+    std::fprintf(stderr,"xone-era: graphics device lost, reason 0x%08lX\n",reason);
+    Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedData> data;
+    if(FAILED(device->QueryInterface(IID_PPV_ARGS(&data)))){std::fflush(stderr);return;}
+    if(D3D12_DRED_PAGE_FAULT_OUTPUT fault{};SUCCEEDED(data->GetPageFaultAllocationOutput(&fault))) {
+        std::fprintf(stderr,"xone-era:   GPU fault at 0x%llX\n",fault.PageFaultVA);
+        const auto list=[](const char* what,const D3D12_DRED_ALLOCATION_NODE* at) {
+            for(UINT i=0;at && i<8;++i,at=at->pNext)std::fprintf(stderr,"xone-era:   %s type %u %s\n",what,UINT(at->AllocationType),at->ObjectNameA ? at->ObjectNameA:"(unnamed)");
+        };
+        list("in use",fault.pHeadExistingAllocationNode);list("recently freed",fault.pHeadRecentFreedAllocationNode);
+    }
+    if(D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT crumbs{};SUCCEEDED(data->GetAutoBreadcrumbsOutput(&crumbs)))
+        for(const auto* node=crumbs.pHeadAutoBreadcrumbNode;node;node=node->pNext) {
+            const UINT reached=node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue:0;
+            if(!reached || reached>=node->BreadcrumbCount)continue; // not started, or finished
+            std::fprintf(stderr,"xone-era:   list stopped after %u of %u commands:",reached,node->BreadcrumbCount);
+            for(UINT i=reached>10 ? reached-10:0;i<(std::min)(reached+4,node->BreadcrumbCount);++i)
+                std::fprintf(stderr,"%s%u",i==reached ? " | ":" ",UINT(node->pCommandHistory[i%65536]));
+            std::fputc('\n',stderr);
+        }
+    std::fflush(stderr);
+}
+}
 
 HRESULT bind_d3d11x_abi(const std::wstring& original_combase) {
     legacy_abi_bound = false;

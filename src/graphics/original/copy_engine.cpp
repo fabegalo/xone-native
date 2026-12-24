@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "copy_engine.h"
-#include "renderer.h"
+#include "render_queue.h"
 
 namespace xboxone::era::graphics::original {
 namespace {
@@ -20,7 +20,7 @@ TiledPart part(const Word* at) { // address, corner, then the size of the whole 
 }
 } // namespace
 
-void run_copies(Renderer& renderer, Commands commands, const std::function<void(const std::function<bool()>&, std::uint64_t)>& wait_for) {
+void run_copies(RenderQueue& renderer, Commands commands, const std::function<void(const std::function<bool()>&, std::uint64_t)>& wait_for) {
     const Word* at = reinterpret_cast<const Word*>(commands.address);
     const Word* const end = at + commands.words;
     static Word error = 0; // only the engine that unpacks has it
@@ -61,7 +61,14 @@ void run_copies(Renderer& renderer, Commands commands, const std::function<void(
             else if (kind == copy_linear) renderer.move_range(address(at + 5), address(at + 3), bits(at[1], 0, 22));
             else if (kind == copy_unpacked) {
                 if (bits(at[0], 27, 1)) renderer.unsupported("compression by the copy engine", at[1]);
-                else if (!renderer.unpack(address(at + 5), address(at + 3), bits(at[1], 0, 22))) error = 1;
+                else {
+                    const auto job = std::make_shared<Renderer::Unpacking>();
+                    job->to = address(at + 5); job->from = address(at + 3); job->bytes = bits(at[1], 0, 22);
+                    renderer.unpack(job);
+                    wait_for([&] { return job->done.load(std::memory_order_acquire); }, job->from);
+                    if (FAILED(job->hr)) error = 1;
+                    renderer.unpacked(job);
+                }
             } else renderer.move_tiles(part(at + 7), part(at + 1), bits(at[13], 0, 14) + 8, bits(at[13], 16, 14) + 8, bits(at[14], 0, 11) + 1);
             break;
         default: break;

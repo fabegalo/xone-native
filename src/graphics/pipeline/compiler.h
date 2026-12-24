@@ -14,6 +14,7 @@ namespace xboxone::era::graphics {
 // need while the worker records its draws in order, waiting only for the pipeline of its next draw.
 class PipelineCompiler {
 public:
+    explicit PipelineCompiler(unsigned threads=0) : count_(threads ? threads : std::clamp(std::thread::hardware_concurrency()/2,1u,8u)) {}
     ~PipelineCompiler() {stop();}
     void stop() {
         {std::lock_guard lock(mutex_);stopping_=true;}
@@ -22,7 +23,7 @@ public:
     }
     void post(std::function<void()> task) {
         std::lock_guard lock(mutex_);
-        if(threads_.empty())for(unsigned i=0,count=std::clamp(std::thread::hardware_concurrency()/2,1u,8u);i<count;++i)
+        if(threads_.empty())for(unsigned i=0;i<count_;++i)
             threads_.emplace_back([this] {run();});
         tasks_.push_back(std::move(task));wake_.notify_one();
     }
@@ -34,6 +35,6 @@ private:
             task();
         }
     }
-    std::mutex mutex_;std::condition_variable wake_;std::deque<std::function<void()>> tasks_;std::vector<std::thread> threads_;bool stopping_=false;
+    const unsigned count_;std::mutex mutex_;std::condition_variable wake_;std::deque<std::function<void()>> tasks_;std::vector<std::thread> threads_;bool stopping_=false;
 };
 }

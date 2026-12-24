@@ -6,7 +6,7 @@ O objetivo é gameplay em Fidelity. A captura offline saiu do runtime em `37da50
 
 ### Dash original em 22/12
 
-`python tools/systemos_shell.py <dump>/Xbox` prepara a dash 2111.0.2109.24002 com prova por hash. Depois disso `xone-native` sem argumentos a abre direto no Windows em cerca de 3 s, registrada no lugar como pacote de desenvolvimento do usuário (Modo de Desenvolvedor, sem certificado). O convidado Windows Sandbox e a recriação local foram removidos. Perfil e biblioteca ficam na linha de comando.
+`python tools/systemos_shell.py <dump>/Xbox` prepara a dash 2111.0.2109.24002 com prova por hash. Depois disso `xone-native` sem argumentos a abre direto no Windows em cerca de 3 s, registrada no lugar como pacote de desenvolvimento do usuário (Modo de Desenvolvedor, sem certificado). O convidado Windows Sandbox e a recriação local foram removidos. Perfil e biblioteca ficam na linha de comando e no launcher.
 
 O compositor original do console (`XboxUIChrome`) é o único modo de tela: roda dentro do `xone-native`, desenha em uma janela de tela cheia e abre a dash pela própria sequência de partida, que recebe de nós só o aviso de console pronto e a resposta de que a configuração inicial já foi feita (`OOBEState`). A dash, o Guide e as Configurações originais são três pacotes registrados só para o usuário, listados em `console_applications` (`compositor.h`). As janelas que o Windows cria para eles são comuns, no tamanho da tela e fora da área visível, porque o Windows oculta os outros aplicativos atrás de um UWP em tela cheia. A da dash tem a única entrada na barra de tarefas e no Alt+Tab. O jogo é uma janela filha acima da cena. Home no teclado volta à dash, o bloco volta ao jogo em execução, e fechar a janela da sessão suspende e encerra o título. O mouse não chega à dash. Registro em `logs/compositor.log`.
 
@@ -34,6 +34,8 @@ Os sons de navegação são do XAML do Windows (`ElementSoundPlayer`), que no co
 
 Continuam nossas 82 classes do sistema para a dash, 76 para o Guide e 75 para as Configurações, com valores vazios ou locais. Sete delas existem porque a biblioteca original as pede a serviços do console. As de instalação de conteúdo e a do modo quiosque ficaram de fora da troca por dependerem de serviços. Pelo `Launcher`, lançamento por protocolo devolve `0x80040154`.
 
+O jogo é avisado de que está ativo quando ganha a tela e de que deixou de estar quando o Guide ou a Home a tomam (`update_session_activation`). O Windows só manda `WM_ACTIVATE` a janelas principais, e o jogo aqui é uma janela filha. Sem o aviso, o FH2 reabria o menu de pausa a cada vez que ele era fechado: ele guarda o último estado recebido e pausa enquanto não estiver ativo.
+
 O botão Xbox segue o caminho original: `compositor_services.cpp` faz o papel do driver `\\.\XboxGIP_Admin` com a leitura do XInput, o `NexusHandler` reconhece o toque, o `GuideManager` avisa o aplicativo original `Xbox.Guide`, já carregado, e o painel entra. A janela do Guide sai da moldura do Windows, que pintaria o fundo transparente dela (`release_content`), e só fica visível enquanto ele está aberto. Sobre um título, a cena do compositor passa para cima da janela do jogo, sem a dash nem o fundo preto (`cover_title`), e o jogo continua rodando sem receber o controle.
 
 Com botão simulado e teclado passaram: abrir, navegar, fechar com B ou com o botão e reabrir, sobre a dash e sobre o FH2; "Início" a partir da dash e do jogo; abrir Sonic Mania e FH2 pelo Guide, que se fecha quando o jogo começa; Alt+Tab com o Guide aberto e a volta a ele. "Assistência", "Ligar/Desligar", perfil e as abas sociais do Guide não foram validados.
@@ -48,6 +50,18 @@ As Configurações originais (`Microsoft.Xbox.Settings`) abrem pelo bloco da Hom
 - Quando o processo cai: a Home volta à frente, e o aplicativo abre de novo com outro número de host, como cada abertura no console (`leave`, `renew`).
 
 Passaram, com teclado e botão Xbox simulado: abrir pela Home e pelo Guide, sobre a dash e sobre o FH2; voltar com B; reabrir; Alt+Tab e volta. Falta repetir com o controle físico.
+
+### Launcher de gerenciamento em 24/12
+
+`xone-launcher.exe` é a janela de gerenciamento, separada da dash. Ela é desenhada pelo XAML do Windows (`Windows.UI.Xaml`), a mesma tecnologia da dash original, dentro de uma janela comum. Não registra pacote e não traz biblioteca nova. O projeto de referência usa uma interface própria em Direct3D 12 com DirectWrite, que não foi adotada.
+
+- **Jogos:** adicionar pasta, ver a arte do pacote, jogar, abrir a pasta dos saves e remover da lista, sem tocar nos arquivos.
+- **Perfis:** criar e escolher.
+- **Sistema:** abrir e preparar a dash, ligar o driver gráfico original, sons e idioma.
+
+"Jogar" executa `xone-native play <jogo>`: a dash original abre, e o próprio servidor de lançamentos do console recebe o pedido, como quando ela mesma abre um jogo. A opção do driver fica no estado do console (`original_driver`, desligada por padrão) e vale também para os jogos abertos pela dash; uma `XONE_ERA_ORIGINAL_DRIVER` já definida tem prioridade. Ao abrir, o launcher confere de novo os jogos que uma versão anterior marcou como incompletos: era o caso do FH2, que hoje carrega inteiro. Com a dash aberta, ele não altera nada.
+
+Testado em pastas de dados separadas: criar perfil, adicionar e remover o Sonic Mania, trocar idioma, navegar por teclado, preparar a dash pela janela e abrir o Sonic pelo launcher, também com o driver original, até a tela de título, com a volta ao launcher ao fechar. O controle é lido pelo XInput e ainda não foi testado com um controle físico. Os modos Fiel e Enhanced entram aqui quando existirem.
 
 ### Bibliotecas originais nos jogos em 22/12
 
@@ -64,7 +78,7 @@ O que elas pedem é respondido por `title_module_calls.cpp`: módulos que o Wind
 
 O `kernelx` original importa só o `ntdll`. O `ntdll` do pacote não serve, porque os números de chamada ao núcleo dele são outros. Recebe de nós as tabelas de idioma que o núcleo do console deixa no processo, e os objetos com nome ficam na sessão do usuário, não na área global do Windows. Ficam com o Windows as funções `Fls*` e de fibers (o Windows novo mudou o formato interno que o original lê) e o tratamento de exceção não capturada (o original trocaria o do processo inteiro). Como no console, `GetDateFormat*`, `GetTimeFormat*` e as funções de console de texto não fazem nada.
 
-As funções de arquivo também são as do original. A proteção das pastas e dos saves fica embaixo delas, nas chamadas ao `ntdll` (`title_files.cpp`): `GAME:\`, `T:\` e `/pasta` viram a pasta do pacote ou do save na tradução do nome, e criar, gravar, renomear, apagar ou mudar um arquivo só é aceito dentro do save, conferido no nome e de novo no arquivo aberto. Links, fluxos alternativos, outros nomes de dispositivo e abertura por identificador são recusados. Um caminho recusado agora dá o erro do original, "caminho não encontrado". `xboxone_era_loader_tests --storage-rules <pacote>/EmbeddedXvd/Windows/System32` repete os testes de proteção sobre o `kernelx` de um jogo; passaram com o do Sonic e o do FH2. No FH2, com save de teste e controle sintético, a versão nova chegou à direção no túnel e ficou equivalente à anterior rodando ao lado (1,56 e 1,38 quadros por segundo, com as duas dividindo a placa e a memória do PC quase no limite). Foi um trecho curto: o menu de pausa abriu nas duas, por causa não confirmada. A abertura pela dash original não foi repetida depois da troca dos arquivos.
+As funções de arquivo também são as do original. A proteção das pastas e dos saves fica embaixo delas, nas chamadas ao `ntdll` (`title_files.cpp`): `GAME:\`, `T:\` e `/pasta` viram a pasta do pacote ou do save na tradução do nome, e criar, gravar, renomear, apagar ou mudar um arquivo só é aceito dentro do save, conferido no nome e de novo no arquivo aberto. Links, fluxos alternativos, outros nomes de dispositivo e abertura por identificador são recusados. Um caminho recusado agora dá o erro do original, "caminho não encontrado". `xboxone_era_loader_tests --storage-rules <pacote>/EmbeddedXvd/Windows/System32` repete os testes de proteção sobre o `kernelx` de um jogo; passaram com o do Sonic e o do FH2. No FH2, com save de teste e controle sintético, a versão nova chegou à direção no túnel e ficou equivalente à anterior rodando ao lado (1,56 e 1,38 quadros por segundo, com as duas dividindo a placa e a memória do PC quase no limite). Foi um trecho curto: o menu de pausa abriu nas duas. A abertura pela dash original não foi repetida depois da troca dos arquivos.
 
 Continua nossa a memória do `kernelx`, além de `d3d11_x`, `acphal` e as classes `Windows.Xbox.*`; são do Windows `combase`, `mfplat`, `mfreadwrite`, `ws2_32`, `bcrypt` e o acesso ao áudio, porque as originais chegam a serviços, decodificadores e drivers do console. O próximo passo possível no `kernelx` é a memória, que pede tipos do Xbox que o Windows recusa e é a base da parte gráfica. A parte gráfica original está na seção seguinte.
 
@@ -72,11 +86,37 @@ Continua nossa a memória do `kernelx`, além de `d3d11_x`, `acphal` e as classe
 
 Com `XONE_ERA_ORIGINAL_DRIVER=1`, o jogo usa os próprios `d3d11_x.dll` e `umd.dll`, sem alteração. Eles produzem os comandos da GPU do Xbox, e `src/graphics/original` os traduz para Direct3D 12; os shaders vêm do DXBC do próprio jogo. É o sucessor aprovado do vínculo atual, que continua sendo o padrão até o mantenedor trocar.
 
-Na RTX 4070, FH2 na estrada até o festival, com cerca de 4.240 draws por quadro: 22 a 25 FPS em duas corridas, contra 2,1 a 2,7 do vínculo atual em outro trecho (tabela abaixo). Imagem e sombras corretas nas capturas conferidas. Ainda há pausas ao carregar trechos novos. Sonic Mania chega à primeira fase com as mesmas cores do vínculo atual. Não foram testados outros jogos nem uma sessão longa.
+A tradução ocupa vários núcleos: uma thread lê os comandos do jogo, outra os traduz (`render_queue.h`) e uma terceira os grava no Direct3D 12 (`command_stream.h`). Grupos de threads traduzem shaders e compilam pipelines antes do primeiro uso, preparam texturas e dados compactados e abrem memória da placa, e três perguntam ao Windows, adiantadas, que memória o jogo escreveu (`write_watch.h`). Texturas dividem blocos de memória da placa e são liberadas após 300 quadros sem uso.
 
-Ainda não traduzidos, e informados no log quando um jogo os pede: tessellation, stream output, desenho indireto múltiplo, segundo plano de vídeo, fila de compute, buffers em ESRAM, a opção `0x400000` da swapchain e parte das cópias do motor de cópia (LZ e janelas em blocos). Superfícies desenhadas pela GPU não voltam para a memória que o processador lê. No FH2 aparece "texture seen with another shape" em alguns endereços, sem defeito visível localizado.
+As texturas do Xbox são desembaralhadas por um mapa de blocos 8x8, montado com os endereços da XG original e recusado quando a superfície não segue o padrão; aí vale a cópia da XG. No teste contra a XG original, os bytes foram iguais nos dois sentidos e o tempo caiu de 1.105 para 127 ms, já com a montagem dos mapas. O aplicativo pede ao Windows o relógio de 1 ms: sem isso, um `Sleep(1)` do jogo levava 15 ms.
 
-`xboxone_era_loader_tests --original-driver <pacote>/EmbeddedXvd/Windows/System32` desenha uma cena pelo driver do pacote e confere os pixels e a memória. Exige a placa de vídeo e um pacote com o driver 6.2.11295.
+Na RTX 4070, FH2 em corridas de piloto automático de 24/12, com o perfilador ligado e o jogo limitado a 30 FPS. Os valores são por janela de 5 s:
+
+| | Antes | Depois |
+|---|---:|---:|
+| Chegada à estrada (FPS) | 19,2 | 27,8 |
+| Pior quadro da chegada (ms) | 445 | 196 |
+| Direção (FPS) | 25,0 a 29,3 | 27,5 a 29,7 |
+| Pior quadro ao dirigir (ms) | 46 a 161 | 62 a 173 |
+
+É uma corrida de cada lado, com trajetos diferentes: na última o carro não parou no muro. A média subiu, mas ainda há engasgos isolados de 97 a 173 ms ao dirigir; no de 135 ms o tradutor ficou ocioso quase todo o tempo, esperando o jogo. O driver da NVIDIA pode pausar cerca de 0,5 s ao compilar certos shaders pela primeira vez.
+
+Defeitos visuais corrigidos no FH2, conferidos em capturas da mesma estrada contra o vínculo atual: serrilhado (os programas do jogo leem HTILE, FMASK e stencil para suavizar bordas, e a tradução não os fornecia; faltava também alpha to coverage) e ausência das sombras do sol (os amostradores de comparação eram criados como comuns quando o jogo entrega o shader sem a lista de recursos; um mapa de sombra que reaproveita memória de textura também não era limpo). Sonic Mania, com save novo nos dois caminhos, mostra as mesmas cenas e cores do vínculo atual, dos logotipos à abertura em Angel Island. Não foram testados outros jogos nem uma sessão longa.
+
+Em 24/12 foram corrigidos dois defeitos achados pelo mantenedor no FH2:
+
+- **O jogo fechava sozinho.** Uma textura BC5 antiga ficava registrada no endereço que o jogo já usava para outra, RGBA8; a cópia entre as duas era inválida e o Direct3D 12 removia a placa. A busca por endereço agora só aceita a textura que combina em formato e tamanho.
+- **Desfoque quebrado.** Só as 64 linhas do topo recebiam o desfoque de movimento, com um corte reto. O `umd.dll` pede ao sistema uma janela para os 32 MiB de ESRAM (pedido `0x198`, tipo `0x80000002`), e a resposta era memória comum. Os programas do jogo liam ali o HTILE vazio e perdiam profundidade e stencil no resto da tela. A janela agora mostra a ESRAM real, a mesma que o jogo mapeia. O tradutor usa um endereço só para cada pedaço dela, e a placa a acessa diretamente. O HTILE e o FMASK são escritos na ordem dos comandos da GPU. Na estrada, o desfoque ficou contínuo, com o carro nítido, e a fumaça passou a se misturar com a cena.
+
+Com as duas correções, uma corrida na mesma estrada ficou entre 28,6 e 30 FPS por janela de 5 s, com três quadros isolados de 93 a 192 ms. Duas rodadas de 100 s com cópias do save que fechava foram até o fim, no mapa do festival; dirigir a partir desse save não foi testado.
+
+As correções estão na tradução e valem para os futuros modos Fiel e Enhanced, que ainda não existem como opção. A abertura do FH2 é um vídeo Bink (`IE_opening.bk2`): as manchas de compressão na fumaça aparecem nos dois caminhos, e a imagem dupla na troca de cena é a transição do próprio vídeo.
+
+Quando a placa é perdida, o log diz a causa. `XONE_ERA_D3D12_DEBUG=2` acrescenta os últimos comandos da GPU, e `=1` liga também a validação do Direct3D 12.
+
+Ainda não traduzidos, e informados no log quando um jogo os pede: tessellation, stream output, desenho indireto múltiplo, segundo plano de vídeo, fila de compute, a opção `0x400000` da swapchain e parte das cópias do motor de cópia (LZ e janelas em blocos). Superfícies desenhadas pela GPU não voltam para a memória que o processador lê. No FH2 aparece "texture seen with another shape" em alvos de pós-processamento que mudam de tamanho, sem defeito visível localizado.
+
+`xboxone_era_loader_tests --original-driver <pacote>/EmbeddedXvd/Windows/System32` desenha uma cena pelo driver do pacote e confere os pixels e a memória, inclusive a ESRAM vista pelo jogo e pelo driver. Exige a placa de vídeo e um pacote com o driver 6.2.11295.
 
 ### Constantes, Flush e PIX no FH2
 

@@ -48,6 +48,8 @@ xone-native import /path/to/games
 xone-native
 ```
 
+`xone-launcher` does the same from a window: it adds games, chooses the profile, prepares the dashboard, chooses the graphics driver and starts a title through the dashboard.
+
 Titles start from the dashboard through `xone-era`, which must be built next to `xone-native` (MSVC x64), and stay in place. The Guide button opens the console's own Guide over the dashboard or a running title; its Home entry, or Home on the keyboard, returns to the dashboard. Accounts, the network and the store do not work. Profiles, the library and title saves live in `%LOCALAPPDATA%\xone-native` (override with `XONE_NATIVE_HOME`).
 
 There are **no downloadable user releases** at this stage. Do not present the repository source archive as a playable application.

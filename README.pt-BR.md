@@ -50,6 +50,8 @@ xone-native import /caminho/para/jogos
 xone-native
 ```
 
+O `xone-launcher` faz o mesmo por uma janela: adiciona jogos, escolhe o perfil, prepara a dash, escolhe o driver gráfico e inicia um jogo pela dash.
+
 Os títulos iniciam pela dashboard através do `xone-era`, que precisa estar compilado ao lado do `xone-native` (MSVC x64), e permanecem na pasta de origem. O botão Guia abre o Guide original do console sobre a dashboard ou o título em execução; "Início", nele, ou Home no teclado, volta para a dashboard. Contas, rede e loja não funcionam. Perfis, biblioteca e saves ficam em `%LOCALAPPDATA%\xone-native` (altere com `XONE_NATIVE_HOME`).
 
 [Documentação](docs/README.md) · [Progresso](docs/M1-STATUS.md) · [Contribuir](CONTRIBUTING.md)

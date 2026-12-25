@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <thread>
 #include <utility>
@@ -341,6 +342,18 @@ template <class Check> void memory(const Check& check) {
     }
     check(ready, "work for the GPU is prepared");
     if (!ready) return;
+    // Giving it back waits for the GPU. The title's other threads allocate meanwhile and must not wait with it.
+    using Clock = std::chrono::steady_clock;
+    const auto since = [](Clock::time_point start) { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); };
+    std::atomic<bool> over{false};
+    double kept = 0, waited = 0;
+    std::thread other([&] {
+        while (!over) {
+            const auto start = Clock::now();
+            if (void* const page = allocate(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) release(page, 0, MEM_RELEASE);
+            waited = (std::max)(waited, since(start));
+        }
+    });
     bool given = true;
     UINT64 sent = 0;
     for (SIZE_T i = 0; i < pieces; ++i) {
@@ -348,8 +361,15 @@ template <class Check> void memory(const Check& check) {
         queue->ExecuteCommandLists(1, work);
         queue->Signal(fence.Get(), ++sent);
         auto piece = reinterpret_cast<std::uintptr_t>(at + i * block);
-        given = given && allocate(at + i * block, block, graphics_memory | MEM_COMMIT, PAGE_READWRITE) && prepare_title_memory_buffer(piece, device.Get(), 0) && release(at + i * block, block, MEM_DECOMMIT);
+        given = given && allocate(at + i * block, block, graphics_memory | MEM_COMMIT, PAGE_READWRITE) && prepare_title_memory_buffer(piece, device.Get(), 0);
+        const auto start = Clock::now();
+        given = given && release(at + i * block, block, MEM_DECOMMIT);
+        kept = (std::max)(kept, since(start));
     }
+    over = true;
+    other.join();
+    std::printf("memory given back in %.1f ms at most; another thread waited %.1f ms at most\n", kept, waited);
+    check(waited < 5 || waited < kept / 2, "one thread giving memory back does not hold up the others");
     check(given, "memory the GPU could have used is given back while it works");
     fence->SetEventOnCompletion(sent, nullptr);
     original::wait_idle();

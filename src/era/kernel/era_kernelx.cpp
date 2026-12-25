@@ -359,6 +359,7 @@ struct GpuBacking {
     unsigned gpu_pins = 0;
     bool watched=false; // Windows notes which pages the processor writes: the original graphics driver's memory only
     bool known=false; // to the renderer
+    bool opening=false; // for the GPU, by a thread that let memory_mutex go: it stays until that is done
     bool vacant=false; // the title does not have it now: see keep_spare
     ULONGLONG committed_at=0; // GetTickCount64
     bool transport_only=false; // No guest raw binding has fixed the canonical buffer capabilities yet.
@@ -610,7 +611,11 @@ void* allocate_xmem_default(SIZE_T size, ULONGLONG attributes,bool host_shadow) 
 // blocks among small requests; the pages it asks for are this runtime's (title_kernel.cpp).
 template<class Function> Function original_xmem(const char* name,ULONGLONG attributes) {
     const auto type=(attributes>>29)&15;
-    return type>=1 && type<=6 && graphics::original::enabled() && uses_title_kernel() ? reinterpret_cast<Function>(resolve_title_kernel(name)) : nullptr;
+    if(type<1 || type>6 || !graphics::original::enabled() || !uses_title_kernel())return nullptr;
+    static std::atomic<Function> known{nullptr}; // one per name: the two functions differ in type; never unloaded
+    auto function=known.load(std::memory_order_acquire);
+    if(!function){function=reinterpret_cast<Function>(resolve_title_kernel(name));known.store(function,std::memory_order_release);}
+    return function;
 }
 void* WINAPI era_XMemAllocDefault(SIZE_T size,ULONGLONG attributes) {
     if(const auto original=original_xmem<XAlloc>("XMemAllocDefault",attributes))return original(size,attributes);
@@ -684,7 +689,9 @@ bool coalesce_placeholder(void* address, SIZE_T size) {
     if (info.RegionSize == size && info.BaseAddress == address) return true;
     return VirtualFree(address, size, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != FALSE;
 }
-bool unmap_graphics_backing(std::uintptr_t address, GpuBacking& backing) {
+// Windows takes long over memory the GPU had. Unless the caller's caller holds the lock too, other threads go on
+// meanwhile: GpuRelease marked the piece, so nobody else takes it for one that is there.
+bool unmap_graphics_backing(std::uintptr_t address, GpuBacking& backing, std::unique_lock<std::recursive_mutex>* lock = nullptr) {
     MemoryTiming unmap_time(48);
     std::vector<GpuWindow*> aliases;
     const HRESULT synchronized=reset_gpu_tracking(address,backing.size,aliases);
@@ -694,8 +701,14 @@ bool unmap_graphics_backing(std::uintptr_t address, GpuBacking& backing) {
     backing.buffer.Reset(); backing.heap.Reset(); backing.device.Reset();
     if (backing.watched) {
         // Memory opened for the GPU a moment ago stays, even unused, until the work the GPU had by then is done.
-        for (const ULONGLONG start = GetTickCount64(); !VirtualFree(reinterpret_cast<void*>(address), backing.size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER); Sleep(1))
-            if (GetLastError() != ERROR_INVALID_PARAMETER || GetTickCount64() - start > 5000) return false;
+        const SIZE_T bytes = backing.size;
+        if (lock) lock->unlock();
+        bool gone = false;
+        for (const ULONGLONG start = GetTickCount64(); !(gone = VirtualFree(reinterpret_cast<void*>(address), bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)); Sleep(1))
+            if (GetLastError() != ERROR_INVALID_PARAMETER || GetTickCount64() - start > 5000) break;
+        const DWORD error = GetLastError();
+        if (lock) lock->lock();
+        if (!gone) { SetLastError(error); return false; }
     } else {
         const auto unmap = host_unmap2();
         if (!unmap) { SetLastError(ERROR_NOT_SUPPORTED); return false; }
@@ -972,7 +985,8 @@ LPVOID WINAPI era_VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD pr
 // Windows keeps private memory in place while the GPU can still reach it, so the renderer lets go of it first. The
 // buffers stay away until this ends: with the memory gone, or with the call refused and everything as before.
 struct GpuRelease {
-    std::vector<std::uintptr_t> commits;
+    std::vector<std::uintptr_t> commits, known;
+    bool taken = false; // another thread is giving it back
     static GpuBacking* find(std::uintptr_t at) {
         auto region = title_regions.upper_bound(at);
         if (region == title_regions.begin()) return nullptr;
@@ -981,23 +995,34 @@ struct GpuRelease {
         return commit != region->second.commits.end() ? &commit->second : region->first == at ? &region->second : nullptr;
     }
     GpuRelease(std::uintptr_t at, SIZE_T size, DWORD type) {
-        if (!release_gpu_memory) return;
+        if (!graphics::original::enabled() || (type != MEM_DECOMMIT && type != MEM_RELEASE)) return;
         {
-            std::lock_guard lock(memory_mutex);
-            auto region = title_regions.upper_bound(at);
-            if (region == title_regions.begin() || (type != MEM_DECOMMIT && type != MEM_RELEASE)) return;
-            --region;
-            const auto retire = [&](std::uintptr_t base, GpuBacking& memory) {
-                if (!memory.known || memory.retiring) return;
-                memory.retiring = true; memory.known = false;
+            std::unique_lock lock(memory_mutex);
+            std::vector<std::pair<std::uintptr_t, GpuBacking*>> pieces;
+            for (bool settled = false; !settled;) {
+                pieces.clear();
+                auto region = title_regions.upper_bound(at);
+                if (region == title_regions.begin()) return;
+                --region;
+                if (type == MEM_RELEASE && region->first == at && region->second.commits.empty()) pieces.emplace_back(at, &region->second);
+                for (auto& [base, commit] : region->second.commits) if (type == MEM_RELEASE || (base >= at && base - at < size)) pieces.emplace_back(base, &commit);
+                settled = std::ranges::none_of(pieces, [](const auto& piece) { return piece.second->opening; });
+                if (!settled) memory_changed.wait(lock);
+            }
+            if ((taken = std::ranges::any_of(pieces, [](const auto& piece) { return piece.second->retiring; }))) return;
+            for (const auto& [base, memory] : pieces) {
                 commits.push_back(base);
-            };
-            if (type == MEM_RELEASE && region->first == at) retire(at, region->second);
-            for (auto& [base, commit] : region->second.commits) if (type == MEM_RELEASE || (base >= at && base - at < size)) retire(base, commit);
+                if (memory->known) known.push_back(base);
+                memory->retiring = true; memory->known = false;
+            }
         }
-        for (const auto base : commits) release_gpu_memory(base);
+        if (release_gpu_memory) for (const auto base : known) release_gpu_memory(base);
+        std::vector<GpuBacking> closed; // the GPU's side goes away outside the lock
         std::lock_guard lock(memory_mutex);
-        for (const auto base : commits) if (auto* const memory = find(base)) { memory->buffer.Reset(); memory->heap.Reset(); memory->device.Reset(); }
+        for (const auto base : commits) if (auto* const memory = find(base); memory && memory->buffer) {
+            auto& last = closed.emplace_back(GpuBacking{memory->size});
+            last.buffer.Swap(memory->buffer); last.heap.Swap(memory->heap); last.device.Swap(memory->device);
+        }
     }
     ~GpuRelease() {
         if (commits.empty()) return;
@@ -1019,7 +1044,8 @@ BOOL free_title_memory(LPVOID address, SIZE_T size, DWORD type) {
         const auto drained=drain_pending_gpu_range(reinterpret_cast<std::uintptr_t>(address),size);
         if(FAILED(drained)){SetLastError(HRESULT_CODE(drained));return FALSE;}
     }
-    std::lock_guard lock(memory_mutex);
+    if (released_first.taken) { SetLastError(ERROR_INVALID_ADDRESS); return FALSE; }
+    std::unique_lock lock(memory_mutex);
     const auto at = reinterpret_cast<std::uintptr_t>(address);
     auto region = title_regions.upper_bound(at);
     if (region == title_regions.begin()) { SetLastError(ERROR_INVALID_ADDRESS); return FALSE; }
@@ -1032,6 +1058,7 @@ BOOL free_title_memory(LPVOID address, SIZE_T size, DWORD type) {
         (type != MEM_RELEASE && type != MEM_DECOMMIT)) {
         SetLastError(ERROR_INVALID_PARAMETER); return FALSE;
     }
+    auto* const apart = region->second.host_shadow ? nullptr : &lock; // that kind is given back under the lock
     if(graphics_decommit)for(const auto& [range,window]:region->second.engaged_windows()) {
         if(offset<range.first+range.second && range.first<offset+size &&
             (window->active || window->cpu || window->preparing || window->completing)) {
@@ -1044,7 +1071,7 @@ BOOL free_title_memory(LPVOID address, SIZE_T size, DWORD type) {
             auto commit = commits.find(at);
             if (commit == commits.end() || commit->second.size != size) { SetLastError(ERROR_NOT_SUPPORTED); return FALSE; }
             if (commit->second.gpu_pins) { SetLastError(ERROR_BUSY); return FALSE; }
-            if (!unmap_graphics_backing(at, commit->second)) return FALSE;
+            if (!unmap_graphics_backing(at, commit->second, apart)) return FALSE;
             ++region->second.residency_generation;
             if (commit->second.esram_page == UINT_MAX) {
                 region->second.physical_bytes -= commit->second.size;
@@ -1057,7 +1084,7 @@ BOOL free_title_memory(LPVOID address, SIZE_T size, DWORD type) {
             if (commit.gpu_pins) { SetLastError(ERROR_BUSY); return FALSE; }
         while (!commits.empty()) {
             auto commit = commits.begin();
-            if (!unmap_graphics_backing(commit->first, commit->second)) return FALSE;
+            if (!unmap_graphics_backing(commit->first, commit->second, apart)) return FALSE;
             ++region->second.residency_generation;
             if (commit->second.esram_page == UINT_MAX) {
                 region->second.physical_bytes -= commit->second.size;
@@ -1104,11 +1131,15 @@ std::wstring full_path(LPCWSTR path) {
     while (end > 3 && end != std::wstring::npos) {
         const auto prefix = out.substr(0, end);
         const std::wstring extended = prefix.starts_with(L"\\\\") ? L"\\\\?\\UNC\\" + prefix.substr(2) : L"\\\\?\\" + prefix;
-        const DWORD capacity = GetLongPathNameW(extended.c_str(), nullptr, 0);
-        if (capacity) {
-            std::wstring expanded(capacity, L'\0');
-            const DWORD length = GetLongPathNameW(extended.c_str(), expanded.data(), capacity);
-            if (!length || length >= capacity) return {};
+        // Windows searches every folder of the path for this, so ask once where the answer fits.
+        std::wstring expanded(extended.size() + MAX_PATH, L'\0');
+        DWORD length = GetLongPathNameW(extended.c_str(), expanded.data(), static_cast<DWORD>(expanded.size()));
+        if (length >= expanded.size()) {
+            expanded.resize(length);
+            length = GetLongPathNameW(extended.c_str(), expanded.data(), length);
+            if (!length || length >= expanded.size()) return {};
+        }
+        if (length) {
             expanded.resize(length);
             if (expanded.starts_with(L"\\\\?\\UNC\\")) expanded = L"\\\\" + expanded.substr(8);
             else if (expanded.starts_with(L"\\\\?\\")) expanded.erase(0, 4);
@@ -1521,25 +1552,44 @@ bool title_large_pages(const void* address) {
     std::lock_guard lock(memory_mutex);auto found=title_regions.upper_bound(at);if(found==title_regions.begin())return false;--found;
     return at-found->first<found->second.size && found->second.large_pages;
 }
+// Opening memory for the GPU pins all of it, which takes Windows long; the title allocates meanwhile.
+static HRESULT open_title_memory(std::unique_lock<std::recursive_mutex>& lock,const TitleRegion& region,GpuBacking& memory,std::uintptr_t base,ID3D12Device* device) {
+    if(memory.buffer || !memory.watched || region.xmem || region.host_shadow) // those two are given back under the lock
+        return import_existing_gpu_buffer(memory,base,device,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,true);
+    GpuBacking opened{memory.size};opened.watched=true;
+    memory.opening=true;lock.unlock();
+    const auto hr=import_existing_gpu_buffer(opened,base,device,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,true);
+    lock.lock();memory.opening=false;
+    if(SUCCEEDED(hr)) {
+        memory.heap=std::move(opened.heap);memory.buffer=std::move(opened.buffer);
+        memory.device=std::move(opened.device);memory.initial_state=opened.initial_state;
+    }
+    memory_changed.notify_all();return hr;
+}
 HRESULT title_memory_buffer(const void* address,ID3D12Device* device,Microsoft::WRL::ComPtr<ID3D12Resource>& buffer,UINT64& offset) {
     const auto at=reinterpret_cast<std::uintptr_t>(address);
-    std::lock_guard lock(memory_mutex);
+    std::unique_lock lock(memory_mutex);
     if(esram.holds(at)) {
         const auto hr=import_existing_gpu_buffer(esram.whole,esram.place,device,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,true);
         if(FAILED(hr))return hr;
         buffer=esram.whole.buffer;offset=at-esram.place;return S_OK;
     }
-    auto found=title_regions.upper_bound(at);if(found==title_regions.begin())return E_INVALIDARG;--found;
-    if(at-found->first>=found->second.size)return E_INVALIDARG;
-    auto base=found->first;GpuBacking* backing=&found->second;
-    if(found->second.graphics) {
-        auto commit=found->second.commits.upper_bound(at);if(commit==found->second.commits.begin())return E_INVALIDARG;--commit;
-        if(at-commit->first>=commit->second.size)return E_INVALIDARG;
-        base=commit->first;backing=&commit->second;
+    std::uintptr_t base=0;GpuBacking* backing=nullptr;const TitleRegion* region=nullptr;
+    for(;;) {
+        auto found=title_regions.upper_bound(at);if(found==title_regions.begin())return E_INVALIDARG;--found;
+        if(at-found->first>=found->second.size)return E_INVALIDARG;
+        base=found->first;backing=&found->second;region=&found->second;
+        if(found->second.graphics) {
+            auto commit=found->second.commits.upper_bound(at);if(commit==found->second.commits.begin())return E_INVALIDARG;--commit;
+            if(at-commit->first>=commit->second.size)return E_INVALIDARG;
+            base=commit->first;backing=&commit->second;
+        }
+        if(backing->retiring)return E_INVALIDARG; // on its way out
+        if(backing->esram_page!=UINT_MAX)return DXGI_ERROR_UNSUPPORTED;
+        if(!backing->opening)break;
+        memory_changed.wait(lock); // another thread opens it; look again, it may be gone
     }
-    if(backing->retiring)return E_INVALIDARG; // on its way out
-    if(backing->esram_page!=UINT_MAX)return DXGI_ERROR_UNSUPPORTED;
-    const auto hr=import_existing_gpu_buffer(*backing,base,device,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,true);
+    const auto hr=open_title_memory(lock,*region,*backing,base,device);
     if(FAILED(hr))return hr;
     backing->known=true;buffer=backing->buffer;offset=at-base;return S_OK;
 }
@@ -1591,15 +1641,15 @@ bool title_memory_block(std::uintptr_t first, std::uintptr_t end, TitleMemoryBlo
     return false;
 }
 bool prepare_title_memory_buffer(std::uintptr_t& from, ID3D12Device* device, ULONGLONG age) {
-    std::lock_guard lock(memory_mutex);
+    std::unique_lock lock(memory_mutex);
     auto region = title_regions.upper_bound(from);
     if (region != title_regions.begin()) --region;
     for (; region != title_regions.end(); ++region)
         for (auto commit = region->second.commits.lower_bound(from); commit != region->second.commits.end(); ++commit) {
             auto& memory = commit->second;
-            if (!memory.watched || memory.buffer || memory.retiring || GetTickCount64() - memory.committed_at < age) continue;
+            if (!memory.watched || memory.buffer || memory.opening || memory.retiring || GetTickCount64() - memory.committed_at < age) continue;
             from = commit->first + memory.size;
-            (void)import_existing_gpu_buffer(memory, commit->first, device, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true); // a failure shows when it is used
+            (void)open_title_memory(lock, region->second, memory, commit->first, device); // a failure shows when it is used
             return true;
         }
     return false;

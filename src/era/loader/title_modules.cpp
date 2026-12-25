@@ -8,6 +8,7 @@
 #include "xboxone_native/appmodel.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -33,6 +34,7 @@ struct Module {
 };
 std::recursive_mutex guard; // mapping a library maps the ones it imports
 std::filesystem::path folder;
+std::atomic<bool> has_kernel{false}; // asked with every graphics allocation
 // Never unloaded: threads of the title may still run in them while the process ends.
 std::vector<std::unique_ptr<Module>>& modules() { static auto* const all = new std::vector<std::unique_ptr<Module>>; return *all; }
 std::vector<Module*> order; // a library comes after the ones it imports
@@ -74,6 +76,7 @@ Module* module_of(HMODULE handle) {
 void bind_title_modules(const std::wstring& system32) {
     const std::lock_guard lock(guard);
     folder = system32;
+    has_kernel = !folder.empty() && GetFileAttributesW(detail::file_path(folder / kernel).c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 SystemVersion title_system_version() {
@@ -110,10 +113,7 @@ HMODULE load_title_module(std::wstring_view name) {
     return module->usable && initialize_title_modules() ? reinterpret_cast<HMODULE>(module->image.base()) : nullptr;
 }
 
-bool uses_title_kernel() {
-    const std::lock_guard lock(guard);
-    return !folder.empty() && GetFileAttributesW(detail::file_path(folder / kernel).c_str()) != INVALID_FILE_ATTRIBUTES;
-}
+bool uses_title_kernel() { return has_kernel; }
 
 void* resolve_title_kernel(std::string_view name) {
     const Module* const module = module_for(kernel, folder);

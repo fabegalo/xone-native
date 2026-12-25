@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iostream>
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <cstdlib>
 
@@ -166,6 +167,24 @@ int wmain(int argc,wchar_t** argv)try{
             auto child_space=space(statics.Get(),child_user.Get(),L"owned-test-scid");auto child_save=container(child_space.Get(),L"Saves");
             check(status(read(child_save.Get(),reads))==S_OK&&bytes(target)[0]==15,"the child exit drained its last accepted save to actual disk");
         }
+        // Titles save while they draw: with everything known, accepting one more save looks at no other container's data or path.
+        std::vector<ComPtr<IInspectable>> many;auto large=winrt::single_threaded_map<winrt::hstring,IBuffer>();
+        Buffer megabyte(1u<<20);megabyte.Length(1u<<20);std::memset(bytes(megabyte),0x5a,1u<<20);large.Insert(L"state",megabyte);
+        ComPtr<IInspectable> player;winrt::check_hresult(xboxone::era::title_local_user(reinterpret_cast<void**>(player.GetAddressOf())));
+        auto crowded=space(statics.Get(),player.Get(),L"crowded-test-scid");
+        for(unsigned i=0;i<48;++i){many.push_back(container(crowded.Get(),winrt::hstring(L"slot"+std::to_wstring(i))));check(status(update(many.back().Get(),large))==S_OK,"a crowded space accepts another container");}
+        winrt::check_hresult(xboxone::era::flush_connected_storage());
+        values.Clear();values.Insert(L"state",blob({1}));std::vector<double> took;
+        for(unsigned i=0;i<9;++i){const auto start=std::chrono::steady_clock::now();check(status(update(many.front().Get(),values))==S_OK,"a small save among many is accepted");
+            took.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());}
+        std::sort(took.begin(),took.end());std::cout<<"a save among 48 containers is accepted in "<<took[4]<<" ms\n";
+        winrt::check_hresult(xboxone::era::set_title_storage_root(root.wstring()));
+        winrt::check_hresult(xboxone::era::title_local_user(reinterpret_cast<void**>(player.ReleaseAndGetAddressOf())));
+        const auto cold=std::chrono::steady_clock::now();
+        auto again=space(statics.Get(),player.Get(),L"crowded-test-scid");auto slot=container(again.Get(),L"slot0");
+        check(status(update(slot.Get(),values))==S_OK,"the first save of a session among many is accepted");
+        std::cout<<"the first one of a session in "<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-cold).count()<<" ms\n";
+        check(took[4]<4,"accepting a save does not hold the title's thread for a frame");
         winrt::check_hresult(xboxone::era::set_title_storage_root(L""));
         std::cout<<"worker checks "<<failures<<'\n';return failures?1:0;
     }
@@ -260,6 +279,15 @@ int wmain(int argc,wchar_t** argv)try{
         check(!xboxone::era::title_writable_path((alias/L"not-created"/L"blob").wstring()),
             "a reparse ancestor is refused even when later path components do not exist");
         check(RemoveDirectoryW(alias.c_str())!=FALSE,"owned reparse control is removed without following its target");
+        // The same link in place of each folder of a container: its data is refused, however good it is.
+        for(const auto& folder:{first_revision/L"data",first_revision,first_revision.parent_path(),saved}){
+            const auto aside=root/L"owned-aside";fs::rename(folder,aside);
+            check(CreateSymbolicLinkW(folder.c_str(),aside.c_str(),SYMBOLIC_LINK_FLAG_DIRECTORY|SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)!=FALSE,"owned link stands in for a folder");
+            winrt::check_hresult(xboxone::era::close_connected_storage());winrt::check_hresult(xboxone::era::begin_connected_storage(true));
+            check(status(read(save.Get(),reads))==E_ACCESSDENIED,"a container that leads elsewhere is refused");
+            check(RemoveDirectoryW(folder.c_str())!=FALSE,"owned link is removed");fs::rename(aside,folder);
+        }
+        winrt::check_hresult(xboxone::era::close_connected_storage());winrt::check_hresult(xboxone::era::begin_connected_storage(true));
     }else std::cout<<"reparse control unavailable, Win32 "<<GetLastError()<<'\n';
     Buffer tiny(2);tiny.Length(2);bytes(tiny)[0]=0xcc;reads.Clear();reads.Insert(L"state",tiny);
     check(status(read(save.Get(),reads))==HRESULT(0x80830007) && bytes(tiny)[0]==0xcc && tiny.Length()==2,"short output is rejected without partial copy");

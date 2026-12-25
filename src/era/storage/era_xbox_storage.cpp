@@ -16,6 +16,8 @@
 #include <wrl/client.h>
 #include <wrl/wrappers/corewrappers.h>
 #include <atomic>
+#include <deque>
+#include <optional>
 #include <algorithm>
 #include <map>
 #include <memory>
@@ -77,6 +79,12 @@ std::wstring digest(const std::wstring& text) {
 void allowed(const std::filesystem::path& path) {
     if(!title_writable_path(path.wstring()))winrt::throw_hresult(E_ACCESSDENIED);
 }
+// The same for something in a folder that passed: only the thing itself can still lead elsewhere. Checking the
+// whole path again for every file of every container held a title's first save up for a second.
+void contained(const std::filesystem::path& path) {
+    const DWORD attributes=GetFileAttributesW(path.c_str());
+    if(attributes!=INVALID_FILE_ATTRIBUTES && (attributes&FILE_ATTRIBUTE_REPARSE_POINT))winrt::throw_hresult(E_ACCESSDENIED);
+}
 struct Space:WinrtObject {std::atomic<ULONG> refs{1};ComPtr<IInspectable> user;std::filesystem::path directory;std::wstring scid;};
 struct StoredContainer {std::wstring name;std::filesystem::path file;};
 struct Container:WinrtObject,StoredContainer {
@@ -92,8 +100,8 @@ void append(std::vector<std::uint8_t>& bytes,const void* p,std::size_t n) {
 }
 void number(std::vector<std::uint8_t>& bytes,UINT value){append(bytes,&value,sizeof(value));}
 void name_bytes(std::vector<std::uint8_t>& bytes,const std::wstring& name){number(bytes,UINT(name.size()));append(bytes,name.data(),name.size()*sizeof(wchar_t));}
+// The caller checked the file's folder and the name is a plain one; a link in the file's place is refused here.
 std::vector<std::uint8_t> read_file(const std::filesystem::path& path,std::size_t maximum=storage_quota) {
-    allowed(path);
     const DWORD attributes=GetFileAttributesW(path.c_str());
     if(attributes!=INVALID_FILE_ATTRIBUTES && (attributes&FILE_ATTRIBUTE_DIRECTORY))winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
     FileHandle file(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
@@ -144,9 +152,9 @@ std::wstring revision_name(std::uint64_t revision) {
     constexpr wchar_t hex[]=L"0123456789abcdef";std::wstring name(16,L'0');
     for(unsigned i=0;i<16;++i){name[15-i]=hex[revision&15];revision>>=4;}return name;
 }
-// Reference FUN_1404d9b00: only nonzero, 16-digit lowercase hexadecimal directories.
+// Reference FUN_1404d9b00: only nonzero, 16-digit lowercase hexadecimal directories. The caller checked path's folder.
 std::vector<std::uint64_t> revisions(const std::filesystem::path& path) {
-    allowed(path);std::vector<std::uint64_t> values;
+    contained(path);std::vector<std::uint64_t> values;
     const DWORD attributes=GetFileAttributesW(path.c_str());
     if(attributes==INVALID_FILE_ATTRIBUTES){const auto error=GetLastError();if(missing(HRESULT_FROM_WIN32(error)))return values;winrt::throw_hresult(HRESULT_FROM_WIN32(error));}
     if(!(attributes&FILE_ATTRIBUTE_DIRECTORY))winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
@@ -154,7 +162,7 @@ std::vector<std::uint64_t> revisions(const std::filesystem::path& path) {
         const auto name=entry.path().filename().wstring();if(name.size()!=16)continue;
         std::uint64_t revision=0;bool valid=true;
         for(const auto c:name){if(!((c>=L'0'&&c<=L'9')||(c>=L'a'&&c<=L'f'))){valid=false;break;}revision=(revision<<4)|(c<=L'9'?c-L'0':c-L'a'+10);}
-        if(!valid || !revision)continue;allowed(entry.path());
+        if(!valid || !revision)continue;contained(entry.path());
         if(entry.is_directory())values.push_back(revision);
     }
     std::sort(values.begin(),values.end(),std::greater<>());return values;
@@ -200,17 +208,18 @@ Blobs load_revision(const std::filesystem::path& directory) {
         if(!reference_blob_name(name)||!expected.emplace(name,Blob{std::string(hash),size}).second)winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
     }
     if(!text.empty())winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
-    Blobs blobs;
+    Blobs blobs;contained(directory/L"data");
     for(const auto& [name,entry]:expected){std::vector<std::uint8_t> data;
         try{data=read_file(directory/L"data"/name,entry.size);}catch(const winrt::hresult_error& error){if(!missing(error.code()))throw;winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_INVALID_DATA));}
         detail::Sha256 hash;hash.update(data);if(data.size()!=entry.size||hash.finish()!=entry.checksum)winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
         blobs.emplace(name,std::move(data));}
     try{unique_names(blobs);}catch(const winrt::hresult_error& error){if(error.code()!=E_INVALIDARG)throw;winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_INVALID_DATA));}return blobs;
 }
+// The caller passed self->file through allowed().
 Blobs load_from_disk(StoredContainer* self,std::wstring* loaded_name=nullptr,bool* published=nullptr) {
     if(published)*published=false;
     const auto root=revision_root(self);const auto catalog=root/L"name";
-    allowed(root);const DWORD attributes=GetFileAttributesW(root.c_str());
+    contained(root);const DWORD attributes=GetFileAttributesW(root.c_str());
     if(attributes!=INVALID_FILE_ATTRIBUTES && !(attributes&FILE_ATTRIBUTE_DIRECTORY))winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
     try {
         std::wstring name;const auto metadata=load_legacy(self,&name,&catalog);
@@ -301,6 +310,14 @@ void store(StoredContainer* self,const Blobs& blobs) {
     try{retain_recovery_revisions(directory);}catch(...){OutputDebugStringW(L"xone-era: older save revisions retained after cleanup failure\n");}
 }
 void remove_from_disk(StoredContainer* self);
+std::set<std::filesystem::path> files_on_disk(const std::filesystem::path& directory,const std::wstring& prefix) {
+    allowed(directory/L"enumeration");std::set<std::filesystem::path> files;
+    for(const auto& entry:std::filesystem::directory_iterator(directory)){
+        if((entry.path().extension()!=L".bin"&&entry.path().extension()!=L".save")||!entry.path().filename().wstring().starts_with(prefix))continue;
+        auto file=entry.path();files.insert(file.replace_extension(L".bin"));
+    }
+    return files;
+}
 
 // Reference FUN_1404e4340 coalesces dirty container snapshots on one save worker.
 // Guest buffers/COM objects never cross this boundary; only owned host data does.
@@ -312,6 +329,8 @@ struct StorageService {
         bool published=false,dirty=false,reset_disk=false;
     };
     std::map<std::filesystem::path,Entry> entries;
+    std::deque<std::pair<std::filesystem::path,std::wstring>> opened; // folders and prefixes of spaces to read ahead
+    std::set<std::pair<std::filesystem::path,std::wstring>> complete; // spaces whose containers are all in entries
     std::condition_variable changed;
     std::thread worker;
     DWORD worker_id=0;
@@ -324,17 +343,42 @@ struct StorageService {
         if(writing)winrt::check_hresult(failure);
     }
     Entry& entry(StoredContainer* container) {
-        require_open();allowed(container->file);
+        require_open();
+        // A known container is only read from memory here; every write to disk checks its path again.
         const auto found=entries.find(container->file);
         if(found!=entries.end()){
             if(!container->name.empty() && found->second.container.name!=container->name)winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
             return found->second;
         }
-        StoredContainer descriptor=*container;bool published=false;std::wstring name;
+        return entries.emplace(container->file,from_disk(*container)).first->second;
+    }
+    static Entry from_disk(StoredContainer descriptor) {
+        allowed(descriptor.file);bool published=false;std::wstring name;
         auto blobs=load_from_disk(&descriptor,descriptor.name.empty()?&name:nullptr,&published);
         if(descriptor.name.empty())descriptor.name=std::move(name);
         Entry value;value.container=std::move(descriptor);value.snapshot=std::make_shared<const Blobs>(std::move(blobs));value.published=published;
-        return entries.emplace(container->file,std::move(value)).first->second;
+        return value;
+    }
+    // A save counts what every container holds, so the worker reads them as soon as the title opens the space.
+    void open(std::filesystem::path directory,std::wstring prefix) {
+        if(closed)return;
+        opened.emplace_back(std::move(directory),std::move(prefix));changed.notify_all();
+    }
+    void read_ahead(std::unique_lock<std::mutex>& lock) {
+        const auto [directory,prefix]=std::move(opened.front());opened.pop_front();
+        lock.unlock();std::set<std::filesystem::path> files;
+        try{files=files_on_disk(directory,prefix);}catch(...){} // whoever uses the space gets the error
+        lock.lock();bool all=!files.empty();
+        for(const auto& file:files){
+            if(closed||pending()!=entries.end()){if(!closed)opened.emplace_front(directory,prefix);return;} // saves come first
+            if(entries.contains(file))continue;
+            lock.unlock();std::optional<Entry> value;StoredContainer container;container.file=file;
+            try{value=from_disk(std::move(container));}catch(...){}
+            lock.lock();
+            if(closed)return;
+            if(value)entries.emplace(file,std::move(*value));else all=false; // what the title did meanwhile stays
+        }
+        if(all)complete.emplace(directory,prefix);
     }
     void submit(StoredContainer* container,Blobs blobs) {
         require_open(true);auto& value=entry(container);
@@ -357,8 +401,8 @@ struct StorageService {
         std::unique_lock lock(storage_mutex);worker_id=GetCurrentThreadId();
         SetThreadDescription(GetCurrentThread(),L"xone-native saves");
         try{for(;;){
-            changed.wait(lock,[&]{return closed||pending()!=entries.end();});
-            const auto next=pending();if(next==entries.end()){if(closed)break;continue;}
+            changed.wait(lock,[&]{return closed||pending()!=entries.end()||!opened.empty();});
+            const auto next=pending();if(next==entries.end()){if(closed)break;if(!opened.empty())read_ahead(lock);continue;}
             auto descriptor=next->second.container;const auto snapshot=next->second.snapshot;
             const auto sequence=next->second.accepted;const bool reset=next->second.reset_disk,publish=next->second.published;
             next->second.dirty=false;next->second.reset_disk=false;in_flight=true;
@@ -380,7 +424,7 @@ struct StorageService {
         try{
             std::lock_guard lock(storage_mutex);
             if(worker.joinable()||joining)return HRESULT_FROM_WIN32(ERROR_BUSY);
-            entries.clear();failure=S_OK;worker_id=0;closed=!enabled;
+            entries.clear();opened.clear();complete.clear();failure=S_OK;worker_id=0;closed=!enabled;
             if(enabled)worker=std::thread([this]{run();});
             return S_OK;
         }catch(...){std::lock_guard lock(storage_mutex);closed=true;failure=winrt::to_hresult();return failure;}
@@ -420,10 +464,11 @@ struct StorageService {
     }
 };
 StorageService& storage_service(){static StorageService service;return service;}
-Blobs load(StoredContainer* self,std::wstring* loaded_name=nullptr,bool* published=nullptr) {
+// Shared with the worker and never changed: titles save while they draw, so nothing is copied to look at it.
+std::shared_ptr<const Blobs> load(StoredContainer* self,std::wstring* loaded_name=nullptr,bool* published=nullptr) {
     auto& value=storage_service().entry(self);
     if(loaded_name)*loaded_name=value.container.name;if(published)*published=value.published;
-    return *value.snapshot;
+    return value.snapshot;
 }
 
 std::uint8_t* data(const IBuffer& buffer) {
@@ -431,11 +476,8 @@ std::uint8_t* data(const IBuffer& buffer) {
     if(!p && buffer.Capacity())winrt::throw_hresult(E_POINTER);return p;
 }
 std::set<std::filesystem::path> container_files(Space* space) {
-    allowed(space->directory/L"enumeration");const auto prefix=digest(space->scid)+L"-";std::set<std::filesystem::path> files;
-    for(const auto& entry:std::filesystem::directory_iterator(space->directory)){
-        if((entry.path().extension()!=L".bin"&&entry.path().extension()!=L".save")||!entry.path().filename().wstring().starts_with(prefix))continue;
-        auto file=entry.path();files.insert(file.replace_extension(L".bin"));
-    }
+    const auto prefix=digest(space->scid)+L"-";std::set<std::filesystem::path> files;
+    if(!storage_service().complete.contains({space->directory,prefix}))files=files_on_disk(space->directory,prefix);
     for(const auto& [file,value]:storage_service().entries)
         if(file.parent_path()==space->directory&&file.filename().wstring().starts_with(prefix))files.insert(file);
     return files;
@@ -448,8 +490,9 @@ void check_quota(Container* self,std::uint64_t next) {
         Container other;other.file=file;std::wstring name;bool published=false;const auto blobs=load(&other,&name,&published);
         if(!published)continue;
         if(file.filename()!=prefix+digest(name)+L".bin")winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
-        for(const auto& [key,bytes]:blobs){if(bytes.size()>storage_quota-used)throw std::runtime_error("Local save quota or disk space exhausted");used+=bytes.size();}
+        for(const auto& [key,bytes]:*blobs){if(bytes.size()>storage_quota-used)throw std::runtime_error("Local save quota or disk space exhausted");used+=bytes.size();}
     }
+    storage_service().complete.emplace(self->space->directory,prefix); // each was loaded above, or is this one
     ULARGE_INTEGER available{};winrt::check_bool(GetDiskFreeSpaceExW(self->space->directory.c_str(),&available,nullptr,nullptr));
     // Like FUN_1404e5370, count the replacement once and require space for its
     // entire new revision while retaining the old one, plus the observed reserve.
@@ -458,7 +501,7 @@ void check_quota(Container* self,std::uint64_t next) {
 IAsyncAction update(Container* self,BufferMap updates,Names deletions) {
     // Completion means the runtime accepted an owned snapshot. The worker's
     // durable completion/failure is observed separately by flush/close.
-    std::lock_guard lock(storage_mutex);storage_service().require_open(true);auto blobs=load(self);
+    std::lock_guard lock(storage_mutex);storage_service().require_open(true);auto blobs=*load(self);
     // Reference applies deletions before updates, so an update of the same name wins.
     if(deletions)for(const auto& key:deletions){std::wstring name(key);if(!reference_blob_name(name))winrt::throw_hresult(E_INVALIDARG);blobs.erase(name);}
     std::map<std::wstring,std::size_t> sizes;for(const auto& [name,bytes]:blobs)sizes.emplace(name,bytes.size());
@@ -475,7 +518,7 @@ IAsyncAction update(Container* self,BufferMap updates,Names deletions) {
 }
 IAsyncAction read(Container* self,BufferMap targets) {
     if(!targets)winrt::throw_hresult(E_POINTER);
-    std::lock_guard lock(storage_mutex);const auto blobs=load(self);
+    std::lock_guard lock(storage_mutex);const auto snapshot=load(self);const auto& blobs=*snapshot;
     struct Copy{IBuffer target;const std::vector<std::uint8_t>* source;std::uint8_t* destination;};std::vector<Copy> copies;
     for(const auto& pair:targets){std::wstring name(pair.Key());if(!valid_name(name))winrt::throw_hresult(E_INVALIDARG);
         auto found=blobs.find(name);if(found==blobs.end())winrt::throw_hresult(blob_missing);
@@ -486,7 +529,7 @@ IAsyncAction read(Container* self,BufferMap targets) {
 }
 IAsyncOperation<BufferMap> get(Container* self,Names names) {
     if(!names)winrt::throw_hresult(E_POINTER);
-    std::lock_guard lock(storage_mutex);const auto blobs=load(self);auto map=winrt::single_threaded_map<winrt::hstring,IBuffer>();
+    std::lock_guard lock(storage_mutex);const auto snapshot=load(self);const auto& blobs=*snapshot;auto map=winrt::single_threaded_map<winrt::hstring,IBuffer>();
     for(const auto& key:names){std::wstring name(key);if(!valid_name(name))winrt::throw_hresult(E_INVALIDARG);
         auto found=blobs.find(name);if(found==blobs.end())winrt::throw_hresult(blob_missing);
         winrt::Windows::Storage::Streams::Buffer value(UINT(found->second.size()));value.Length(UINT(found->second.size()));
@@ -559,7 +602,7 @@ std::vector<ContainerInfo> enumerate(InfoQuery* self) {
         if(!published)continue;
         if(file.filename()!=file_prefix+digest(name)+L".bin")winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
         if(!name.starts_with(self->prefix))continue;
-        std::uint64_t size=0;for(const auto& [key,data]:blobs)size+=data.size();
+        std::uint64_t size=0;for(const auto& [key,data]:*blobs)size+=data.size();
         if(size>UINT32_MAX)winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW));
         values.push_back({winrt::hstring(name),UINT(size)});
     }
@@ -626,6 +669,7 @@ HRESULT STDMETHODCALLTYPE for_user_scid(WinrtObject*,IInspectable* user,HSTRING 
     auto space=std::make_unique<Space>();static_cast<WinrtObject&>(*space)={table.data(),class_name,iid_space,nullptr};space->user=user;
     space->scid=std::move(id);space->directory=detail::file_path(title_storage_root())/L"connected";allowed(space->directory);
     if(!CreateDirectoryW(space->directory.c_str(),nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS)winrt::throw_last_error();
+    {std::lock_guard lock(storage_mutex);storage_service().open(space->directory,digest(space->scid)+L"-");}
     static const auto op_table=[] {auto t=object_table<Operation>();t[0]=reinterpret_cast<const void*>(&operation_query);t[6]=reinterpret_cast<const void*>(&completed);t[7]=reinterpret_cast<const void*>(&get_completed);t[8]=reinterpret_cast<const void*>(&results);return t;}();
     static const auto info_table=[] {auto t=winrt_vtable();t[0]=reinterpret_cast<const void*>(&info_query);t[1]=reinterpret_cast<const void*>(&info_retain);t[2]=reinterpret_cast<const void*>(&info_release);
         t[6]=reinterpret_cast<const void*>(&info_id);t[7]=reinterpret_cast<const void*>(&info_status);t[8]=reinterpret_cast<const void*>(&info_error);t[9]=reinterpret_cast<const void*>(&info_cancel);t[10]=reinterpret_cast<const void*>(&info_close);return t;}();

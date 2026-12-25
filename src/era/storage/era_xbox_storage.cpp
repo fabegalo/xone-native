@@ -364,6 +364,7 @@ struct StorageService {
         if(closed)return;
         opened.emplace_back(std::move(directory),std::move(prefix));changed.notify_all();
     }
+    auto pending() {return std::find_if(entries.begin(),entries.end(),[](const auto& item){return item.second.dirty;});}
     void read_ahead(std::unique_lock<std::mutex>& lock) {
         const auto [directory,prefix]=std::move(opened.front());opened.pop_front();
         lock.unlock();std::set<std::filesystem::path> files;
@@ -396,7 +397,6 @@ struct StorageService {
         // old checkpoint cannot resurrect data deleted by the title.
         value.reset_disk=true;value.dirty=true;++value.accepted;changed.notify_all();
     }
-    auto pending() {return std::find_if(entries.begin(),entries.end(),[](const auto& item){return item.second.dirty;});}
     void run() noexcept {
         std::unique_lock lock(storage_mutex);worker_id=GetCurrentThreadId();
         SetThreadDescription(GetCurrentThread(),L"xone-native saves");

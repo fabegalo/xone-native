@@ -28,7 +28,7 @@ class LibraryCli(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        self.root = Path(scratch.name).resolve() # macOS keeps its temporary folder behind a link
 
     def run_cli(self, *arguments):
         result = subprocess.run([PROGRAM, *arguments], env={**os.environ, "XONE_NATIVE_HOME": str(self.root / "console")},

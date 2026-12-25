@@ -108,9 +108,17 @@ Em 24/12 foram corrigidos dois defeitos achados pelo mantenedor no FH2:
 - **O jogo fechava sozinho.** Uma textura BC5 antiga ficava registrada no endereço que o jogo já usava para outra, RGBA8; a cópia entre as duas era inválida e o Direct3D 12 removia a placa. A busca por endereço agora só aceita a textura que combina em formato e tamanho.
 - **Desfoque quebrado.** Só as 64 linhas do topo recebiam o desfoque de movimento, com um corte reto. O `umd.dll` pede ao sistema uma janela para os 32 MiB de ESRAM (pedido `0x198`, tipo `0x80000002`), e a resposta era memória comum. Os programas do jogo liam ali o HTILE vazio e perdiam profundidade e stencil no resto da tela. A janela agora mostra a ESRAM real, a mesma que o jogo mapeia. O tradutor usa um endereço só para cada pedaço dela, e a placa a acessa diretamente. O HTILE e o FMASK são escritos na ordem dos comandos da GPU. Na estrada, o desfoque ficou contínuo, com o carro nítido, e a fumaça passou a se misturar com a cena.
 
-Com as duas correções, uma corrida na mesma estrada ficou entre 28,6 e 30 FPS por janela de 5 s, com três quadros isolados de 93 a 192 ms. Duas rodadas de 100 s com cópias do save que fechava foram até o fim, no mapa do festival; dirigir a partir desse save não foi testado.
+Com as duas correções, e antes das de 25/12, uma corrida na mesma estrada ficou entre 28,6 e 30 FPS por janela de 5 s, com três quadros isolados de 93 a 192 ms. Duas rodadas de 100 s com cópias do save que fechava foram até o fim, no mapa do festival; dirigir a partir desse save não foi testado.
 
-As correções estão na tradução e valem para os futuros modos Fiel e Enhanced, que ainda não existem como opção. A abertura do FH2 é um vídeo Bink (`IE_opening.bk2`): as manchas de compressão na fumaça aparecem nos dois caminhos, e a imagem dupla na troca de cena é a transição do próprio vídeo.
+Em 25/12 foram corrigidas três causas dos engasgos, todas no runtime e sem nada específico do FH2:
+
+- **Saves.** Cada gravação relia a pasta e conferia todos os outros contêineres na thread do jogo. Agora a thread de saves os lê quando o jogo abre o espaço, e o caminho completo é conferido uma vez por contêiner. O primeiro save da sessão no FH2 caiu de 991 para 3 ms; os feitos ao dirigir levam de 3 a 5 ms.
+- **Memória.** Abrir memória para a placa e devolvê-la, o que pode esperar a GPU, mantinha presa a trava de toda a memória do jogo. Isso agora ocorre fora dela. No teste, enquanto uma devolução leva 57 ms, outra thread espera 2 ms.
+- **Alocações.** Cada pedido de memória gráfica consultava um arquivo no disco. A resposta agora fica guardada.
+
+No mesmo trajeto, nos cerca de 27 s até o carro parar no muro, os quadros acima de 48 ms passaram de vários, com piores de 158, 148 e 93 ms, para um de 51 ms, com 29,8 a 30 FPS por janela de 5 s. A chegada à estrada ainda tem um quadro de 132 a 213 ms, quase todo de cálculo do próprio jogo, e a abertura ainda tem pausas de até 0,85 s durante o carregamento. É uma corrida de cada lado; a de antes usou um perfilador mais pesado.
+
+As correções gráficas estão na tradução e valem para os futuros modos Fiel e Enhanced, que ainda não existem como opção. A abertura do FH2 é um vídeo Bink (`IE_opening.bk2`): as manchas de compressão na fumaça aparecem nos dois caminhos, e a imagem dupla na troca de cena é a transição do próprio vídeo.
 
 Quando a placa é perdida, o log diz a causa. `XONE_ERA_D3D12_DEBUG=2` acrescenta os últimos comandos da GPU, e `=1` liga também a validação do Direct3D 12.
 

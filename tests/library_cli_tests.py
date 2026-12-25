@@ -48,8 +48,14 @@ class LibraryCli(unittest.TestCase):
         shutil.copy(MANIFEST, package / "AppxManifest.xml")
         (package / "owned.exe").write_bytes(empty_image())
         before = sorted((p.name, p.read_bytes()) for p in package.iterdir())
-        code, out, _ = self.run_cli("import", str(self.root / "Jogos"))
-        self.assertEqual(code, 0)
+        code, out, error = self.run_cli("import", str(self.root / "Jogos"))
+        if os.name != "nt": # Windows reads the manifest; elsewhere the import says so and changes nothing
+            self.assertEqual(code, 1)
+            self.assertIn("Windows required", error)
+            self.assertFalse((self.root / "console" / "console-state.txt").exists())
+            self.assertEqual(before, sorted((p.name, p.read_bytes()) for p in package.iterdir()))
+            return
+        self.assertEqual(code, 0, error)
         self.assertIn("1 added, 1 found", out)
         self.assertIn("0 added, 1 found", self.run_cli("import", str(self.root / "Jogos"))[1])
         titles = [line for line in self.run_cli("library")[1].splitlines() if line.startswith("Title: Owned activation test")]

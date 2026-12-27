@@ -110,50 +110,56 @@ struct XgTileOffsets {
         relative=pattern;bases=std::move(compact);return true;
     }
     // The same for one sample, asking only for some of the addresses: where a tile starts, its corners and one inside.
-    // False when the surface is not made of equal 8x8 tiles.
+    // Depth surfaces may split their 8x8 tiles between memory banks, which leaves smaller equal parts.
+    // False when the surface is not made of equal tiles.
     template<class Address>
     bool initialize(const Address& address,UINT width,UINT height,UINT element,SIZE_T limit) {
-        if(width<8 || height<8 || limit>INT32_MAX)return false;
+        return width>=8 && height>=8 && limit<=INT32_MAX && (equal_tiles(address,width,height,element,limit,8) || equal_tiles(address,width,height,element,limit,4));
+    }
+    template<class Address>
+    bool equal_tiles(const Address& address,UINT width,UINT height,UINT element,SIZE_T limit,UINT size) {
         const UINT64 origin=address(0,0);
         std::array<INT32,64> pattern{};
-        for(UINT y=0;y<8;++y)for(UINT x=0;x<8;++x) {
+        for(UINT y=0;y<size;++y)for(UINT x=0;x<size;++x) {
             const INT64 delta=INT64(address(x,y))-INT64(origin);
             if(delta<INT32_MIN || delta>INT32_MAX)return false;
-            pattern[y*8+x]=INT32(delta);
+            pattern[y*size+x]=INT32(delta);
         }
-        const UINT columns=(width+7)/8,rows=(height+7)/8;
+        const UINT columns=(width+size-1)/size,rows=(height+size-1)/size;
         std::vector<UINT32> compact(SIZE_T(columns)*rows);
         for(UINT ty=0;ty<rows;++ty)for(UINT tx=0;tx<columns;++tx) {
-            const UINT right=(std::min)(7u,width-1-tx*8),bottom=(std::min)(7u,height-1-ty*8);
-            const UINT64 base=address(tx*8,ty*8);
+            const UINT right=(std::min)(size-1,width-1-tx*size),bottom=(std::min)(size-1,height-1-ty*size);
+            const UINT64 base=address(tx*size,ty*size);
             const auto holds=[&](UINT x,UINT y) {
-                const UINT64 at=address(tx*8+x,ty*8+y);
-                return at<=limit && limit-at>=element && INT64(base)+pattern[y*8+x]==INT64(at);
+                const UINT64 at=address(tx*size+x,ty*size+y);
+                return at<=limit && limit-at>=element && INT64(base)+pattern[y*size+x]==INT64(at);
             };
             if(base>limit || !holds(right,0) || !holds(0,bottom) || !holds(right,bottom) ||
-                !holds((std::min)(right,(tx*5+ty*3+1)%8),(std::min)(bottom,(tx*3+ty*5+2)%8)))return false;
+                !holds((std::min)(right,(tx*5+ty*3+1)%size),(std::min)(bottom,(tx*3+ty*5+2)%size)))return false;
             compact[SIZE_T(ty)*columns+tx]=UINT32(base);
         }
-        run=8;
-        for(UINT at=0;at<64;++at)while(run>1 && at%run && pattern[at]!=pattern[at-1]+INT32(element))run/=2;
+        run=edge=size;
+        for(UINT at=0;at<size*size;++at)while(run>1 && at%run && pattern[at]!=pattern[at-1]+INT32(element))run/=2;
         relative=pattern;bases=std::move(compact);return true;
     }
+    UINT edge=8; // elements along a tile
     UINT run=1; // elements that always lie side by side
     // Rows of the linear side in order: it is often memory that only takes writes well.
     void copy_rows(bool into_tiled,void* linear,void* tiled,UINT width,UINT height,UINT pitch,UINT element) const {
         const auto rows=[&]<UINT Bytes>() {
-            const UINT columns=(width+7)/8,steps=8/run;
+            const UINT columns=(width+edge-1)/edge,steps=edge/run,whole=width/edge,rest=width%edge;
             std::array<INT32,8> from;
             for(UINT y=0;y<height;++y) {
                 auto* a=static_cast<BYTE*>(linear)+SIZE_T(y)*pitch;
-                const auto* base=bases.data()+SIZE_T(y/8)*columns;
-                for(UINT i=0;i<steps;++i)from[i]=relative[(y%8)*8+i*run];
-                for(UINT tx=0;tx<width/8;++tx)for(UINT i=0;i<steps;++i,a+=Bytes) {
+                const auto* base=bases.data()+SIZE_T(y/edge)*columns;
+                const auto* within=relative.data()+(y%edge)*edge;
+                for(UINT i=0;i<steps;++i)from[i]=within[i*run];
+                for(UINT tx=0;tx<whole;++tx)for(UINT i=0;i<steps;++i,a+=Bytes) {
                     auto* b=static_cast<BYTE*>(tiled)+(INT64(base[tx])+from[i]);
                     into_tiled ? std::memcpy(b,a,Bytes):std::memcpy(a,b,Bytes);
                 }
-                for(UINT x=0;x<width%8;++x,a+=element) {
-                    auto* b=static_cast<BYTE*>(tiled)+(INT64(base[width/8])+relative[(y%8)*8+x]);
+                for(UINT x=0;x<rest;++x,a+=element) {
+                    auto* b=static_cast<BYTE*>(tiled)+(INT64(base[whole])+within[x]);
                     into_tiled ? std::memcpy(b,a,element):std::memcpy(a,b,element);
                 }
             }
@@ -200,7 +206,7 @@ struct XgTextureContext {
     // verified once against the original copy; empty means use XG copy.
     std::mutex offsets_mutex;
     std::vector<std::vector<UINT32>> offsets;
-    std::vector<unsigned char> offsets_state; // 0 unseen, 1 seen once, 2 verified, 3 refused
+    std::vector<unsigned char> offsets_state; // 0 unseen, 1 seen once, 2 verified, 3 refused, 4 repeated, 5 repeated in other contexts
     std::vector<TitleTextureRange> subresource_ranges;
     std::vector<std::shared_ptr<const XgTileOffsets>> tiles; // by subresource; without bases: use XG copy
     struct Plane { UINT64 offset = 0, bytes = 0; } htile, depth, stencil;
@@ -278,6 +284,22 @@ void remember_xg_offsets(const XgTextureContext& context,UINT subresource,bool s
     }
     xg_offsets_cache.emplace(key,std::move(entry));xg_offsets_cache_bytes+=bytes;
 } catch(const std::bad_alloc&) {}
+// Surfaces with the same descriptor keep their tiles at the same places, so the next one does not ask XG again.
+std::mutex xg_tiles_cache_mutex;
+std::map<XgOffsetsKey,std::shared_ptr<const XgTileOffsets>> xg_tiles_cache;
+SIZE_T xg_tiles_cache_bytes=0;
+std::shared_ptr<const XgTileOffsets> known_tiles(const XgOffsetsKey& key) {
+    std::lock_guard lock(xg_tiles_cache_mutex);
+    const auto found=xg_tiles_cache.find(key);
+    return found==xg_tiles_cache.end() ? nullptr:found->second;
+}
+void remember_tiles(const XgOffsetsKey& key,const std::shared_ptr<const XgTileOffsets>& tiles) {
+    constexpr SIZE_T budget=32u<<20;
+    const SIZE_T bytes=sizeof(XgTileOffsets)+tiles->bases.size()*sizeof(UINT32);
+    std::lock_guard lock(xg_tiles_cache_mutex);
+    if(xg_tiles_cache_bytes+bytes>budget) {xg_tiles_cache.clear();xg_tiles_cache_bytes=0;}
+    if(xg_tiles_cache.emplace(key,tiles).second)xg_tiles_cache_bytes+=bytes;
+}
 HRESULT xg_subresource_range(void* opaque,UINT subresource,TitleTextureRange* out) try {
     auto* context=static_cast<XgTextureContext*>(opaque);
     if(!context || !out || subresource>=context->mips*context->arrays)return E_INVALIDARG;
@@ -333,6 +355,43 @@ HRESULT graphics::typed_buffer_format(DXGI_FORMAT format,UINT& element,UINT& enc
     return S_OK;
 }
 namespace {
+enum : unsigned char { texels_unseen, texels_seen, texels_verified, texels_refused, texels_repeated, texels_single_output };
+bool texel_table_fits(const XgTextureContext& context) {
+    return context.block==1 && !context.volume && context.samples==1 && context.mips==1 && context.arrays==1 && !context.htile.bytes &&
+        context.bytes<=UINT32_MAX && (context.bytes_per_block==1 || context.bytes_per_block==4);
+}
+// Asks XG for the address of each texel of a surface copied more than once and proves them against its own copy.
+// This takes hundreds of milliseconds for a full screen, so only who needs the table calls it. Needs offsets_mutex.
+bool verify_xg_offsets(XgTextureContext& context) {
+    auto& state=context.offsets_state[0];
+    if(state!=texels_repeated && state!=texels_single_output)return state==texels_verified;
+    const bool single_output=state==texels_single_output;
+    if(restore_xg_offsets(context,0))return true;
+    using Address=UINT64(*)(void*,UINT,UINT,UINT64,UINT,UINT,UINT);
+    using Copy=HRESULT(*)(void*,void*,UINT,UINT,const void*,UINT,UINT);
+    const auto functions=*static_cast<void***>(context.computer);
+    const auto address=reinterpret_cast<Address>(functions[context.modern ? 6:4]);
+    const UINT element=context.bytes_per_block,width=context.width,height=context.height,pitch=width*element;
+    std::vector<UINT32> offsets(SIZE_T(width)*height);
+    bool valid=true;
+    for(UINT y=0;valid && y<height;++y)for(UINT x=0;x<width;++x) {
+        const UINT64 offset=address(context.computer,0,0,x,y,0,0);
+        if(offset>context.bytes || context.bytes-offset<element) {valid=false;break;}
+        offsets[SIZE_T(y)*width+x]=UINT32(offset);
+    }
+    if(valid) {
+        std::vector<unsigned char> pattern(context.bytes),expected(SIZE_T(pitch)*height),actual(expected.size());
+        for(SIZE_T i=0;i<pattern.size();++i)pattern[i]=static_cast<unsigned char>((i*2654435761ull)>>13);
+        valid=SUCCEEDED(reinterpret_cast<Copy>(functions[context.modern ? 9:6])(context.computer,expected.data(),0,0,pattern.data(),pitch,pitch*height));
+        for(SIZE_T i=0;valid && i<offsets.size();++i)std::memcpy(actual.data()+i*element,pattern.data()+offsets[i],element);
+        valid=valid && expected==actual;
+    }
+    if(valid)context.offsets[0]=std::move(offsets);
+    state=valid ? texels_verified:texels_refused;
+    if(valid)remember_xg_offsets(context,0,single_output);
+    else if(graphics::diagnostics_enabled())std::fputs("xone-era: XG offset table refused; using original copy\n",stderr);
+    return valid;
+}
 // HTILE word of 8x8 tile (tx,ty) for a linear HTILE surface with PIPE_CONFIG P4_16x16 and
 // 256-byte pipe interleave: AMD addrlib SiLib::HwlComputeXmaskAddrFromCoord (factor 1, isLinear,
 // MIT). UMD 11295 18009de20 selects linear HTILE; XG 11295 reports the pipe configuration.
@@ -575,53 +634,51 @@ HRESULT copy_xg_texture(void* opaque, bool into_tiled, void* linear, void* tiled
     using Copy = HRESULT (*)(void*, void*, UINT, UINT, const void*, UINT, UINT);
     const auto functions = *static_cast<void***>(context->computer);
     const auto copy = reinterpret_cast<Copy>(functions[context->modern ? (into_tiled ? 8 : 9) : (into_tiled ? 5 : 6)]);
-    // Repeated copies (render targets refreshed every submission) use the same
-    // XG mapping memoized per texel; one-shot uploads keep the original copy.
-    const std::vector<UINT32>* table = nullptr;
-    // Only what verified_xg_offsets() may hand to the GPU needs an address for each texel.
-    if (context->block == 1 && !context->volume && context->bytes <= UINT32_MAX && context->mips == 1 && context->arrays == 1 &&
-        (context->bytes_per_block == 1 || context->bytes_per_block == 4)) {
+    // The GPU may later take over copies that repeat, and asks verified_xg_offsets() for the address of each texel.
+    const bool one_table=texel_table_fits(*context);
+    if(one_table) try {
         std::lock_guard lock(context->offsets_mutex);
-        try {
-            if (context->offsets_state.empty()) {
-                std::vector<std::vector<UINT32>> offsets(SIZE_T(context->mips)*context->arrays);
-                std::vector<unsigned char> states(offsets.size(),0);
-                context->offsets.swap(offsets);context->offsets_state.swap(states);
+        if(context->offsets_state.empty()) {
+            context->offsets_state.assign(1,texels_unseen);context->offsets.resize(1);
+        }
+        auto& state=context->offsets_state[0];
+        const bool single_output=state==texels_unseen && into_tiled && context->bytes<=xg_offsets_budget &&
+            UINT64(width)*height<=xg_offsets_budget/sizeof(UINT32) && repeated_xg_output(*context,0);
+        if(single_output)state=texels_single_output;
+        else if(state==texels_seen)state=texels_repeated;
+        else if(state==texels_unseen)state=texels_seen;
+    } catch(const std::bad_alloc&) {}
+    // XG copies element by element, slowly. A surface keeps where its tiles are, which costs far less.
+    const UINT columns=(width+context->block-1)/context->block;
+    if(!context->volume && columns>=8 && rows>=8 && std::has_single_bit(context->bytes_per_block)) try {
+        std::shared_ptr<const XgTileOffsets> tiles;
+        {
+            std::lock_guard lock(context->offsets_mutex);
+            if(context->tiles.empty())context->tiles.resize(SIZE_T(context->mips)*context->arrays);
+            auto& known=context->tiles[subresource];
+            const XgOffsetsKey key{context->modern,context->descriptor,subresource,context->bytes};
+            if(!known)known=known_tiles(key);
+            if(!known) {
+                using Address=UINT64(*)(void*,UINT,UINT,UINT64,UINT,UINT,UINT);
+                const auto address=reinterpret_cast<Address>(functions[context->modern ? 6:4]);
+                auto made=std::make_shared<XgTileOffsets>();
+                (void)made->initialize([&](UINT x,UINT y){return address(context->computer,0,mip,x,y,subresource/context->mips,0);},
+                    columns,rows,context->bytes_per_block,context->bytes);
+                known=std::move(made);
+                remember_tiles(key,known);
             }
-            auto& state = context->offsets_state[subresource];
-            if(state<2)restore_xg_offsets(*context,subresource);
-            const bool single_output=!state && into_tiled && context->bytes<=xg_offsets_budget &&
-                UINT64(width)*height<=xg_offsets_budget/sizeof(UINT32) && repeated_xg_output(*context,subresource);
-            if (state == 1 || single_output) {
-                // Second use: derive offsets, then prove them against the original copy.
-                using Address = UINT64 (*)(void*, UINT, UINT, UINT64, UINT, UINT, UINT);
-                const auto address = reinterpret_cast<Address>(functions[context->modern ? 6 : 4]);
-                const UINT element = context->bytes_per_block;
-                std::vector<UINT32> offsets(SIZE_T(width) * height);
-                bool valid = true;
-                for (UINT y = 0; valid && y < height; ++y) for (UINT x = 0; x < width; ++x) {
-                    const UINT64 offset = address(context->computer, 0, mip, x, y, subresource / context->mips, 0);
-                    if (offset > context->bytes || context->bytes - offset < element) { valid = false; break; }
-                    offsets[SIZE_T(y) * width + x] = UINT32(offset);
-                }
-                if (valid) {
-                    std::vector<unsigned char> pattern(context->bytes), expected(SIZE_T(width) * element * height), actual(expected.size());
-                    for (SIZE_T i = 0; i < pattern.size(); ++i) pattern[i] = static_cast<unsigned char>((i * 2654435761ull) >> 13);
-                    const UINT pitch = width * element;
-                    valid = SUCCEEDED(reinterpret_cast<Copy>(functions[context->modern ? 9 : 6])(context->computer, expected.data(), 0,
-                        subresource, pattern.data(), pitch, pitch * height));
-                    for (SIZE_T i = 0; valid && i < offsets.size(); ++i) std::memcpy(actual.data() + i * element, pattern.data() + offsets[i], element);
-                    valid = valid && expected == actual;
-                }
-                if (valid) context->offsets[subresource] = std::move(offsets);
-                state = valid ? 2 : 3;
-                if(valid)remember_xg_offsets(*context,subresource,single_output);
-                if (!valid && graphics::diagnostics_enabled())
-                    std::fprintf(stderr, "xone-era: XG offset table refused for subresource %u; using original copy\n", subresource);
-            } else if (state == 0) state = 1;
-            if (state == 2) table = &context->offsets[subresource];
-        } catch (const std::bad_alloc&) {}
-    }
+            tiles=known;
+        }
+        if(!tiles->bases.empty()) {
+            tiles->copy_rows(into_tiled,linear,tiled,columns,rows,row_pitch,context->bytes_per_block);
+            return S_OK;
+        }
+    } catch(const std::bad_alloc&) {}
+    const std::vector<UINT32>* table=nullptr;
+    if(one_table) try {
+        std::lock_guard lock(context->offsets_mutex);
+        if(!context->offsets_state.empty() && verify_xg_offsets(*context))table=&context->offsets[0];
+    } catch(const std::bad_alloc&) {}
     if (table) {
         const UINT element = context->bytes_per_block;
         auto* t = static_cast<unsigned char*>(tiled);
@@ -652,29 +709,6 @@ HRESULT copy_xg_texture(void* opaque, bool into_tiled, void* linear, void* tiled
         }
         return S_OK;
     }
-    // XG copies element by element, slowly. Every other surface keeps where its tiles are, which costs far less.
-    const UINT columns=(width+context->block-1)/context->block;
-    if(!context->volume && columns>=8 && rows>=8 && std::has_single_bit(context->bytes_per_block)) try {
-        std::shared_ptr<const XgTileOffsets> tiles;
-        {
-            std::lock_guard lock(context->offsets_mutex);
-            if(context->tiles.empty())context->tiles.resize(SIZE_T(context->mips)*context->arrays);
-            auto& known=context->tiles[subresource];
-            if(!known) {
-                using Address=UINT64(*)(void*,UINT,UINT,UINT64,UINT,UINT,UINT);
-                const auto address=reinterpret_cast<Address>(functions[context->modern ? 6:4]);
-                auto made=std::make_shared<XgTileOffsets>();
-                (void)made->initialize([&](UINT x,UINT y){return address(context->computer,0,mip,x,y,subresource/context->mips,0);},
-                    columns,rows,context->bytes_per_block,context->bytes);
-                known=std::move(made);
-            }
-            tiles=known;
-        }
-        if(!tiles->bases.empty()) {
-            tiles->copy_rows(into_tiled,linear,tiled,columns,rows,row_pitch,context->bytes_per_block);
-            return S_OK;
-        }
-    } catch(const std::bad_alloc&) {}
     return copy(context->computer, into_tiled ? tiled : linear, 0, subresource,
                 into_tiled ? linear : tiled, row_pitch, slice_pitch);
 }
@@ -719,7 +753,8 @@ HRESULT verified_xg_offsets(void* opaque,const UINT32** values,std::size_t* coun
         context->mips!=1 || context->arrays!=1 || context->htile.bytes)return S_FALSE;
     std::lock_guard lock(context->offsets_mutex);
     if(context->offsets_state.empty() || context->offsets_state[0]<2)restore_xg_offsets(*context,0,true);
-    if(context->offsets_state.empty() || context->offsets_state[0]!=2)return S_FALSE;
+    if(context->offsets_state.empty())return S_FALSE;
+    try {if(!verify_xg_offsets(*context))return S_FALSE;} catch(const std::bad_alloc&) {return S_FALSE;}
     *values=context->offsets[0].data();*count=context->offsets[0].size();return S_OK;
 }
 HRESULT verified_xg_sample_offsets(void* opaque,TitleTextureSampleOffsets* out) {

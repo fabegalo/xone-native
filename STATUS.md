@@ -116,7 +116,7 @@ Em 25/12 foram corrigidas três causas dos engasgos, todas no runtime e sem nada
 - **Memória.** Abrir memória para a placa e devolvê-la, o que pode esperar a GPU, mantinha presa a trava de toda a memória do jogo. Isso agora ocorre fora dela. No teste, enquanto uma devolução leva 57 ms, outra thread espera 2 ms.
 - **Alocações.** Cada pedido de memória gráfica consultava um arquivo no disco. A resposta agora fica guardada.
 
-No mesmo trajeto, nos cerca de 27 s até o carro parar no muro, os quadros acima de 48 ms passaram de vários, com piores de 158, 148 e 93 ms, para um de 51 ms, com 29,8 a 30 FPS por janela de 5 s. A chegada à estrada ainda tem um quadro de 132 a 213 ms, quase todo de cálculo do próprio jogo, e a abertura ainda tem pausas de até 0,85 s durante o carregamento. É uma corrida de cada lado; a de antes usou um perfilador mais pesado.
+No mesmo trajeto, nos cerca de 27 s até o carro parar no muro, os quadros acima de 48 ms passaram de vários, com piores de 158, 148 e 93 ms, para um de 51 ms, com 29,8 a 30 FPS por janela de 5 s. Em 27/12 as pausas do carregamento da abertura caíram de até 0,85 s para até 0,37 s, e a da entrada na cena da estrada, de 0,68 a 0,80 s para 0,44 s; ao dirigir, 60 s ficaram a 30 FPS, com pior quadro de 38 ms fora um de 75 ms. É uma corrida de cada lado; a de antes usou um perfilador mais pesado.
 
 As correções gráficas estão na tradução e valem para os futuros modos Fiel e Enhanced, que ainda não existem como opção. A abertura do FH2 é um vídeo Bink (`IE_opening.bk2`): as manchas de compressão na fumaça aparecem nos dois caminhos, e a imagem dupla na troca de cena é a transição do próprio vídeo.
 

@@ -714,6 +714,22 @@ HRESULT copy_xg_texture(void* opaque, bool into_tiled, void* linear, void* tiled
 }
 }
 
+HRESULT graphics::texture_level_offset(const TitleTextureLayout& layout,UINT mip,UINT64& offset) {
+    auto* context=static_cast<XgTextureContext*>(layout.context.get());
+    if(!context || !context->computer || mip>=context->mips)return E_INVALIDARG;
+    if(context->volume)return DXGI_ERROR_UNSUPPORTED;
+    if(context->modern) { // its library describes levels in another way
+        TitleTextureRange range;
+        const HRESULT hr=layout.subresource_range ? layout.subresource_range(context,mip,&range):DXGI_ERROR_UNSUPPORTED;
+        offset=range.offset;return hr;
+    }
+    std::array<BYTE,0xd40+16> raw;raw.fill(0x5a);
+    const auto get_layout=reinterpret_cast<HRESULT(*)(void*,void*)>((*static_cast<void***>(context->computer))[2]);
+    const HRESULT hr=get_layout(context->computer,raw.data());if(FAILED(hr))return hr;
+    if(!std::all_of(raw.begin()+0xd40,raw.end(),[](BYTE value){return value==0x5a;}))return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    std::memcpy(&offset,raw.data()+64+mip*72+8,8);
+    return offset<layout.bytes ? S_OK:DXGI_ERROR_UNSUPPORTED;
+}
 HRESULT graphics::rebase_texture_uav_descriptor(const TitleTextureLayout& layout,bool volume,UINT mip,UINT first,UINT count,std::array<UINT32,8>& descriptor) {
     auto* context=static_cast<XgTextureContext*>(layout.context.get());
     if(!context || !context->computer || mip>=context->mips || !count)return DXGI_ERROR_UNSUPPORTED;

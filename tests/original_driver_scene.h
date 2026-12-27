@@ -4,6 +4,7 @@
 #include "../include/xboxone_native/era_loader.h"
 #include "../src/era/loader/title_modules.h"
 #include "../src/era/memory/era_memory.h"
+#include "../src/graphics/xg/layout.h"
 #include "../src/graphics/device/native_device.h"
 #include "../src/graphics/original/command_processor.h"
 #include "../src/graphics/original/driver_host.h"
@@ -515,7 +516,7 @@ template <class Check> void layouts(const Check& check) {
     using namespace xboxone::era;
     struct Shape { UINT width, height, mips, layers; DXGI_FORMAT format; UINT block, element; };
     constexpr Shape shapes[]{{256, 256, 9, 1, DXGI_FORMAT_BC1_TYPELESS, 4, 8}, {300, 100, 5, 2, DXGI_FORMAT_BC7_TYPELESS, 4, 16}, {130, 70, 8, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 4}, {64, 64, 1, 6, DXGI_FORMAT_R8_UNORM, 1, 1}, {512, 256, 10, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, 8}};
-    bool same = true, placed = true, known = true;
+    bool same = true, placed = true, known = true, levels = true;
     for (const Shape& s : shapes) for (const UINT tile_mode : {UINT_MAX, 8u}) { // the best one, and one row after the other
         if (tile_mode == 8 && s.block > 1) continue; // it keeps no compressed textures that way
         TitleTextureLayout layout;
@@ -548,10 +549,13 @@ template <class Check> void layouts(const Check& check) {
                 FAILED(layout.copy(layout.context.get(), true, alone[i].data(), tiled.data(), i, pitch, pitch * rows, nullptr))) { placed = false; continue; }
             const auto first = std::find(tiled.begin(), tiled.end(), std::uint8_t{0xff}) - tiled.begin(), last = tiled.rend() - std::find(tiled.rbegin(), tiled.rend(), std::uint8_t{0xff});
             placed = placed && SIZE_T(first) == range.offset && SIZE_T(last - first) == range.size;
+            if (UINT64 offset = 0; i < layout.resource_desc.MipLevels)
+                levels = levels && SUCCEEDED(xboxone::era::graphics::texture_level_offset(layout, i, offset)) && offset == range.offset;
         }
     }
     check(known, "the package's library lays out textures of all these shapes");
     check(same, "several threads read textures as one does");
     check(placed, "every part of a texture lies where its range says");
+    check(levels, "the package's library says itself where a level starts");
 }
 } // namespace original_driver_scene

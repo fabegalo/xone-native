@@ -6,6 +6,7 @@
 #include "write_watch.h"
 #include "../../era/kernel/era_lz.h"
 #include "../../era/memory/era_memory.h"
+#include "../xg/layout.h"
 #include "../../era/services/era_winrt_classes.h"
 #include "../device/native_device.h"
 #include "../pipeline/compiler.h"
@@ -302,6 +303,7 @@ struct Renderer::Device {
     std::deque<std::unique_ptr<Batch>> waiting;
     std::vector<std::unique_ptr<Batch>> free_batches;
     std::vector<ComPtr<ID3D12Resource>> free_pages;
+    std::atomic<ULONGLONG> page_taken{0}; // when, in milliseconds
     std::atomic<UINT> live_views{0};
     bool stopping = false, retiring_batch = false; // a finished batch still holds what it used
     std::thread finisher, opener;
@@ -459,14 +461,23 @@ struct Renderer::Device {
         finisher.join();
         opener.join();
     }
-    // New title memory is opened while the title still fills it, not when the first draw needs it.
+    // New title memory is opened while the title still fills it, not when the first draw needs it. A new scene also
+    // fills tens of pages within one frame, and each takes the driver milliseconds to make. They are made in quiet
+    // moments: made while others are needed, they only hold up what else the driver makes for the scene.
     void open_memory() {
+        constexpr SIZE_T spare_pages = 48;
         constexpr ULONGLONG age = 500, pause = 50; // milliseconds
         UINT64 seen = 0;
         ULONGLONG until = 0;
         for (std::unique_lock lock(guard); !wake.wait_for(lock, std::chrono::milliseconds(pause), [&] { return stopping; });) {
             const ULONGLONG time = GetTickCount64();
             if (const UINT64 shape = title_memory_shape(); shape != seen) { seen = shape; until = time + age + 2 * pause; }
+            if (time > until && free_pages.size() < spare_pages && time - page_taken.load(std::memory_order_relaxed) > age) {
+                lock.unlock();
+                auto made = buffer(page_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                lock.lock();
+                if (made) free_pages.push_back(std::move(made));
+            }
             if (time > until) continue;
             lock.unlock();
             for (std::uintptr_t from = 0; prepare_title_memory_buffer(from, device.Get(), age);) std::this_thread::yield();
@@ -587,6 +598,7 @@ struct Renderer::Device {
             page_data = static_cast<std::uint8_t*>(data);
             batch->pages.push_back(page);
             page_used = 0;
+            page_taken.store(GetTickCount64(), std::memory_order_relaxed);
         }
         const Upload out{page.Get(), page_used, page_data + page_used};
         page_used += bytes;
@@ -957,12 +969,9 @@ struct Renderer::Device {
         const TitleTextureLayout* const layout = place_of_texels({s.width, s.height, s.volume ? s.depth : 0, s.levels, s.layers, Word(kept), s.tile_mode});
         s.in_memory = layout != nullptr;
         if (layout) s.layout = *layout;
-        if (!s.in_memory || s.levels < 2 || s.format.block != 1 || !s.layout.subresource_range) return;
-        for (UINT level = 1; level < s.levels; ++level) {
-            TitleTextureRange range;
-            if (FAILED(s.layout.subresource_range(s.layout.context.get(), s.subresource(level, 0), &range))) continue;
-            levels[s.level_places.emplace_back(s.address + range.offset)].push_back({&s, level});
-        }
+        if (!s.in_memory || s.levels < 2 || s.format.block != 1) return;
+        for (UINT level = 1; level < s.levels; ++level) if (UINT64 offset; SUCCEEDED(texture_level_offset(s.layout, level, offset)))
+            levels[s.level_places.emplace_back(s.address + offset)].push_back({&s, level});
     }
     // What nothing named for long goes away: textures the title still has in its memory, all it gave back, and what the
     // GPU drew where it has drawn another one since.

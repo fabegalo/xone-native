@@ -59,7 +59,7 @@ Passaram, com teclado e botão Xbox simulado: abrir pela Home e pelo Guide, sobr
 - **Perfis:** criar e escolher.
 - **Sistema:** abrir e preparar a dash, ligar o driver gráfico original, sons e idioma.
 
-"Jogar" executa `xone-native play <jogo>`: a dash original abre, e o próprio servidor de lançamentos do console recebe o pedido, como quando ela mesma abre um jogo. A opção do driver fica no estado do console (`original_driver`, desligada por padrão) e vale também para os jogos abertos pela dash; uma `XONE_ERA_ORIGINAL_DRIVER` já definida tem prioridade. Ao abrir, o launcher confere de novo os jogos que uma versão anterior marcou como incompletos: era o caso do FH2, que hoje carrega inteiro. Com a dash aberta, ele não altera nada.
+"Jogar" executa `xone-native play <jogo>`: a dash original abre, e o próprio servidor de lançamentos do console recebe o pedido, como quando ela mesma abre um jogo. A opção do driver fica no estado do console (`graphics_driver`, no driver original por padrão desde 27/12; o valor antigo, que só registrava o padrão de antes, não é lido) e vale também para os jogos abertos pela dash; uma `XONE_ERA_ORIGINAL_DRIVER` já definida tem prioridade. Ao abrir, o launcher confere de novo os jogos que uma versão anterior marcou como incompletos: era o caso do FH2, que hoje carrega inteiro. Com a dash aberta, ele não altera nada.
 
 Testado em pastas de dados separadas: criar perfil, adicionar e remover o Sonic Mania, trocar idioma, navegar por teclado, preparar a dash pela janela e abrir o Sonic pelo launcher, também com o driver original, até a tela de título, com a volta ao launcher ao fechar. O controle é lido pelo XInput e ainda não foi testado com um controle físico. Os modos Fiel e Enhanced entram aqui quando existirem.
 
@@ -84,7 +84,7 @@ Continua nossa a memória do `kernelx`, além de `d3d11_x`, `acphal` e as classe
 
 ### Driver gráfico original em 23/12
 
-Com `XONE_ERA_ORIGINAL_DRIVER=1`, o jogo usa os próprios `d3d11_x.dll` e `umd.dll`, sem alteração. Eles produzem os comandos da GPU do Xbox, e `src/graphics/original` os traduz para Direct3D 12; os shaders vêm do DXBC do próprio jogo. É o sucessor aprovado do vínculo atual, que continua sendo o padrão até o mantenedor trocar.
+Por padrão, desde 27/12, o jogo usa os próprios `d3d11_x.dll` e `umd.dll`, sem alteração. Eles produzem os comandos da GPU do Xbox, e `src/graphics/original` os traduz para Direct3D 12; os shaders vêm do DXBC do próprio jogo. É o sucessor aprovado do vínculo anterior, que só atende os pacotes sem esse driver ou com uma revisão ainda não conferida (o log diz qual arquivo) e a opção desligada, `XONE_ERA_ORIGINAL_DRIVER=0`.
 
 A tradução ocupa vários núcleos: uma thread lê os comandos do jogo, outra os traduz (`render_queue.h`) e uma terceira os grava no Direct3D 12 (`command_stream.h`). Grupos de threads traduzem shaders e compilam pipelines antes do primeiro uso, preparam texturas e dados compactados e abrem memória da placa, e três perguntam ao Windows, adiantadas, que memória o jogo escreveu (`write_watch.h`). Texturas dividem blocos de memória da placa e são liberadas após 300 quadros sem uso.
 

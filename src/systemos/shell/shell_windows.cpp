@@ -420,7 +420,7 @@ void serve(const std::string& wanted) {
     if (!verify_stage(root / "systemos", source, error)) throw Failure(error);
     // The launcher's choice reaches the titles this process starts. A value already in the environment wins.
     constexpr wchar_t driver[] = L"XONE_ERA_ORIGINAL_DRIVER";
-    if (state.settings.original_driver && !GetEnvironmentVariableW(driver, nullptr, 0)) SetEnvironmentVariableW(driver, L"1");
+    if (!state.settings.original_driver && !GetEnvironmentVariableW(driver, nullptr, 0)) SetEnvironmentVariableW(driver, L"0");
 
     std::wstring self(32768, L'\0');
     self.resize(GetModuleFileNameW(nullptr, self.data(), static_cast<DWORD>(self.size())));

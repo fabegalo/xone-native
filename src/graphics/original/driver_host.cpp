@@ -1,24 +1,28 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "driver_host.h"
 
+#include "../../content/sha256.h"
 #include "../../era/loader/title_modules.h"
 #include "../../era/memory/era_memory.h"
+#include "../../platform/file_path.h"
 #include "command_processor.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <iterator>
 #include <mutex>
 #include <span>
+#include <vector>
 
 #include <intrin.h>
 
 namespace xboxone::era::graphics::original {
 namespace {
 constexpr std::string_view driver_files[]{"d3d11_x.dll", "umd.dll", "sc_dll.dll", "xg_x.dll", "msmmd.dll"};
-std::atomic<int> wanted{-1};
+std::atomic<bool> wanted{false};
 
 // ---- \\.\VdKmd, the console's graphics kernel driver
 HANDLE const graphics_device = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(0x7D00)); // a name for it; only compared, never given to Windows
@@ -224,16 +228,24 @@ const Caller callers[]{
     {"7c8073e090b018990e59423253383563c0f30be16b81efef60929cee3f82c678", later_answers}, {"ff5bcb016200f22bf23b7adc5a6027564c83a45d89eb389b38db9ac41ef4b588", later_answers}};
 } // namespace
 
-bool enabled() {
-    int now = wanted.load();
-    if (now < 0) {
-        wchar_t value[2]{};
-        now = GetEnvironmentVariableW(L"XONE_ERA_ORIGINAL_DRIVER", value, 2) == 1 && value[0] == L'1';
-        wanted = now;
+void choose(const std::filesystem::path& system32) {
+    wchar_t value[2]{};
+    if (GetEnvironmentVariableW(L"XONE_ERA_ORIGINAL_DRIVER", value, 2) == 1 && (value[0] == L'0' || value[0] == L'1')) { wanted = value[0] == L'1'; return; }
+    for (const std::string_view name : {"d3d11_x.dll", "umd.dll", "sc_dll.dll"}) { // the files whose contract changes with the revision
+        std::ifstream in(detail::file_path(system32 / name), std::ios::binary);
+        if (!in) return; // a package without this driver
+        const std::vector<std::uint8_t> file{std::istreambuf_iterator<char>(in), {}};
+        detail::Sha256 hash;
+        hash.update(file);
+        const std::string identity = hash.finish();
+        if (name == "sc_dll.dll" ? compiler_revision(identity) : std::ranges::find(callers, identity, &Caller::sha256) != std::end(callers)) continue;
+        std::fprintf(stderr, "xone-era: original driver: %.*s (sha256 %.16s) is not a verified revision; the runtime's own Direct3D binding serves this title\n",
+                     int(name.size()), name.data(), identity.c_str());
+        return;
     }
-    return now == 1;
+    wanted = true;
 }
-void enable() { wanted = 1; }
+bool enabled() { return wanted; }
 
 bool driver_library(std::string_view library) {
     return std::any_of(std::begin(driver_files), std::end(driver_files), [&](std::string_view known) { return same_library(known, library); });

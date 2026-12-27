@@ -6,10 +6,13 @@
 #include "xboxone_native/era_loader.h"
 
 #include <cstdint>
+#include <filesystem>
 
 namespace xboxone::era::graphics::original {
-bool enabled(); // XONE_ERA_ORIGINAL_DRIVER=1; the runtime's own Direct3D binding serves the title otherwise
-void enable();  // tests
+// The title's package decides: its own driver serves it when this runtime knows that revision, the runtime's own
+// Direct3D binding otherwise. XONE_ERA_ORIGINAL_DRIVER=0 or 1 decides instead. Called once, before the title is mapped.
+void choose(const std::filesystem::path& system32);
+bool enabled();
 bool driver_library(std::string_view library); // one of the driver's own files
 // Imports of the driver's files that the console's kernel answers; nullptr leaves them to the title's kernelx.dll.
 void* resolve_driver_import(const ImportRequest& request);

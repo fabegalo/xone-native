@@ -36,7 +36,8 @@ void test_state_roundtrip() {
     console::State state;
     state.settings.language = "pt-BR";
     state.settings.ui_volume = 30;
-    state.settings.original_driver = true;
+    check(state.settings.original_driver, "the original driver is the default");
+    state.settings.original_driver = false;
     state.settings.library_folders = {"C:\\Jogos\\Pacotes\tcom tab", "/home/deck/Títulos"};
     state.profiles.push_back({console::new_profile_id(), "Ana\nLinha", 3, 10, 20});
     console::Title t;
@@ -52,13 +53,15 @@ void test_state_roundtrip() {
     check(console::save(scratch.path, state, error), "state saves");
     console::State loaded;
     check(console::load(scratch.path, loaded, error) && error.empty(), "state loads");
-    check(loaded.settings.language == "pt-BR" && loaded.settings.ui_volume == 30 && loaded.settings.original_driver, "settings persist");
+    check(loaded.settings.language == "pt-BR" && loaded.settings.ui_volume == 30 && !loaded.settings.original_driver, "settings persist");
     check(loaded.settings.library_folders == state.settings.library_folders, "folders with tabs/Unicode persist");
     check(loaded.profiles.size() == 1 && loaded.profiles[0].name == "Ana\nLinha" && loaded.profiles[0].avatar == 3, "profile persists");
     check(loaded.titles.size() == 1 && loaded.titles[0].name == t.name && loaded.titles[0].pinned &&
           loaded.titles[0].readiness == console::Readiness::blocked && loaded.titles[0].play_count == 4 &&
           loaded.titles[0].check_detail == t.check_detail, "title persists");
 
+    std::ofstream(scratch.path / "console-state.txt", std::ios::binary) << "xone-console-state 1\nsetting\toriginal_driver\t0\n";
+    check(console::load(scratch.path, loaded, error) && error.empty() && loaded.settings.original_driver, "the old default is not read as a choice");
     std::ofstream(scratch.path / "console-state.txt", std::ios::trunc) << "xone-console-state 1\nprofile\tnot-hex\tX\t0\t0\t0\n";
     check(console::load(scratch.path, loaded, error) && !error.empty() && loaded.profiles.empty(), "malformed state reported, defaults used");
     bool preserved = false;

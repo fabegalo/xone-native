@@ -6,6 +6,7 @@
 // the working directory. A watchdog ends the process at the deadline; faults
 // are reported with title-relative addresses.
 #include "xboxone_native/era_loader.h"
+#include "../../graphics/original/driver_host.h"
 #include "../../graphics/presentation/era_display.h"
 #include "../audio/era_audio.h"
 #include "era_session.h"
@@ -272,7 +273,9 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     const std::filesystem::path title = std::filesystem::absolute(argv[2]);
-    xboxone::era::bind_title_modules((title.parent_path().parent_path() / L"EmbeddedXvd/Windows/System32").wstring());
+    const auto system32 = title.parent_path().parent_path() / L"EmbeddedXvd/Windows/System32";
+    xboxone::era::graphics::original::choose(system32);
+    xboxone::era::bind_title_modules(system32.wstring());
     const HRESULT acp_binding = xboxone::era::bind_acp_module((title.parent_path().parent_path() /
         L"EmbeddedXvd/Windows/System32/AcpHal.dll").wstring());
     // An unverified revision stays unbound: its AcpHal imports remain unresolved.

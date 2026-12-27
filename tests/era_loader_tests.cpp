@@ -788,6 +788,13 @@ int main(int argc, char** argv) {
         if (exported) check(reinterpret_cast<unsigned long long(*)()>(exported)() == ((1ull << 32) | GetCurrentProcessId()), "its DllMain ran exactly once");
         check(import("MSVCP140.dll", "?uncaught_exception@std@@YA_NXZ") != nullptr, "a library the package does not bring comes from the host");
 
+        graphics::original::choose(system32);
+        check(!graphics::original::enabled(), "a package without a graphics driver keeps the runtime's own binding");
+        for (const char* name : {"d3d11_x.dll", "umd.dll", "sc_dll.dll"}) std::ofstream(system32 / name) << "another revision";
+        graphics::original::choose(system32);
+        check(!graphics::original::enabled(), "an unknown revision of the driver is never chosen");
+        for (const char* name : {"d3d11_x.dll", "umd.dll", "sc_dll.dll"}) fs::remove(system32 / name);
+
         const auto module = reinterpret_cast<decltype(&GetModuleHandleW)>(import("kernelx.dll", "GetModuleHandleW"))(L"vcruntime140");
         PVOID base = nullptr;
         const auto find_base = reinterpret_cast<PVOID(WINAPI*)(PVOID, PVOID*)>(import("ntdll.dll", "RtlPcToFileHeader"));
@@ -852,8 +859,9 @@ int main(int argc, char** argv) {
     }
     if (argc == 3 && std::string(argv[1]) == "--original-driver") { // <package>/EmbeddedXvd/Windows/System32
         using namespace xboxone::era;
-        graphics::original::enable();
         const std::filesystem::path system32(argv[2]);
+        graphics::original::choose(system32);
+        check(graphics::original::enabled(), "a known revision of the package's driver is the default");
         bind_title_modules(system32.wstring());
         check(SUCCEEDED(bind_d3d11x_abi((system32 / "combase.dll").wstring())) && SUCCEEDED(bind_xg_module((system32 / "xg_x.dll").wstring())) && initialize_title_modules() && SUCCEEDED(initialize_xg_module()), "the package's texture layouts are available");
         original_driver_scene::run([](bool ok, const char* what) { check(ok, what); });

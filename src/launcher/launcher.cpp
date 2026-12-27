@@ -674,6 +674,7 @@ int run(HINSTANCE instance, int show) {
     WNDCLASSW kind{};
     kind.lpfnWndProc = on_message;
     kind.hInstance = instance;
+    kind.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
     kind.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     kind.lpszClassName = window_class;
     winrt::check_bool(RegisterClassW(&kind));

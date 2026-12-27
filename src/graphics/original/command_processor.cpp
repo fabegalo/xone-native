@@ -26,7 +26,7 @@ enum Packet : Word { // PM4 type 3; the ones from 0x9B up exist only on the cons
     index_base = 0x26, write_data = 0x37, wait_memory = 0x3C, indirect_buffer = 0x3F, indirect_constant = 0x33, event = 0x46, event_end = 0x47, copy_data = 0x40,
     surface_sync = 0x43, dma = 0x50, context_registers = 0x69, shader_registers = 0x76, user_registers = 0x79, load_constants = 0x80,
     direct_write = 0x100, write_constants = 0x81, save_constants = 0x83, load_addresses = 0x98, copy_address = 0x99, switch_buffer = 0x8B, count_tables = 0x84, table_ring = 0x90, draw_table_ring = 0x95, index_size = 0x13, stream_out = 0x34, unused_buffer = 0x9A, shader_end = 0x48, recorded_buffer = 0x97, indirect_base = 0x11, dispatch_indirect = 0x16, draw_indirect = 0x24, draw_indexed_indirect = 0x25, draw_indices = 0x35, wait_constants = 0x86, count_draws = 0x85, table_address = 0x96, dump_constants = 0x9B, dump_table = 0xAE, shader_limits = 0xBE, draw_modifier = 0x9D,
-    primitive = 0x9E, vertex_block = 0xA0, pixel_block = 0xA1, program = 0xA2, end_tables = 0xA7, begin_operation = 0xAB, end_operation = 0xAC };
+    primitive = 0x9E, draw_preamble = 0x36, vertex_block = 0xA0, pixel_block = 0xA1, program = 0xA2, end_tables = 0xA7, begin_operation = 0xAB, end_operation = 0xAC };
 enum Operation : Word { op_none = 0, op_copy = 0x08, op_resolve = 0x0A, op_clear_color = 0x0D, op_clear_depth = 0x0F, op_fast_clear = 0x14, op_generate = 0x16, op_clear_view = 0x19, op_expand_samples = 0x11 };
 constexpr std::pair<Word, Stage> program_registers[]{{shader::vertex_program, stage_vertex}, {shader::pixel_program, stage_pixel}, {shader::geometry_program, stage_geometry}, {shader::compute_program, stage_compute}};
 constexpr Word fast_clear_note = 0xE4; // marks a clear that goes to the target's compression metadata
@@ -221,25 +221,37 @@ private:
 
     void draw(bool indexed, const Word* body, std::uint64_t base = 0) {
         Draw call;
-        const Held *vertex, *pixel;
+        auto held = tables();
         call.indexed = indexed;
         if (indexed) wait_tables();
         if (indexed) {
             call.instances = body[0] == 0xffffffff ? 1 : body[0];
             call.first = body[1]; call.count = body[2]; call.base_vertex = static_cast<std::int32_t>(body[3]); call.first_instance = body[4];
-            vertex = table(base | body[5]); pixel = table(base | (body[5] + 0x200));
+            held[stage_vertex] = table(base | body[5]); held[stage_pixel] = table(base | (body[5] + 0x200));
         } else {
             call.count = body[0]; call.instances = state_.instances;
-            call.first = state_.shader[shader::vertex_data]; call.first_instance = state_.shader[shader::vertex_data + 1];
-            vertex = table(vertex_table_); pixel = table(pixel_table_);
+            call.first = state_.shader[first_data()]; call.first_instance = state_.shader[first_data() + 1];
         }
-        renderer.draw(state_, call, vertex, pixel, geometry());
+        renderer.draw(state_, call, held);
         if (indexed) ++draws_done_; // this packet does the counting itself
     }
 
     // Commands that find their tables in the registers instead of naming them; the title counts these itself.
-    void draw_from_registers(const Draw& call) { renderer.draw(state_, call, table(vertex_table_), table(pixel_table_), geometry()); }
-    const Held* geometry() { return bits(state_.context[reg::stages], 5, 1) ? table(geometry_table_) : nullptr; }
+    void draw_from_registers(const Draw& call) { renderer.draw(state_, call, tables()); }
+    Word first_data() const { // of the program that reads the vertices
+        const Stages stages{state_.context[reg::stages]};
+        return stages.tessellation() ? shader::local_data : stages.geometry() ? shader::export_data : shader::vertex_data;
+    }
+    PerStage<const Held*> tables() {
+        const Stages stages{state_.context[reg::stages]};
+        const std::uint64_t last = stages.geometry() ? export_table_ : vertex_table_;
+        PerStage<const Held*> out{};
+        out[stage_vertex] = table(stages.tessellation() ? local_table_ : last);
+        out[stage_pixel] = table(pixel_table_);
+        if (stages.geometry()) out[stage_geometry] = table(geometry_table_);
+        if (stages.tessellation()) { out[stage_hull] = table(hull_table_); out[stage_domain] = table(domain_table_); }
+        return out;
+    }
 
     void end_operation_now() {
         switch (operation_) {
@@ -281,6 +293,7 @@ private:
         case index_type: state_.index_type = body[0]; break;
         case instances: state_.instances = body[0]; break;
         case primitive: state_.primitive = body[0]; break;
+        case draw_preamble: state_.primitive = bits(body[0], 0, 6) << 9 | (count > 2 ? bits(body[2], 8, 6) << 20 : 0); break; // the same registers, and the corners of a patch
         // A program's fixed registers travel packed; these are the places umd.dll itself unpacks them to.
         case vertex_block:
             if (count < 3) { renderer.unsupported("vertex program registers", count); break; }
@@ -299,9 +312,11 @@ private:
             if (body[0] == shader::vertex_data + 2) vertex_table_ = reader.base | body[1];
             else if (body[0] == shader::pixel_data) pixel_table_ = reader.base | body[1];
             else if (body[0] == shader::compute_data) compute_table_ = reader.base | body[1];
-            else if (body[0] == shader::export_data + 2) vertex_table_ = reader.base | body[1]; // the vertex program ahead of a geometry program
+            else if (body[0] == shader::export_data + 2) export_table_ = reader.base | body[1]; // the program ahead of a geometry program
+            else if (body[0] == shader::local_data + 2) local_table_ = reader.base | body[1]; // the one ahead of a hull program
+            else if (body[0] == shader::hull_data) hull_table_ = reader.base | body[1];
             else if (body[0] == shader::geometry_data) geometry_table_ = reader.base | body[1];
-            else if (body[0] == shader::vertex_data) break; // the program that only copies a geometry program's output
+            else if (body[0] == shader::vertex_data || body[0] == shader::export_data) domain_table_ = reader.base | body[1]; // of a program without vertices of its own: the domain program, or the one that only copies a geometry program's output
             else renderer.unsupported("table of a stage", body[0]);
             break;
         case draw_auto: if (operation_ == op_none) draw(false, body); else if (operation_ == op_generate) renderer.generate_level(state_); else if (operation_ == op_clear_view) renderer.clear_view(state_); break;
@@ -311,7 +326,7 @@ private:
             Draw call;
             call.indexed = true; call.first = body[1]; call.count = body[2];
             call.instances = operation == draw_indices ? state_.instances : body[0] == 0xffffffff ? 1 : body[0];
-            call.base_vertex = static_cast<std::int32_t>(state_.shader[shader::vertex_data]); call.first_instance = state_.shader[shader::vertex_data + 1];
+            call.base_vertex = static_cast<std::int32_t>(state_.shader[first_data()]); call.first_instance = state_.shader[first_data() + 1];
             draw_from_registers(call);
             break;
         }
@@ -387,7 +402,7 @@ private:
             else execute(Processor::reader({address(body) & ~std::uint64_t{3}, bits(body[2], 0, 20)}, std::uint64_t{body[3]} << 32), depth + 1);
             break;
         // What these settle on the console (caches, counters, hardware set-up) the renderer derives by itself.
-        case context_control: case event: case surface_sync: case user_registers: case draw_modifier: case 0x36: case 0x12: case switch_buffer: case draw_table_ring: case index_size: case shader_limits: break;
+        case context_control: case event: case surface_sync: case user_registers: case draw_modifier: case 0x12: case switch_buffer: case draw_table_ring: case index_size: case shader_limits: break;
         default: renderer.unsupported("packet", operation);
         }
         if (reader.bad) renderer.unsupported("command stream", reader.bad);
@@ -411,7 +426,7 @@ private:
     std::vector<std::uint8_t> memory_ = std::vector<std::uint8_t>(constant_memory_bytes);
     std::unordered_map<std::uint64_t, Held> tables_, recorded_tables_; // by place in the driver's ring, which is small; those of recorded commands last as long as what was submitted with them
     std::vector<std::unordered_map<std::uint64_t, Held>::node_type> spare_tables_;
-    std::uint64_t vertex_table_ = 0, pixel_table_ = 0, geometry_table_ = 0, compute_table_ = 0;
+    std::uint64_t vertex_table_ = 0, pixel_table_ = 0, export_table_ = 0, geometry_table_ = 0, local_table_ = 0, hull_table_ = 0, domain_table_ = 0, compute_table_ = 0;
     std::unordered_map<std::uint64_t, Word> saved_; // where this engine itself put its memory: the GPU has no part in that
     std::array<Word, 32> late_{};
     std::uint64_t indirect_base_ = 0;

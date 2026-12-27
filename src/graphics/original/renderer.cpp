@@ -205,7 +205,8 @@ struct Shader {
 };
 struct Layout { // root signature of the shaders of a draw
     ComPtr<ID3D12RootSignature> root;
-    std::array<int, 3> constants{-1, -1, -1}, inputs{-1, -1, -1}, outputs{-1, -1, -1}, samplers{-1, -1, -1}; // first parameter by shader
+    PerStage<int> constants{}, inputs{}, outputs{}, samplers{}; // first parameter by shader; a compute program has the first place
+    bool constants_in_tables = false; // more of them than the signature has room for
 };
 struct Access { UINT64 read = 0, written = 0; }; // counted by the moments of a list
 struct Block { // memory
@@ -354,7 +355,8 @@ struct Renderer::Device {
     struct {
         Pipeline* pipeline = nullptr;
         ID3D12RootSignature* root = nullptr;
-        UINT64 targets = 0, samplers[3]{};
+        UINT64 targets = 0;
+        PerStage<UINT64> samplers{};
         D3D_PRIMITIVE_TOPOLOGY topology{};
         D3D12_VIEWPORT viewport{};
         D3D12_RECT area{};
@@ -1421,7 +1423,7 @@ struct Renderer::Device {
     }
     // Titles create their shaders long before they draw with them.
     void prepare_shaders() {
-        for (const auto& source : new_shaders()) if (source->stage == stage_vertex || source->stage == stage_pixel || source->stage == stage_geometry || source->stage == stage_compute)
+        for (const auto& source : new_shaders())
             translator.post([this, known = &known_shader(source)] { known->ready.make([&] { translate(*known); }); });
     }
     void translate(Shader& shader) { // on any thread
@@ -1483,6 +1485,20 @@ struct Renderer::Device {
         known.recorded = recorded_shaders();
         return known;
     }
+    // The same for a stage whose next one is chosen already.
+    struct Chosen { Shader* shader = nullptr; std::shared_ptr<const Places> places; UINT64 recorded = 0; };
+    std::unordered_map<UINT64, Chosen> chosen;
+    const Chosen& ahead_of(const Shader& after, const Program& before) {
+        Chosen& known = chosen[mix(reinterpret_cast<UINT64>(before.compiled.get()), after.id)];
+        if (known.recorded == recorded_shaders()) return known;
+        std::size_t best = ~std::size_t{0};
+        for (const auto& a : shaders_alike(before)) if (Shader* const first = shader(a.shader)) {
+            const std::size_t apart = unmatched(*first, after).size();
+            if (apart < best) { best = apart; known.shader = first; known.places = a.places; }
+        }
+        known.recorded = recorded_shaders();
+        return known;
+    }
     static std::vector<D3D11_SIGNATURE_PARAMETER_DESC> unmatched(const Shader& before, const Shader& ps) { // what it reads that nobody writes
         std::vector<D3D11_SIGNATURE_PARAMETER_DESC> out;
         for (const auto& in : ps.takes) if (in.SystemValueType == D3D_NAME_UNDEFINED && in.ReadWriteMask &&
@@ -1490,17 +1506,22 @@ struct Renderer::Device {
         return out;
     }
     static constexpr UINT unbound_slot = D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - 1;
-    Layout* layout(const Shader* first, const Shader* second, const Shader* third = nullptr) {
-        auto& known = layouts[mix(mix(first ? first->id : 0, second ? second->id : 0), third ? third->id : 0)];
+    Layout* layout(const PerStage<Shader*>& used, bool compute = false) {
+        UINT64 key = compute;
+        for (const Shader* const s : used) key = mix(key, s ? s->id : 0);
+        auto& known = layouts[key];
         if (known) return known->root ? known.get() : nullptr;
         known = std::make_unique<Layout>();
         std::vector<D3D12_ROOT_PARAMETER> parameters;
         std::deque<std::vector<D3D12_DESCRIPTOR_RANGE>> ranges;
-        const Shader* const used[]{first, second, third};
-        for (int i = 0; i < 3; ++i) if (const Shader* const s = used[i]) {
-            const auto visibility = !second ? D3D12_SHADER_VISIBILITY_ALL : i == 2 ? D3D12_SHADER_VISIBILITY_GEOMETRY : i ? D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_VERTEX;
+        SIZE_T words = 0; // a signature has room for 64
+        for (const Shader* const s : used) if (s) words += s->constants.size() * 2 + !s->inputs.empty() + !s->outputs.empty() + !s->samplers.empty();
+        known->constants_in_tables = words > 64;
+        for (unsigned i = 0; i < used.size(); ++i) if (const Shader* const s = used[i]) {
+            constexpr PerStage<D3D12_SHADER_VISIBILITY> seen_by{D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_GEOMETRY, D3D12_SHADER_VISIBILITY_HULL, D3D12_SHADER_VISIBILITY_DOMAIN};
+            const auto visibility = compute ? D3D12_SHADER_VISIBILITY_ALL : seen_by[i];
             if (!s->constants.empty()) known->constants[i] = int(parameters.size());
-            for (const auto& c : s->constants) { auto& p = parameters.emplace_back(); p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; p.Descriptor = {c.slot, 0}; p.ShaderVisibility = visibility; }
+            if (!known->constants_in_tables) for (const auto& c : s->constants) { auto& p = parameters.emplace_back(); p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; p.Descriptor = {c.slot, 0}; p.ShaderVisibility = visibility; }
             const auto table = [&](const std::vector<Binding>& all, D3D12_DESCRIPTOR_RANGE_TYPE type, int& out) {
                 if (all.empty()) return;
                 out = int(parameters.size());
@@ -1508,6 +1529,7 @@ struct Renderer::Device {
                 for (UINT k = 0; k < all.size(); ++k) list_of.push_back({type, 1, all[k].slot, 0, k});
                 auto& p = parameters.emplace_back(); p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p.DescriptorTable = {UINT(list_of.size()), list_of.data()}; p.ShaderVisibility = visibility;
             };
+            if (known->constants_in_tables) table(s->constants, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, known->constants[i]);
             table(s->inputs, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, known->inputs[i]);
             table(s->outputs, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, known->outputs[i]);
             table(s->samplers, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, known->samplers[i]);
@@ -1728,18 +1750,22 @@ struct Renderer::Device {
         static const Table nothing;
         if (!table) table = &nothing;
         const auto fetch = [&](const auto& slots, UINT slot, auto& out) { return slot < slots.size() && slots[slot] != Places::absent && table->read(slots[slot], out); };
+        const UINT constant_views = l.constants_in_tables && !s.constants.empty() ? take_views(UINT(s.constants.size())) : 0;
         for (UINT i = 0; i < s.constants.size(); ++i) {
             BufferDescriptor v;
+            UINT64 size = 256;
             D3D12_GPU_VIRTUAL_ADDRESS at = zero->GetGPUVirtualAddress();
             if (fetch(places.constants, s.constants[i].slot, v) && !v.empty()) {
                 Memory from;
                 if (memory(v.address(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, from, (std::min)(UINT64{65536}, v.bytes()))) {
-                    at = from.address();
+                    at = from.address(); size = ((std::min)(UINT64{65536}, v.bytes()) + 255) & ~255ull;
                     if (at % 256) { const UINT64 bytes = (std::min)(UINT64{65536}, v.bytes()); const auto copy = upload((bytes + 255) & ~255ull, 256); std::memcpy(copy.data, reinterpret_cast<const void*>(v.address()), bytes); at = copy.address(); }
                 }
             }
+            if (l.constants_in_tables) { const D3D12_CONSTANT_BUFFER_VIEW_DESC desc{at, UINT(size)}; device->CreateConstantBufferView(&desc, view_cpu(constant_views + i)); continue; }
             if (compute) list.SetComputeRootConstantBufferView(l.constants[index] + i, at); else list.SetGraphicsRootConstantBufferView(l.constants[index] + i, at);
         }
+        if (l.constants_in_tables && !s.constants.empty()) { if (compute) list.SetComputeRootDescriptorTable(l.constants[index], view_gpu(constant_views)); else list.SetGraphicsRootDescriptorTable(l.constants[index], view_gpu(constant_views)); }
         const auto resources = [&](const std::vector<Binding>& all, int parameter, bool writable) {
             if (all.empty()) return;
             const auto set = [&](UINT at) { if (compute) list.SetComputeRootDescriptorTable(parameter, view_gpu(at)); else list.SetGraphicsRootDescriptorTable(parameter, view_gpu(at)); };
@@ -1849,11 +1875,15 @@ struct Renderer::Device {
     void draw(const State& state, const Draw& call) {
         if (!device || (!call.arguments && (!call.count || !call.instances))) return;
         const auto& c = state.context;
-        const Word stages = c[reg::stages];
-        const bool geometry_stage = bits(stages, 5, 1) != 0;
-        if (bits(stages, 0, 3) || bits(stages, 3, 2) == 1) { report("tessellation", stages); return; }
-        const UINT64 vertex_program = geometry_stage ? std::uint64_t{state.shader[shader::export_program]} << 8 : state.programs[stage_vertex];
+        const Stages stages{c[reg::stages]};
+        const bool geometry_stage = stages.geometry(), tessellated = stages.tessellation();
+        const auto in_register = [&](Word which) { return std::uint64_t{state.shader[which]} << 8; };
+        const UINT64 last_program = geometry_stage ? in_register(shader::export_program) : state.programs[stage_vertex];
+        const UINT64 vertex_program = tessellated ? in_register(shader::local_program) : last_program;
         static const Program none;
+        const Program& hull = tessellated ? program(stage_hull, in_register(shader::hull_program)) : none;
+        const Program& domain = tessellated ? program(stage_domain, last_program) : none;
+        if (tessellated && (!hull.shader || !domain.shader)) { report(hull.shader ? "domain program" : "hull program", hull.shader ? last_program : in_register(shader::hull_program)); return; }
         const Program& vertex = program(stage_vertex, vertex_program);
         const Program& geometry = geometry_stage ? program(stage_geometry, state.programs[stage_geometry]) : none;
         if (geometry_stage && !geometry.shader) { report("geometry program", state.programs[stage_geometry]); return; }
@@ -1883,25 +1913,44 @@ struct Renderer::Device {
 
         Shader* vs = shader(vertex.shader);
         Shader* ps = pixel.shader ? shader(pixel.shader) : nullptr;
-        Shader* gs = geometry.shader ? shader(geometry.shader) : nullptr;
-        const Places *vertex_places = vertex.places.get(), *pixel_places = pixel.places.get(), *geometry_places = geometry.places.get();
-        if (gs) { const Pair& pair = paired(vertex, geometry); vs = pair.before; gs = pair.after; vertex_places = pair.before_places.get(); geometry_places = pair.after_places.get(); }
-        else if (ps) { const Pair& pair = paired(vertex, pixel); vs = pair.before; ps = pair.after; vertex_places = pair.before_places.get(); pixel_places = pair.after_places.get(); }
-        if (!vs || (pixel.shader && !ps) || (geometry.shader && !gs)) { report("shader of a draw", vertex.shader->id); return; }
+        PerStage<Shader*> used{vs, ps, geometry.shader ? shader(geometry.shader) : nullptr, hull.shader ? shader(hull.shader) : nullptr, domain.shader ? shader(domain.shader) : nullptr};
+        const PerStage<const Program*> programs{&vertex, &pixel, &geometry, &hull, &domain};
+        PerStage<const Places*> places{};
+        for (unsigned i = 0; i < places.size(); ++i) places[i] = programs[i]->places.get();
+        if (geometry_stage || tessellated || ps) { // from the last stage back to the first
+            constexpr Stage order[]{stage_pixel, stage_geometry, stage_domain, stage_hull, stage_vertex};
+            const Program* after = nullptr;
+            Stage next{};
+            bool first = true;
+            for (const Stage stage : order) {
+                if (!programs[stage]->shader) continue;
+                if (after && first) {
+                    const Pair& pair = paired(*programs[stage], *after);
+                    used[stage] = pair.before; used[next] = pair.after; places[stage] = pair.before_places.get(); places[next] = pair.after_places.get();
+                    first = false;
+                } else if (after && used[next]) { const Chosen& one = ahead_of(*used[next], *programs[stage]); used[stage] = one.shader; places[stage] = one.places.get(); }
+                after = programs[stage]; next = stage;
+            }
+        }
+        vs = used[stage_vertex]; ps = used[stage_pixel];
+        Shader *const gs = used[stage_geometry], *const hs = used[stage_hull], *const ds = used[stage_domain];
+        if (!vs || (pixel.shader && !ps) || (geometry.shader && !gs) || (tessellated && (!hs || !ds))) { report("shader of a draw", vertex.shader->id); return; }
         if (!pixel.shader && color_count) { report("pixel program", state.programs[stage_pixel]); return; }
-        if (!color_count && !z && (!ps || ps->outputs.empty()) && (!vs || vs->outputs.empty()) && (!gs || gs->outputs.empty())) return; // leaves nothing behind
-        const Layout* const signature = layout(vs, ps ? ps : &no_shader, gs);
+        if (!color_count && !z && std::ranges::all_of(used, [](const Shader* s) { return !s || s->outputs.empty(); })) return; // leaves nothing behind
+        const Layout* const signature = layout(used);
         if (!signature) return;
 
         // Pipeline: every state that Direct3D 12 fixes at creation.
-        const Word primitive = state.primitive >> 9;
+        const Word primitive = bits(state.primitive, 9, 6), corners = bits(state.primitive, 20, 6); // corners: of a patch
         const D3D_PRIMITIVE_TOPOLOGY topology = primitive == 4 ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST : primitive == 6 ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP : primitive == 1 ? D3D_PRIMITIVE_TOPOLOGY_POINTLIST :
-            primitive == 2 ? D3D_PRIMITIVE_TOPOLOGY_LINELIST : primitive == 3 ? D3D_PRIMITIVE_TOPOLOGY_LINESTRIP : D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-        if (!topology) { report("primitive type", state.primitive); return; }
-        const bool restart = primitive == 6 || primitive == 3 ? call.indexed && bits(c[reg::restart_enable], 0, 1) : false;
+            primitive == 2 ? D3D_PRIMITIVE_TOPOLOGY_LINELIST : primitive == 3 ? D3D_PRIMITIVE_TOPOLOGY_LINESTRIP :
+            primitive >= 10 && primitive <= 13 ? D3D_PRIMITIVE_TOPOLOGY(D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ + primitive - 10) : primitive == 9 && corners && corners <= 32 ? D3D_PRIMITIVE_TOPOLOGY(D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + corners - 1) : D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+        if (!topology || (primitive == 9) != tessellated) { report("primitive type", state.primitive); return; }
+        const bool restart = primitive == 6 || primitive == 3 || primitive == 11 || primitive == 13 ? call.indexed && bits(c[reg::restart_enable], 0, 1) : false;
         // The alpha of the first target chooses the samples a pixel covers; the program may say otherwise.
         const bool alpha_covers = ps && bits(c[reg::alpha_to_mask], 0, 1) && !bits(c[reg::db_shader_control], 11, 1);
         UINT64 key = mix(mix(vs->id, ps ? ps->id : 0), gs ? gs->id : 0);
+        if (tessellated) key = mix(mix(key, hs->id), ds->id);
         for (const UINT64 v : {UINT64{vertex.reads_id}, UINT64{c[reg::step_rates]} | UINT64{c[reg::step_rates + 1]} << 32, UINT64{primitive}, UINT64{mask}, UINT64{depth_control}, UINT64{c[reg::stencil_control]}, UINT64{c[reg::stencil_reference]} >> 8, UINT64{c[reg::raster_control]}, UINT64{c[reg::clip_control]},
             UINT64{c[reg::offset_clamp]}, UINT64{c[reg::offset_front_scale]}, UINT64{c[reg::offset_front]}, UINT64{c[reg::sample_mask]}, UINT64{c[reg::color_control]}, UINT64{alpha_covers}, UINT64{restart} | UINT64{state.index_type & 1} << 1}) key = mix(key, v);
         for (UINT i = 0; i < color_count; ++i) { key = mix(key, formats[i]); key = mix(key, c[reg::blend + i]); key = mix(key, colors[i] ? colors[i]->samples : 0); }
@@ -1912,12 +1961,13 @@ struct Renderer::Device {
             D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
             desc.pRootSignature = signature->root.Get();
             std::vector<std::uint8_t> vertex_code;
-            if (const auto missing = ps ? unmatched(*(gs ? gs : vs), *ps) : std::vector<D3D11_SIGNATURE_PARAMETER_DESC>{}; !missing.empty()) {
+            if (const auto missing = ps ? unmatched(*(gs ? gs : ds ? ds : vs), *ps) : std::vector<D3D11_SIGNATURE_PARAMETER_DESC>{}; !missing.empty()) {
                 vertex_code = vs->code;
-                if (gs || !check(add_zero_outputs(vertex_code, missing), "shader linkage")) report("inputs the stage before leaves out", ps->id);}
+                if (gs || ds || !check(add_zero_outputs(vertex_code, missing), "shader linkage")) report("inputs the stage before leaves out", ps->id);}
             desc.VS = {vs->code.data(), vs->code.size()};
             if (ps) desc.PS = {ps->code.data(), ps->code.size()};
             if (gs) desc.GS = {gs->code.data(), gs->code.size()};
+            if (tessellated) { desc.HS = {hs->code.data(), hs->code.size()}; desc.DS = {ds->code.data(), ds->code.size()}; }
             desc.SampleMask = c[reg::sample_mask] & 0xffff ? c[reg::sample_mask] & 0xffff : UINT_MAX;
             desc.SampleDesc.Count = 1;
             desc.BlendState.IndependentBlendEnable = TRUE;
@@ -1966,7 +2016,7 @@ struct Renderer::Device {
                 e.InstanceDataStepRate = read.index == VertexRead::by_instance ? read.instances : c[reg::step_rates + (read.index == VertexRead::by_second_rate)];
             }
             desc.IBStripCutValue = !restart ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED : state.index_type & 1 ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF : D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF;
-            desc.PrimitiveTopologyType = primitive == 1 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT : primitive <= 3 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            desc.PrimitiveTopologyType = tessellated ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH : primitive == 1 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT : primitive <= 3 || primitive == 10 || primitive == 11 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
             struct Order { D3D12_GRAPHICS_PIPELINE_STATE_DESC desc; std::vector<std::uint8_t> vertex_code; std::vector<D3D12_INPUT_ELEMENT_DESC> elements; };
             const auto order = std::make_shared<Order>(Order{desc, std::move(vertex_code), std::move(elements)}); // shaders and root signatures stay
             if (!order->vertex_code.empty()) order->desc.VS = {order->vertex_code.data(), order->vertex_code.size()};
@@ -1977,11 +2027,9 @@ struct Renderer::Device {
 
         for (int tries = 0; tries < 4; ++tries) { // memory the GPU still writes ends the list when the processor has to read it: then all goes to the next one
             record();
-            if (now.root != signature->root.Get()) { list.SetGraphicsRootSignature(signature->root.Get()); now.root = signature->root.Get(); now.samplers[0] = now.samplers[1] = now.samplers[2] = 0; }
+            if (now.root != signature->root.Get()) { list.SetGraphicsRootSignature(signature->root.Get()); now.root = signature->root.Get(); now.samplers = {}; }
             forget_bound(); returned.clear(); // of a draw given up on
-            bind(*vs, *signature, 0, call.vertex, *vertex_places, false);
-            if (ps) bind(*ps, *signature, 1, call.pixel, *pixel_places, false);
-            if (gs) bind(*gs, *signature, 2, call.geometry, *geometry_places, false);
+            for (unsigned i = 0; i < used.size(); ++i) if (used[i]) bind(*used[i], *signature, i, call.tables[i], *places[i], false);
             if (recording && now.root == signature->root.Get()) break;
         }
         // Targets last: a texture of an earlier pass may have become a target now.
@@ -2018,13 +2066,14 @@ struct Renderer::Device {
         const std::array factor{number(c[reg::blend_constant]), number(c[reg::blend_constant + 1]), number(c[reg::blend_constant + 2]), number(c[reg::blend_constant + 3])};
         if (!now.mixed || std::memcmp(&now.factor, &factor, sizeof factor)) { list.OMSetBlendFactor(factor.data()); now.factor = factor; now.mixed = true; }
 
+        const Table* const vertex_table = call.tables[stage_vertex];
         UINT slots = 0;
         std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertices;
         for (const VertexRead& read : *vertex.reads) if (read.slot == slots && slots < vertices.size()) {
             BufferDescriptor v;
             Memory from;
             auto& view = vertices[slots++] = {};
-            if (call.vertex && call.vertex->read(read.table, v) && !v.empty() && memory(v.address(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, from, v.bytes()))
+            if (vertex_table && vertex_table->read(read.table, v) && !v.empty() && memory(v.address(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, from, v.bytes()))
                 view = {from.address(), UINT((std::min)(v.bytes(), from.size - from.offset)), v.stride()};
         }
         if (slots) list.IASetVertexBuffers(0, slots, vertices.data());
@@ -2054,7 +2103,6 @@ struct Renderer::Device {
         Memory from;
         if (memory(arguments, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, from)) list.ExecuteIndirect(kind.Get(), from.resource, from.offset);
     }
-    Shader no_shader;
     D3D12_CPU_DESCRIPTOR_HANDLE nothing_{};
     D3D12_CPU_DESCRIPTOR_HANDLE null_target() {
         if (!nothing_.ptr) {
@@ -2069,7 +2117,7 @@ struct Renderer::Device {
         const Program& found = program(stage_compute, state.programs[stage_compute]);
         if (!found.shader) { report("compute program", state.programs[stage_compute]); return; }
         Shader* const cs = shader(found.shader);
-        const Layout* const signature = cs ? layout(cs, nullptr) : nullptr;
+        const Layout* const signature = cs ? layout({cs}, true) : nullptr;
         if (!signature) return;
         auto& pipeline = pipelines[mix(cs->id, 0xC5)];
         if (!pipeline) {

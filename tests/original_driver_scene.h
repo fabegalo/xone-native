@@ -23,6 +23,10 @@
 
 namespace original_driver_scene {
 template <class R = void, class... A> R method(void* object, unsigned slot, A... a) { return reinterpret_cast<R(*)(void*, A...)>((*static_cast<void***>(object))[slot])(object, a...); }
+inline void primitive(void* context, UINT type) { // titles write it inline, with a note that it changed
+    *reinterpret_cast<UINT64*>(static_cast<char*>(context) + 0x170) = UINT64{type} << 32 | 0xC0009E00;
+    *reinterpret_cast<UINT*>(static_cast<char*>(context) + 0x168) |= 0x46;
+}
 struct BufferDesc { D3D11_BUFFER_DESC d; UINT64 x; };
 struct TextureDesc { D3D11_TEXTURE2D_DESC d; UINT x[2]; };
 
@@ -96,7 +100,7 @@ template <class Check> void run(const Check& check) {
             method(on, 50, target_view, background);
         }
         method(on, 18, layout); method(on, 19, 0u, 1u, &corners, &stride, &offset); method(on, 20, 0u, indices, 0u); // 0: 16-bit indices
-        *reinterpret_cast<UINT64*>(static_cast<char*>(on) + 0x170) = 0x000009ffc0009e00ull; // triangle list, written inline by titles
+        primitive(on, 0x9FF); // triangle list
         method(on, 12, vertex); method(on, 10, pixel); for (UINT slot = 0; slot <= 30; slot += 3) if (!bundle || slot != 30) method(on, 9, slot, 1u, &image_view);
         if (bundle) method(on, 157, 4u, 30u, 4u, 30u); // the pixel stage, t30
         method(on, 9, 33u, 1u, &line_view);
@@ -183,6 +187,43 @@ template <class Check> void run(const Check& check) {
         original::wait_idle();
         verify("a level drawn by its own address is part of its texture");
     }
+    // The same picture as patches: the hull program reads how finely to divide them, the domain program where they go.
+    static const char patches[] = R"(cbuffer A:register(b0){float4 place;float4 tint;};struct C{float2 p:POSITION;float2 u:TEXCOORD;};struct V{float4 p:SV_Position;float2 u:TEXCOORD;};
+        struct F{float e[4]:SV_TessFactor;float i[2]:SV_InsideTessFactor;};
+        C vs(float2 p:POSITION,float2 u:TEXCOORD){C o;o.p=p;o.u=u;return o;}
+        F fs(InputPatch<C,4> c){F f;f.e[0]=f.e[1]=f.e[2]=f.e[3]=f.i[0]=f.i[1]=5*tint.w;return f;}
+        [domain("quad")][partitioning("integer")][outputtopology("triangle_cw")][outputcontrolpoints(4)][patchconstantfunc("fs")]C hs(InputPatch<C,4> c,uint i:SV_OutputControlPointID){return c[i];}
+        [domain("quad")]V ds(F f,float2 w:SV_DomainLocation,const OutputPatch<C,4> c){V o;float2 p=lerp(lerp(c[0].p,c[1].p,w.x),lerp(c[2].p,c[3].p,w.x),w.y);
+            o.u=lerp(lerp(c[0].u,c[1].u,w.x),lerp(c[2].u,c[3].u,w.x),w.y);o.p=float4(p*place.xy+place.zw,0.5,1);return o;})";
+    void *local = nullptr, *hull = nullptr, *domain = nullptr, *local_layout = nullptr, *four = nullptr;
+    ID3DBlob *local_code = nullptr, *hull_code = nullptr, *domain_code = nullptr;
+    compile(patches, sizeof patches - 1, nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &local_code, nullptr);
+    compile(patches, sizeof patches - 1, nullptr, nullptr, nullptr, "hs", "hs_5_0", 0, 0, &hull_code, nullptr);
+    compile(patches, sizeof patches - 1, nullptr, nullptr, nullptr, "ds", "ds_5_0", 0, 0, &domain_code, nullptr);
+    static const UINT16 in_order[]{0, 1, 2, 3};
+    b.d = {sizeof in_order, D3D11_USAGE_DEFAULT, D3D11_BIND_INDEX_BUFFER, 0, 0, 0};
+    init = {in_order, 0, 0};
+    made = local_code && hull_code && domain_code && SUCCEEDED(method<HRESULT>(device, 3, &b, &init, &four)) &&
+        SUCCEEDED(method<HRESULT>(device, 12, local_code->GetBufferPointer(), local_code->GetBufferSize(), static_cast<void*>(nullptr), &local)) &&
+        SUCCEEDED(method<HRESULT>(device, 16, hull_code->GetBufferPointer(), hull_code->GetBufferSize(), static_cast<void*>(nullptr), &hull)) &&
+        SUCCEEDED(method<HRESULT>(device, 17, domain_code->GetBufferPointer(), domain_code->GetBufferSize(), static_cast<void*>(nullptr), &domain)) &&
+        SUCCEEDED(method<HRESULT>(device, 11, elements, 2u, local_code->GetBufferPointer(), local_code->GetBufferSize(), &local_layout));
+    check(made, "it creates the programs of patches");
+    if (!made) return;
+    if (!draw(context, false)) return; // leaves the pixel program and its textures bound
+    method(context, 50, target_view, background);
+    method(context, 18, local_layout); method(context, 20, 0u, four, 0u);
+    method(context, 12, local); method(context, 60, hull); method(context, 64, domain);
+    primitive(context, 0x0040133F); // patches of four corners
+    for (int i = 0; i < 2; ++i) {
+        method(context, 62, 0u, 1u, &fixed[i]); method(context, 66, 0u, 1u, &fixed[i]); method(context, 17, 0u, 1u, &fixed[i]); method(context, 17, 5u, 1u, &fixed[i]);
+        method(context, 13, UINT64{4} << 32, 0);
+    }
+    method(context, 60, nothing); method(context, 64, nothing);
+    method(context, 111);
+    original::wait_idle();
+    verify("patches are divided and drawn");
+
     // A title puts a new texture where a level of an old, compressed one was. The driver makes its levels, and the
     // address is all that both have in common.
     const auto allocate = reinterpret_cast<decltype(&VirtualAlloc)>(resolve_kernelx({"kernelx.dll", "VirtualAlloc", 0}));

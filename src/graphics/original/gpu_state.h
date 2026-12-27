@@ -22,7 +22,8 @@ enum : Word { db_render_control = 0x000, db_depth_view = 0x002, db_tiles_base = 
     color_base = 0x318, color_stride = 0xF, color_pitch = 1, color_view = 3, color_info = 4, color_attributes = 5, color_cmask = 7, color_fragments = 9, color_fragments_size = 0xA, color_clear = 0xB };
 }
 namespace shader { // shader registers, relative to 0x2C00
-enum : Word { pixel_program = 0x008, pixel_data = 0x00C, vertex_program = 0x048, vertex_data = 0x04C, geometry_program = 0x088, geometry_data = 0x08C, export_program = 0x0C8, export_data = 0x0CC, thread_groups = 0x207, compute_program = 0x20C, compute_data = 0x240 };
+enum : Word { pixel_program = 0x008, pixel_data = 0x00C, vertex_program = 0x048, vertex_data = 0x04C, geometry_program = 0x088, geometry_data = 0x08C, export_program = 0x0C8, export_data = 0x0CC,
+    hull_program = 0x108, hull_data = 0x10C, local_program = 0x148, local_data = 0x14C, thread_groups = 0x207, compute_program = 0x20C, compute_data = 0x240 };
 }
 constexpr Word constant_memory_bytes = 0x10000;
 
@@ -84,13 +85,19 @@ struct State : Settings {
     std::array<Word, 0x400> context{};
     std::array<Word, 0x400> shader{};
 };
+// Which of the console's stages run. The one before a geometry program exports to it, and the one before a hull program
+// stays local; what is left of the three goes to the rasterizer.
+struct Stages {
+    Word word = 0;
+    bool tessellation() const { return bits(word, 2, 1) != 0; }
+    bool geometry() const { return bits(word, 5, 1) != 0; }
+};
+template <class T> using PerStage = std::array<T, stage_compute>; // of a draw
 struct Draw {
     bool indexed = false;
     Word count = 0, first = 0, instances = 1, first_instance = 0;
     std::int32_t base_vertex = 0;
-    const Table* vertex = nullptr;
-    const Table* pixel = nullptr;
-    const Table* geometry = nullptr;
+    PerStage<const Table*> tables{};
     std::uint64_t arguments = 0; // where the GPU finds the amounts above, when they are not in the commands
 };
 struct TiledPart { std::uint64_t address = 0; Word x = 0, y = 0, z = 0, pitch = 0, rows = 0, bytes = 0, layout = 0; }; // of a texture, for the copy engine

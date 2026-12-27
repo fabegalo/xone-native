@@ -49,11 +49,11 @@ public:
     // The registers a command changed, for the steps that follow.
     enum Registers { context_registers, shader_registers };
     void touched(Registers which, Word first, Word count) { if (count) for (Word i = first / part; i <= (first + count - 1) / part; ++i) touched_[which] |= std::uint64_t{1} << i; }
-    void draw(const State& state, const Draw& draw, const Held* vertex, const Held* pixel, const Held* geometry) {
+    void draw(const State& state, const Draw& draw, const PerStage<const Held*>& held) {
         settle(state);
-        const auto copy = [](const Held* held) { return held ? held->table : Table{}; };
-        steps_.add([call = Draw(draw), v = copy(vertex), p = copy(pixel), g = copy(geometry)](Player& player) mutable { call.vertex = &v; call.pixel = &p; call.geometry = &g; player.renderer->draw(player.state, call); });
-        for (const Held* const held : {vertex, pixel, geometry}) keep(held);
+        PerStage<Table> tables;
+        for (unsigned i = 0; i < held.size(); ++i) if (held[i]) { tables[i] = held[i]->table; keep(held[i]); }
+        steps_.add([call = Draw(draw), tables](Player& player) mutable { for (unsigned i = 0; i < tables.size(); ++i) call.tables[i] = &tables[i]; player.renderer->draw(player.state, call); });
     }
     void dispatch(const State& state, const Held* held, Word x, Word y, Word z, std::uint64_t arguments = 0) {
         settle(state);

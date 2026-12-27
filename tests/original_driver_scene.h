@@ -224,6 +224,55 @@ template <class Check> void run(const Check& check) {
     original::wait_idle();
     verify("patches are divided and drawn");
 
+    // The title reads what was drawn from a texture for the processor, as soon as the driver says it is there.
+    void* readable = nullptr;
+    TextureDesc for_reading{{200, 100, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0}, {}};
+    check(SUCCEEDED(method<HRESULT>(device, 5, &for_reading, static_cast<void*>(nullptr), &readable)) && readable, "it creates a texture to read");
+    if (!readable) return;
+    for (int round = 0; round < 3; ++round) { // each time the target holds something else
+        const float color[]{round / 2.0f, 0.5f, 1 - round / 2.0f, 1};
+        const UINT wanted = 0xFF008000 | UINT(round * 255 / 2.0f + 0.5f) | UINT((2 - round) * 255 / 2.0f + 0.5f) << 16;
+        method(context, 50, target_view, color);
+        method(context, 47, readable, target);
+        D3D11_MAPPED_SUBRESOURCE map{};
+        const bool mapped = SUCCEEDED(method<HRESULT>(context, 15, readable, 0u, D3D11_MAP_READ, 0u, &map)) && map.pData;
+        UINT first = 0, last = 0;
+        if (mapped) { std::memcpy(&first, map.pData, 4); std::memcpy(&last, static_cast<char*>(map.pData) + SIZE_T{99} * map.RowPitch + 199 * 4, 4); method(context, 16, readable, 0u); }
+        if (first != wanted || last != wanted) std::printf("  round %d: the title reads %08X and %08X, not %08X (pitch %u)\n", round, first, last, wanted, map.RowPitch);
+        check(mapped && first == wanted && last == wanted, "the title reads what the GPU drew");
+    }
+
+    // Several draws from one command: their amounts lie apart in memory, and so may their number, which the GPU can write.
+    // The indexed ones draw a half of the right quad each; of the others only the second draws.
+    static const UINT many[32]{3, 1, 0, 0, 0, 1, 2, 0, 3, 1, 3, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 3, 1, 0, 0};
+    void* amounts = nullptr;
+    b.d = {sizeof many, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, 0};
+    init = {many, 0, 0};
+    made = SUCCEEDED(method<HRESULT>(device, 3, &b, &init, &amounts));
+    check(made, "it creates amounts for indirect draws");
+    if (!made) return;
+    for (int kind = 0; kind < 6; ++kind) {
+        if (!draw(context, false)) return;
+        method(context, 50, target_view, background);
+        switch (kind) {
+        case 0: method(context, 232, 2u, amounts, 0u, 32u, 0u); break;
+        case 1: method(context, 232, 1u, amounts, 0u, 32u, 0u); break;
+        case 2: method(context, 234, amounts, 0u, amounts, 20u, 32u, 0u); break; // 1 there
+        case 3: method(context, 234, amounts, 0u, amounts, 24u, 32u, 0u); break; // 2 there
+        case 4: method(context, 233, 2u, amounts, 64u, 32u, 0u); break;
+        default: method(context, 235, amounts, 64u, amounts, 24u, 32u, 0u); break;
+        }
+        method(context, 111);
+        original::wait_idle();
+        std::vector<std::uint8_t> pixels;
+        original::Word row = 0;
+        if (!original::read_target((static_cast<UINT64>(reinterpret_cast<const UINT*>(static_cast<char*>(target_view) + 0x60)[0])) << 8, pixels, row) || pixels.size() != 80000) { check(false, "it reads the indirect draws"); break; }
+        const auto drawn = [&](UINT x, UINT y) { UINT got; std::memcpy(&got, pixels.data() + y * row + x * 4, 4); return got != 0xFFBF8040; };
+        const bool first = drawn(120, 20), second = drawn(180, 80), wanted = kind == 0 || kind == 3;
+        if (!first || second != wanted) std::printf("  kind %d draws %d and %d\n", kind, first, second);
+        check(first && second == wanted, "one command draws as many times as it says");
+    }
+
     // A title puts a new texture where a level of an old, compressed one was. The driver makes its levels, and the
     // address is all that both have in common.
     const auto allocate = reinterpret_cast<decltype(&VirtualAlloc)>(resolve_kernelx({"kernelx.dll", "VirtualAlloc", 0}));
@@ -262,6 +311,50 @@ template <class Check> void run(const Check& check) {
     if (original::read_target((static_cast<UINT64>(reinterpret_cast<const UINT*>(static_cast<char*>(target_view) + 0x60)[0])) << 8, pixels, row) && pixels.size() == 80000) std::memcpy(&got, pixels.data() + 50 * row + 50 * 4, 4);
     if (got != paint) std::printf("  the level shows %08X, not %08X\n", got, paint);
     check(got == paint, "the levels of a new texture are made where an old one was");
+
+    // What was drawn as one texture is read as another that shares its memory, and copied from there as plain bytes.
+    void *drawn_as = nullptr, *drawn_view = nullptr, *read_as = nullptr, *read_view = nullptr;
+    placed.d = {64, 64, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0, 0};
+    made = SUCCEEDED(method<HRESULT>(device, 64, &placed, rows_of_tiles, 0u, static_cast<void*>(room), &drawn_as)) && SUCCEEDED(method<HRESULT>(device, 9, drawn_as, static_cast<void*>(nullptr), &drawn_view));
+    placed.d.Width = 32; placed.d.Height = 32; placed.d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    made = made && SUCCEEDED(method<HRESULT>(device, 64, &placed, rows_of_tiles, 0u, static_cast<void*>(room), &read_as)) && SUCCEEDED(method<HRESULT>(device, 7, read_as, static_cast<void*>(nullptr), &read_view));
+    static const float weaker[]{2, -2, -1, 1, 0.5f, 0.5f, 0.5f, 1};
+    void* half = nullptr;
+    b.d = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    init = {weaker, 0, 0};
+    made = made && SUCCEEDED(method<HRESULT>(device, 3, &b, &init, &half));
+    check(made, "two textures share memory");
+    if (!made) return;
+    const D3D11_VIEWPORT all_of_it{0, 0, 64, 64, 0, 1};
+    const auto fill = [&](void* values) { // drawn, for a cleared one stays compressed until the driver ends that
+        method(context, 33, 1u, &drawn_view, nothing); method(context, 44, 1u, &all_of_it);
+        for (UINT slot = 0; slot <= 30; slot += 3) method(context, 9, slot, 1u, &small_view);
+        method(context, 8, 0u, 1u, &values); method(context, 17, 0u, 1u, &values); method(context, 17, 5u, 1u, &values);
+        method(context, 13, UINT64{6} << 32, 0);
+        method(context, 111);
+    };
+    for (int round = 0; round < 2; ++round) { // the second time both are known
+        const UINT wanted = round ? 0xFF204060 : paint;
+        fill(round ? half : whole);
+        std::swap(image_view, read_view);
+        shown = draw(context, false);
+        std::swap(image_view, read_view);
+        if (!shown) return;
+        method(context, 111);
+        const auto from = reinterpret_cast<std::uintptr_t>(room), into = from + 32768;
+        fill(round ? whole : half); // drawn again, so the memory is behind
+        const std::array<original::Word, 7> plain_copy{0xC0055000, 0, original::Word(from), original::Word(from >> 32), original::Word(into), original::Word(into >> 32), 4096};
+        original::submit({reinterpret_cast<std::uintptr_t>(plain_copy.data()), original::Word(plain_copy.size())}, {});
+        original::wait_idle();
+        got = 0;
+        if (original::read_target((static_cast<UINT64>(reinterpret_cast<const UINT*>(static_cast<char*>(target_view) + 0x60)[0])) << 8, pixels, row) && pixels.size() == 80000) std::memcpy(&got, pixels.data() + 50 * row + 50 * 4, 4);
+        if (got != wanted) std::printf("  round %d: the other texture shows %08X, not %08X\n", round, got, wanted);
+        check(got == wanted, "a texture shows what was drawn there as another one");
+        std::memcpy(&got, room + 32768, 4);
+        const UINT copied = round ? paint : 0xFF204060;
+        if (got != copied) std::printf("  round %d: the copy holds %08X, not %08X\n", round, got, copied);
+        check(got == copied, "drawn memory can be copied as bytes");
+    }
 
     // Titles read how the console compressed their depth, and clear that memory with a command of the GPU. Nothing is
     // compressed here, so after the next draw it has to say that again, though the processor still sees the last time's.

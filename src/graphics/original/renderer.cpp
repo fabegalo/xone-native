@@ -22,6 +22,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <set>
 #include <span>
 #include <thread>
@@ -171,6 +172,11 @@ struct Surface : Shape { // one texture of the title, wherever commands name it
     std::vector<UINT64> level_places; // where the levels below the first are, when others may name them
     UINT64 checked = 0, contents = 0, fingerprint = 0, owned = 0; // fingerprint: of the memory below when the GPU last wrote
     UINT64 used = 0; // the last frame that named it
+    UINT64 drawn = 0; // orders what the GPU wrote
+    bool newest = false; // of the textures at its address, the one the GPU wrote last
+    bool owed = false; // the GPU wrote it in this batch, and the title's memory gets that too
+    std::shared_ptr<std::atomic<UINT64>> arrived; // the fingerprint of the memory when it did, 0 until then
+    bool linear() const { return tile_mode == 8 || tile_mode == 31; }
     bool released = false; // the title gave its memory back
     std::map<UINT64, D3D12_CPU_DESCRIPTOR_HANDLE> targets;
     struct Twin { Word width = 0, height = 0; ComPtr<ID3D12Resource> image; std::vector<D3D12_RESOURCE_STATES> states; Format format; std::map<UINT64, D3D12_CPU_DESCRIPTOR_HANDLE> targets; } twin; // the same texels as another format: titles go back and forth
@@ -248,6 +254,14 @@ struct Work { // of other threads, that a batch waits for before it goes to the 
     bool finished() const { return !left.load(std::memory_order_acquire); }
     void wait() const { for (UINT now; (now = left.load(std::memory_order_acquire)) != 0;) left.wait(now, std::memory_order_acquire); }
 };
+struct Returning { // to the title's memory
+    TitleTextureLayout layout;
+    UINT64 address = 0;
+    ComPtr<ID3D12Resource> room;
+    struct Part { UINT64 offset; UINT subresource, row_pitch, slice_pitch; };
+    std::vector<Part> parts;
+    std::shared_ptr<std::atomic<UINT64>> arrived;
+};
 struct Batch {
     ComPtr<ID3D12CommandAllocator> allocator;
     std::shared_ptr<Work> work; // none so far when empty
@@ -255,6 +269,8 @@ struct Batch {
     std::vector<ComPtr<IUnknown>> kept;
     std::vector<std::unique_ptr<Block>> scratch;
     std::vector<MemoryWrite> writes;
+    std::vector<Returning> returning;
+    std::vector<ComPtr<ID3D12Resource>> uploads; // larger than a page
     UINT views = 0;
     UINT64 value = 0, serial = 0;
 };
@@ -339,6 +355,24 @@ struct Renderer::Device {
     std::vector<Access*> bound_to_read, bound_to_write; // by the draw being prepared
     UINT64 moment = 0, last_barrier = 0, lists = 0, blocks_shape = 0; // blocks_shape: grows when a block goes away
     UINT64 looks = 1, moves = 0, noted = 0, copies_shape = 0, block_serial = 0; // noted: orders what was found written; moves: grows when the copy engines wrote; looks: grows when the title may have written; copies_shape: when a copy stops holding
+    std::vector<Surface*> owed;
+    UINT64 drawings = 0;
+    // Memory both processors see takes the driver milliseconds to make, so what batches are done with is used again.
+    using Rooms = std::deque<ComPtr<ID3D12Resource>>;
+    Rooms free_rooms, free_uploads; // to the processor, to the GPU
+    static void keep_room(Rooms& rooms, ComPtr<ID3D12Resource> room) {
+        constexpr UINT64 most = 256u << 20;
+        rooms.push_back(std::move(room));
+        for (UINT64 all = std::accumulate(rooms.begin(), rooms.end(), UINT64{0}, [](UINT64 sum, const auto& r) { return sum + r->GetDesc().Width; }); all > most && !rooms.empty(); rooms.pop_front()) all -= rooms.front()->GetDesc().Width;
+    }
+    ComPtr<ID3D12Resource> take_room(Rooms& rooms, UINT64 bytes) { // none when no old one fits
+        const std::lock_guard lock(guard);
+        const auto fits = std::ranges::find_if(rooms, [&](const auto& room) { const UINT64 has = room->GetDesc().Width; return has >= bytes && has <= (std::max)(bytes * 2, bytes + page_bytes); });
+        if (fits == rooms.end()) return {};
+        auto out = std::move(*fits);
+        rooms.erase(fits);
+        return out;
+    }
     std::vector<std::unique_ptr<Block>> free_scratch; // memory for copies that live as long as a list
     UINT64 scratch_used = 0;
     struct Scratch { Block* block = nullptr; UINT64 offset = 0; };
@@ -450,6 +484,7 @@ struct Renderer::Device {
             lock.unlock();
             if (fence->GetCompletedValue() < done->value) (void)fence->SetEventOnCompletion(done->value, nullptr); // waits
             _mm_sfence();
+            for (const auto& back : done->returning) put_back(back);
             for (const auto& write : done->writes) {
                 if (write.wide) *reinterpret_cast<volatile UINT64*>(write.address) = write.clock ? __rdtsc() : write.value;
                 else *reinterpret_cast<volatile UINT32*>(write.address) = static_cast<UINT32>(write.value);
@@ -463,6 +498,9 @@ struct Renderer::Device {
             for (auto& used : done->scratch) free_scratch.push_back(std::move(used));
             if (free_scratch.size() > 32) free_scratch.erase(free_scratch.begin(), free_scratch.end() - 32);
             done->scratch.clear();
+            for (auto& back : done->returning) keep_room(free_rooms, std::move(back.room));
+            for (auto& used : done->uploads) keep_room(free_uploads, std::move(used));
+            done->returning.clear(); done->uploads.clear();
             retiring_batch = false;
             retired = done->serial;
             free_batches.push_back(std::move(done));
@@ -505,6 +543,7 @@ struct Renderer::Device {
         batch->serial = ++batches;
     }
     void flush() {
+        for (Surface* const s : std::exchange(owed, {})) { s->owed = false; if (s->gpu_owned && s->in_memory) bring_back(*s); }
         if (!batch || (!recording && batch->writes.empty())) return;
         if (recording) {
             list.add([this, value = ++submitted, work = std::move(batch->work)](CommandStream::Player& player) {
@@ -532,10 +571,11 @@ struct Renderer::Device {
     Upload upload(UINT64 bytes, UINT64 alignment) {
         record();
         if (bytes > page_bytes) {
-            auto own = buffer(bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            auto own = take_room(free_uploads, bytes);
+            if (!own) own = buffer((bytes + page_bytes - 1) / page_bytes * page_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
             void* data = nullptr;
             own->Map(0, nullptr, &data);
-            batch->kept.push_back(own);
+            batch->uploads.push_back(own);
             return {own.Get(), 0, static_cast<std::uint8_t*>(data)};
         }
         page_used = (page_used + alignment - 1) / alignment * alignment;
@@ -1031,16 +1071,78 @@ struct Renderer::Device {
     UINT64 fingerprint(const Surface& s) {
         if (!s.in_memory) return 0;
         settle(s.address, s.layout.bytes);
+        return fingerprint(s.address, s.layout.bytes);
+    }
+    static UINT64 fingerprint(UINT64 address, UINT64 bytes) { // on any thread
         UINT64 hash = 1;
-        const SIZE_T words = s.layout.bytes / 8, step = (std::max)(SIZE_T{1}, words / 256);
-        const auto* const at = reinterpret_cast<const UINT64*>(s.address);
+        const SIZE_T words = bytes / 8, step = (std::max)(SIZE_T{1}, words / 256);
+        const auto* const at = reinterpret_cast<const UINT64*>(address);
         return still_there([&] { for (SIZE_T i = 0; i < words; i += step) hash = mix(hash, at[i]); }) ? hash : 0;
     }
     void own(Surface& s) {
-        if (!s.gpu_owned || s.owned != frame) { s.fingerprint = fingerprint(s); s.owned = frame; }
-        s.gpu_owned = true;
+        if (s.linear() && s.in_memory) { // titles have those for the processor to read
+            s.fingerprint = 0; s.owned = frame;
+            if (!s.owed) { s.owed = true; owed.push_back(&s); }
+        } else if (!s.gpu_owned || s.owned != frame) { s.fingerprint = fingerprint(s); s.owned = frame; }
+        s.gpu_owned = true; s.drawn = ++drawings;
+        if (s.newest) return;
+        auto& here = surfaces[s.address];
+        if (here.size() > 1) { for (auto& other : here) other->newest = false; ++here.shape; ++changes; } // who looks at another one has to look again
+        s.newest = true;
     }
-    void disown(Surface& s) { ++changes; s.gpu_owned = false; s.checked = s.contents = 0; }
+    // What the GPU drew goes to the title's memory when the batch is done, ahead of the values that tell the title so.
+    void bring_back(Surface& s) {
+        const auto desc = s.image->GetDesc();
+        Returning back{s.layout, s.address, nullptr, {}, std::make_shared<std::atomic<UINT64>>(0)};
+        const UINT count = UINT(s.states.size());
+        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> places(count);
+        UINT64 bytes = 0;
+        for (UINT i = 0; i < count; ++i) {
+            UINT rows = 0; UINT64 row = 0, total = 0;
+            device->GetCopyableFootprints(&desc, i, 1, 0, &places[i], &rows, &row, &total);
+            bytes = (bytes + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) & ~UINT64{D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1};
+            places[i].Offset = bytes; bytes += total;
+            back.parts.push_back({places[i].Offset, i, places[i].Footprint.RowPitch, places[i].Footprint.RowPitch * rows});
+        }
+        back.room = take_room(free_rooms, bytes);
+        if (!back.room) back.room = buffer(bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (!back.room) return;
+        transition(s, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        record();
+        for (UINT i = 0; i < count; ++i) {
+            D3D12_TEXTURE_COPY_LOCATION to{back.room.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}, from{s.image.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            to.PlacedFootprint = places[i]; from.SubresourceIndex = i;
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        }
+        s.arrived = back.arrived;
+        pending.push_back({s.address, s.address + s.layout.bytes, batch->serial});
+        before_write(s.address, s.layout.bytes);
+        batch->returning.push_back(std::move(back));
+    }
+    void put_back(const Returning& back) { // the thread that sees batches end
+        void* data = nullptr;
+        if (!check(back.room->Map(0, nullptr, &data), "pixels for the title")) return;
+        HRESULT copied = S_OK;
+        const bool there = still_there([&] { for (const auto& part : back.parts) if (SUCCEEDED(copied)) copied = back.layout.copy(back.layout.context.get(), true, static_cast<std::uint8_t*>(data) + part.offset, reinterpret_cast<void*>(back.address), part.subresource, part.row_pitch, part.slice_pitch, nullptr); });
+        const D3D12_RANGE nothing{};
+        back.room->Unmap(0, &nothing);
+        if (there) check(copied, "pixels for the title"); // else the title gave the memory back
+        back.arrived->store(fingerprint(back.address, back.layout.bytes));
+    }
+    // Memory is about to be read as something else than the texture the GPU drew there last.
+    void give_back(UINT64 first, UINT64 end) {
+        for (auto at = surfaces.lower_bound(first); at != surfaces.end() && at->first < end; ++at) {
+            Surface* last = nullptr;
+            for (auto& s : at->second) if (s->gpu_owned && !s->released && (!last || s->drawn > last->drawn)) last = s.get();
+            if (last) current(*last); // the title may have written since
+            if (!last || !last->gpu_owned) continue;
+            if (!last->in_memory) { report("drawn texture read as something else", at->first); continue; }
+            if (!last->linear()) bring_back(*last);
+            wait();
+            for (auto& s : at->second) if (s->in_memory) disown(*s);
+        }
+    }
+    void disown(Surface& s) { ++changes; s.gpu_owned = s.newest = false; s.checked = s.contents = 0; }
     // Memory the copy engine wrote: textures there are read again, and those Direct3D 12 keeps apart start as it left them.
     void renewed(UINT64 first, UINT64 end, bool changed = true) { // changed: or it held the same before
         laid_over(first, end);
@@ -1069,6 +1171,9 @@ struct Renderer::Device {
         if (s.gpu_owned && s.fingerprint && s.owned != frame) {
             s.checked = frame;
             if (may_have_changed(s) && fingerprint(s) != s.fingerprint) disown(s);
+        } else if (s.gpu_owned && !s.owed && s.arrived && s.arrived->load()) {
+            s.checked = frame;
+            if (may_have_changed(s) && fingerprint(s) != s.arrived->load()) disown(s);
         }
         if (!s.gpu_owned && s.checked != frame) refresh(s);
     }
@@ -1100,7 +1205,7 @@ struct Renderer::Device {
             }
         }
     }
-    Surface* find(const Shape& wanted, bool load, UINT* level = nullptr) { // level: what the address names may be one of a larger texture
+    Surface* find(const Shape& wanted, bool load, UINT* level = nullptr, bool read = false) { // level: what the address names may be one of a larger texture; read: a program looks at what is there
         if (level) {
             *level = 0;
             if (const auto known = levels.find(wanted.address); known != levels.end()) for (const Level& at : known->second) if (level_like(at, wanted)) {
@@ -1122,7 +1227,6 @@ struct Renderer::Device {
                 if (remake(*s, like)) { found = s.get(); gather(*s); break; }
             }
         if (!found) {
-            for (auto& s : here) if (s->gpu_owned && load) report("texture seen with another shape", wanted.address);
             auto made = std::make_unique<Surface>(wanted);
             if (!create(*made)) return nullptr;
             describe(*made);
@@ -1132,6 +1236,9 @@ struct Renderer::Device {
             gather(*found);
         }
         found->used = frame; found->released = false;
+        // The same memory may have been drawn to as a texture of another shape since. A target starts anew there; a program sees those bits.
+        if (read && here.size() > 1 && std::ranges::any_of(here, [&](const auto& s) { return s->gpu_owned && !s->released && s->in_memory && s.get() != found && (!found->gpu_owned || s->drawn > found->drawn); }))
+            give_back(wanted.address, wanted.address + 1);
         if (load) current(*found);
         return found;
     }
@@ -1609,7 +1716,7 @@ struct Renderer::Device {
         want.tile_mode = t.tile_mode();
         if (!want.format.view) { report("texture format", t.data_format() | (t.number_format() << 8)); return nullptr; }
         for (auto& s : surfaces[want.address]) if (s->swapped && t.data_format() == 10) want.format = swapped(want.format);
-        return find(want, !samples, &base);
+        return find(want, !samples, &base, true);
     }
     void texture_view(const Binding& b, const TextureDescriptor& t, bool writable, D3D12_CPU_DESCRIPTOR_HANDLE at, D3D12_RESOURCE_STATES state) {
         const ViewKey key{t.w, UINT64(b.dimension)};
@@ -2085,23 +2192,29 @@ struct Renderer::Device {
             const D3D12_INDEX_BUFFER_VIEW view{from.address(), UINT((std::min)(bytes, from.size - from.offset)), wide ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT};
             list.IASetIndexBuffer(view);
         }
-        if (call.arguments) indirect(call.indexed ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, call.arguments);
+        if (call.arguments) indirect(call.indexed ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, call.arguments, call.most, call.stride, call.number);
         else if (call.indexed) list.DrawIndexedInstanced(call.count, call.instances, 0, call.base_vertex, call.first_instance);
         else list.DrawInstanced(call.count, call.instances, call.first, call.first_instance);
         drawn();
     }
     // The amounts come from memory the GPU itself may have written; both systems lay them out alike.
-    std::map<D3D12_INDIRECT_ARGUMENT_TYPE, ComPtr<ID3D12CommandSignature>> indirect_kinds;
-    void indirect(D3D12_INDIRECT_ARGUMENT_TYPE type, UINT64 arguments) {
-        auto& kind = indirect_kinds[type];
+    std::map<std::pair<D3D12_INDIRECT_ARGUMENT_TYPE, UINT>, ComPtr<ID3D12CommandSignature>> indirect_kinds;
+    void indirect(D3D12_INDIRECT_ARGUMENT_TYPE type, UINT64 arguments, UINT most = 1, UINT stride = 0, UINT64 number = 0) {
+        const UINT bytes = type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ? 16 : type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ? 20 : 12;
+        if (!stride) stride = bytes;
+        if (stride < bytes || stride % 4) { report("distance of indirect draws", stride); return; }
+        auto& kind = indirect_kinds[{type, stride}];
         if (!kind) {
             D3D12_INDIRECT_ARGUMENT_DESC argument{};
             argument.Type = type;
-            const D3D12_COMMAND_SIGNATURE_DESC desc{type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ? 16u : type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ? 20u : 12u, 1, &argument, 0};
+            const D3D12_COMMAND_SIGNATURE_DESC desc{stride, 1, &argument, 0};
             if (!check(device->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&kind)), "indirect draw")) return;
         }
-        Memory from;
-        if (memory(arguments, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, from)) list.ExecuteIndirect(kind.Get(), from.resource, from.offset);
+        Memory from, count{};
+        if (!memory(arguments, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, from) || (number && !memory(number, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, count))) return;
+        const UINT64 fit = from.size - from.offset < bytes ? 0 : (from.size - from.offset - bytes) / stride + 1;
+        const UINT draws = UINT((std::min)(fit, UINT64{number ? 0xFFFF : most})); // the console does not limit the number in memory
+        if (draws) list.ExecuteIndirect(kind.Get(), draws, from.resource, from.offset, count.resource, count.offset);
     }
     D3D12_CPU_DESCRIPTOR_HANDLE nothing_{};
     D3D12_CPU_DESCRIPTOR_HANDLE null_target() {
@@ -2216,6 +2329,7 @@ struct Renderer::Device {
             const TitleTextureLayout* const layout_of = place_of_texels({from.width(), from.height(), 0, 1, 1, Word(stored(want.format.bytes)), from.tile_mode()});
             if (from.first_slice() || !layout_of) { report("copy source", from.address()); return; }
             const UINT pitch = (from.width() * want.format.bytes + 255) & ~255u;
+            give_back(from.address(), from.address() + 1);
             settle(from.address(), layout_of->bytes);
             const auto at = upload(UINT64{pitch} * from.height(), D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
             prepare(*layout_of, from.address(), {{at.data, 0, pitch, pitch * from.height(), SIZE_T{pitch} * from.height()}});
@@ -2280,6 +2394,7 @@ struct Renderer::Device {
     void restore() { ID3D12DescriptorHeap* heaps[]{views.Get(), samplers.Get()}; list.SetDescriptorHeaps(2, heaps); now = {}; }
     void copy_memory(UINT64 to, UINT64 from, Word bytes) {
         to = place_of(to);
+        give_back(place_of(from), place_of(from) + bytes);
         Memory source, target_memory;
         if (!memory(from, D3D12_RESOURCE_STATE_COPY_SOURCE, source)) return;
         const Scratch between = scratch(bytes, 16); // both ends may lie in one buffer
@@ -2319,8 +2434,7 @@ struct Renderer::Device {
     bool filled_anew = false;
     void move_range(UINT64 to, UINT64 from, Word bytes) {
         to = place_of(to); from = place_of(from);
-        for (auto at = surfaces.lower_bound(from); at != surfaces.end() && at->first < from + bytes; ++at)
-            for (auto& s : at->second) if (s->gpu_owned) report("copy from drawn memory", at->first);
+        give_back(from, from + bytes);
         before_write(to, bytes);
         if (!still_there([&] { std::memmove(reinterpret_cast<void*>(to), reinterpret_cast<const void*>(from), bytes); })) { report("copy of released memory", from); return; }
         renewed(to, to + bytes);

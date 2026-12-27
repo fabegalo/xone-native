@@ -25,7 +25,7 @@ enum Packet : Word { // PM4 type 3; the ones from 0x9B up exist only on the cons
     nop = 0x10, dispatch_direct = 0x15, context_control = 0x28, index_type = 0x2A, draw_auto = 0x2D, draw_instances = 0x2C, instances = 0x2F, draw_indexed = 0x30,
     index_base = 0x26, write_data = 0x37, wait_memory = 0x3C, indirect_buffer = 0x3F, indirect_constant = 0x33, event = 0x46, event_end = 0x47, copy_data = 0x40,
     surface_sync = 0x43, dma = 0x50, context_registers = 0x69, shader_registers = 0x76, user_registers = 0x79, load_constants = 0x80,
-    direct_write = 0x100, write_constants = 0x81, save_constants = 0x83, load_addresses = 0x98, copy_address = 0x99, switch_buffer = 0x8B, count_tables = 0x84, table_ring = 0x90, draw_table_ring = 0x95, index_size = 0x13, stream_out = 0x34, unused_buffer = 0x9A, shader_end = 0x48, recorded_buffer = 0x97, indirect_base = 0x11, dispatch_indirect = 0x16, draw_indirect = 0x24, draw_indexed_indirect = 0x25, draw_indices = 0x35, wait_constants = 0x86, count_draws = 0x85, table_address = 0x96, dump_constants = 0x9B, dump_table = 0xAE, shader_limits = 0xBE, draw_modifier = 0x9D,
+    direct_write = 0x100, write_constants = 0x81, save_constants = 0x83, load_addresses = 0x98, copy_address = 0x99, switch_buffer = 0x8B, count_tables = 0x84, table_ring = 0x90, draw_table_ring = 0x95, index_size = 0x13, stream_out = 0x34, unused_buffer = 0x9A, shader_end = 0x48, recorded_buffer = 0x97, indirect_base = 0x11, draw_many_indirect = 0x38, dispatch_indirect = 0x16, draw_indirect = 0x24, draw_indexed_indirect = 0x25, draw_indices = 0x35, wait_constants = 0x86, count_draws = 0x85, table_address = 0x96, dump_constants = 0x9B, dump_table = 0xAE, shader_limits = 0xBE, draw_modifier = 0x9D,
     primitive = 0x9E, draw_preamble = 0x36, vertex_block = 0xA0, pixel_block = 0xA1, program = 0xA2, end_tables = 0xA7, begin_operation = 0xAB, end_operation = 0xAC };
 enum Operation : Word { op_none = 0, op_copy = 0x08, op_resolve = 0x0A, op_clear_color = 0x0D, op_clear_depth = 0x0F, op_fast_clear = 0x14, op_generate = 0x16, op_clear_view = 0x19, op_expand_samples = 0x11 };
 constexpr std::pair<Word, Stage> program_registers[]{{shader::vertex_program, stage_vertex}, {shader::pixel_program, stage_pixel}, {shader::geometry_program, stage_geometry}, {shader::compute_program, stage_compute}};
@@ -336,6 +336,18 @@ private:
             Draw call;
             call.indexed = operation == draw_indexed_indirect; call.arguments = indirect_base_ + body[0];
             draw_from_registers(call);
+            break;
+        }
+        case draw_many_indirect: { // the number of draws is in the command, or where the base points and then the command has the address of the amounts
+            Draw call;
+            const bool counted = count >= 6 && bits(body[1], 8, 1);
+            call.indexed = count >= 6 && !bits(body[3], 0, 2);
+            const Word how = count >= 6 ? body[1] & 0xFFFFFE00 : 0; // which of the amounts go to which registers
+            if (operation_ != op_none || how != (call.indexed ? 0x18A00u : 0x10200u) || body[2] != 0x10 || body[4]) { renderer.unsupported("indirect draws", count > 1 ? body[1] : count); break; }
+            call.stride = body[5];
+            if (counted) { call.arguments = body[0] | std::uint64_t{bits(body[1], 0, 8)} << 32; call.number = indirect_base_; }
+            else { call.arguments = indirect_base_; call.most = bits(body[0], 0, 16); }
+            if (counted || call.most) draw_from_registers(call);
             break;
         }
         case dispatch_indirect:

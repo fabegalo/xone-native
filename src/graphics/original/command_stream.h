@@ -54,7 +54,7 @@ public:
     void DrawInstanced(UINT vertices, UINT instances, UINT first, UINT first_instance) { add([=](Player& p) { if (p.usable) p.list->DrawInstanced(vertices, instances, first, first_instance); }); }
     void DrawIndexedInstanced(UINT indices, UINT instances, UINT first, INT base, UINT first_instance) { add([=](Player& p) { if (p.usable) p.list->DrawIndexedInstanced(indices, instances, first, base, first_instance); }); }
     void Dispatch(UINT x, UINT y, UINT z) { add([=](Player& p) { if (p.usable) p.list->Dispatch(x, y, z); }); }
-    void ExecuteIndirect(ID3D12CommandSignature* kind, ID3D12Resource* arguments, UINT64 offset) { add([=](Player& p) { if (p.usable) p.list->ExecuteIndirect(kind, 1, arguments, offset, nullptr, 0); }); }
+    void ExecuteIndirect(ID3D12CommandSignature* kind, UINT most, ID3D12Resource* arguments, UINT64 offset, ID3D12Resource* number, UINT64 number_offset) { add([=](Player& p) { if (p.usable) p.list->ExecuteIndirect(kind, most, arguments, offset, number, number_offset); }); }
 
 };
 } // namespace xboxone::era::graphics::original

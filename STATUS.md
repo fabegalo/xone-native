@@ -122,7 +122,7 @@ As correções gráficas estão na tradução e valem para os futuros modos Fiel
 
 Quando a placa é perdida, o log diz a causa. `XONE_ERA_D3D12_DEBUG=2` acrescenta os últimos comandos da GPU, e `=1` liga também a validação do Direct3D 12.
 
-Ainda não traduzidos, e informados no log quando um jogo os pede: tessellation, stream output, desenho indireto múltiplo, segundo plano de vídeo, fila de compute, a opção `0x400000` da swapchain e parte das cópias do motor de cópia (LZ e janelas em blocos). Superfícies desenhadas pela GPU não voltam para a memória que o processador lê. No FH2 aparece "texture seen with another shape" em alvos de pós-processamento que mudam de tamanho, sem defeito visível localizado.
+Ainda não traduzidos, e informados no log quando um jogo os pede: stream output, segundo plano de vídeo, fila de compute, a opção `0x400000` da swapchain e parte das cópias do motor de cópia (LZ e janelas em blocos). Superfícies que a GPU desenhou voltam para a memória do jogo quando ele as lê: as lineares ao fim de cada lote, as em blocos quando a mesma memória é usada de outra forma; profundidade e MSAA não voltam.
 
 `xboxone_era_loader_tests --original-driver <pacote>/EmbeddedXvd/Windows/System32` desenha uma cena pelo driver do pacote e confere os pixels e a memória, inclusive a ESRAM vista pelo jogo e pelo driver. Exige a placa de vídeo e um pacote com o driver 6.2.11295.
 

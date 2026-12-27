@@ -99,6 +99,8 @@ struct Draw {
     std::int32_t base_vertex = 0;
     PerStage<const Table*> tables{};
     std::uint64_t arguments = 0; // where the GPU finds the amounts above, when they are not in the commands
+    Word most = 1, stride = 0; // of draws with amounts of their own, that far apart
+    std::uint64_t number = 0; // where the GPU finds how many those are
 };
 struct TiledPart { std::uint64_t address = 0; Word x = 0, y = 0, z = 0, pitch = 0, rows = 0, bytes = 0, layout = 0; }; // of a texture, for the copy engine
 constexpr bool compares(Word how, Word value, Word wanted) { // as the GPU's waits number it

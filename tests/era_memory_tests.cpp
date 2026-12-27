@@ -795,6 +795,29 @@ int main(int argc, char** argv) {
 
     const auto virtual_allocate = reinterpret_cast<decltype(&VirtualAlloc)>(resolve_kernelx({"kernelx.dll", "VirtualAlloc", 0}));
     const auto virtual_free = reinterpret_cast<decltype(&VirtualFree)>(resolve_kernelx({"kernelx.dll", "VirtualFree", 0}));
+    { // a title chooses 4 GiB of addresses for itself, and nothing else in the process may be there by then
+        keep_title_addresses();
+        constexpr std::uintptr_t chosen = 0xA00000000;
+        constexpr SIZE_T whole = SIZE_T{4} << 30;
+        std::vector<void*> others;
+        bool away = true;
+        for (int i = 0; i < 64; ++i) {
+            void* const other = VirtualAlloc(nullptr, SIZE_T{1} << 30, MEM_RESERVE, PAGE_NOACCESS);
+            const auto at = reinterpret_cast<std::uintptr_t>(other);
+            away = away && other && (at + (SIZE_T{1} << 30) <= chosen || at >= chosen + whole);
+            others.push_back(other);
+        }
+        check(away, "what the process allocates stays away from the addresses titles choose");
+        for (int round = 0; round < 2; ++round) { // the second time they are no longer kept
+            void* const fixed = virtual_allocate(reinterpret_cast<void*>(chosen), whole, round ? MEM_RESERVE : 0x30002000, PAGE_READWRITE);
+            check(reinterpret_cast<std::uintptr_t>(fixed) == chosen, "a title gets the addresses it chose");
+            if (fixed) virtual_free(fixed, 0, MEM_RELEASE);
+        }
+        void* const inside = virtual_allocate(reinterpret_cast<void*>(chosen + whole + 0x10000), 0x20000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        check(reinterpret_cast<std::uintptr_t>(inside) == chosen + whole + 0x10000, "a small part of the kept addresses is given out alone");
+        if (inside) { std::memset(inside, 1, 0x20000); virtual_free(inside, 0, MEM_RELEASE); }
+        for (void* other : others) if (other) VirtualFree(other, 0, MEM_RELEASE);
+    }
     void* dynamic_reservation = virtual_allocate(nullptr, 0x27f8000, 0x30002000, PAGE_READWRITE);
     check(dynamic_reservation && !(reinterpret_cast<std::uintptr_t>(dynamic_reservation) & 65535) &&
         reinterpret_cast<std::uintptr_t>(dynamic_reservation) >= 0x100000000ull &&

@@ -10,6 +10,7 @@
 #include "../audio/era_audio.h"
 #include "era_session.h"
 #include "../../content/sha256.h"
+#include "../memory/era_memory.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -239,6 +240,7 @@ int wmain(int argc, wchar_t** argv) {
     const std::wstring command = argv[1];
     const bool run = command == L"run";
     if (!run && (command != L"check" || argc != 3)) return usage();
+    if (run) xboxone::era::keep_title_addresses();
     DWORD timeout = 15000;
     std::wstring storage;
     bool stop_on_missing = false;

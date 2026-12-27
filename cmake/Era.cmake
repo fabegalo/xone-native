@@ -69,6 +69,9 @@ endforeach()
 
 add_executable(xone-era ${PROJECT_SOURCE_DIR}/src/era/session/era_main.cpp)
 target_link_libraries(xone-era PRIVATE xboxone_era)
+# Titles choose addresses above 4 GiB. With 64-bit randomization Windows may start the process with a stack or a heap
+# exactly there; without it all of that starts low, and keep_title_addresses() holds the rest.
+target_link_options(xone-era PRIVATE /HIGHENTROPYVA:NO)
 
 if(XBOXONE_NATIVE_BUILD_TESTS)
     # Import library naming kernelx.dll; only the in-process loader can satisfy it.
@@ -148,6 +151,7 @@ if(XBOXONE_NATIVE_BUILD_TESTS)
     add_test(NAME era_audio_regressions COMMAND xboxone_era_audio_tests)
     set_tests_properties(era_audio_regressions PROPERTIES TIMEOUT 10 LABELS "windows;synthetic;era")
     target_link_libraries(xboxone_era_memory_tests PRIVATE xboxone_era)
+    target_link_options(xboxone_era_memory_tests PRIVATE /HIGHENTROPYVA:NO)
     add_test(NAME era_memory_hardware COMMAND xboxone_era_memory_tests hardware)
     add_test(NAME era_memory_warp COMMAND xboxone_era_memory_tests warp)
     add_test(NAME era_large_buffer_hardware COMMAND xboxone_era_memory_tests hardware --large-buffer-ingress)

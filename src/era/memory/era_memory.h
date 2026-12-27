@@ -39,6 +39,8 @@ void set_title_memory_release(void(*release)(std::uintptr_t address));
 // piece from an address on, and moves the address past it; false once none is left. Younger pieces than age, in
 // milliseconds, wait: many go away at once, and giving back one just opened waits for the GPU.
 bool prepare_title_memory_buffer(std::uintptr_t& from,ID3D12Device* device,ULONGLONG age);
+// Keeps the addresses that titles choose themselves away from everything else in the process. Call it first of all.
+void keep_title_addresses();
 bool title_large_pages(const void* address); // allocated in 4 MiB pages
 // Adapter-owned GPU input copies share registry ownership but do not consume the console title quota.
 void* WINAPI allocate_title_gpu_input_storage(std::size_t bytes,UINT64 attributes);

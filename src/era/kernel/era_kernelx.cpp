@@ -529,6 +529,38 @@ void WINAPI era_XMemFree(void* address, ULONGLONG attributes) {
 LPVOID WINAPI era_VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD protection);
 BOOL WINAPI era_VirtualFree(LPVOID address, SIZE_T size, DWORD type);
 
+// Titles reserve addresses of their own choice, which on the console nothing else takes. Here Windows, the graphics
+// driver and this runtime allocate too, so these ranges stay reserved from the start until the title asks for them.
+std::map<std::uintptr_t, SIZE_T> kept_addresses; // placeholders
+// The part below title_range is given up again when something that needs a 32-bit address finds no other room.
+constexpr std::uintptr_t title_range_low = 0x40000000, title_range = 0x100000000, title_range_end = 0x1000000000;
+bool take_kept_addresses(std::uintptr_t first, SIZE_T size) {
+    const auto start = first & ~std::uintptr_t{65535};
+    if (size > UINTPTR_MAX - first - 65535) return false;
+    const auto end = (first + size + 65535) & ~std::uintptr_t{65535};
+    bool any = false;
+    auto piece = kept_addresses.upper_bound(start);
+    if (piece != kept_addresses.begin()) --piece;
+    while (piece != kept_addresses.end() && piece->first < end) {
+        const auto base = piece->first, limit = base + piece->second;
+        if (limit <= start) { ++piece; continue; }
+        const auto from = (std::max)(base, start), to = (std::min)(limit, end);
+        if (from != base) {
+            if (!VirtualFree(reinterpret_cast<void*>(base), from - base, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) return any;
+            piece->second = from - base;
+            piece = kept_addresses.emplace(from, limit - from).first;
+        }
+        if (to != limit) {
+            if (!VirtualFree(reinterpret_cast<void*>(from), to - from, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) return any;
+            piece->second = to - from;
+            kept_addresses.emplace(to, limit - to);
+        }
+        if (!VirtualFree(reinterpret_cast<void*>(from), 0, MEM_RELEASE)) return any;
+        piece = kept_addresses.erase(piece);
+        any = true;
+    }
+    return any;
+}
 bool destroy_region(std::map<std::uintptr_t, TitleRegion>::iterator region) {
     if(region->second.graphics) {
         region->second.xmem=false;
@@ -583,9 +615,12 @@ void* allocate_xmem_default(SIZE_T size, ULONGLONG attributes,bool host_shadow) 
     if (!memory_capacity(bytes,nullptr,nullptr,host_shadow)) return nullptr;
     // Reference 14009f370 -> 14009e4d0: graphics XMem shares the graphics/coherence registry.
     const bool graphics=type && !audio;
-    void* result = allocate(GetCurrentProcess(), nullptr, bytes,
-        graphics ? MEM_RESERVE | MEM_RESERVE_PLACEHOLDER : MEM_RESERVE | MEM_COMMIT,
-        graphics ? PAGE_NOACCESS : PAGE_READWRITE, &parameter, 1);
+    const auto place=[&] {
+        return allocate(GetCurrentProcess(), nullptr, bytes, graphics ? MEM_RESERVE | MEM_RESERVE_PLACEHOLDER : MEM_RESERVE | MEM_COMMIT,
+            graphics ? PAGE_NOACCESS : PAGE_READWRITE, &parameter, 1);
+    };
+    void* result = place();
+    if (!result && audio && take_kept_addresses(title_range_low, title_range - title_range_low)) result = place();
     if (!result) return nullptr;
     TitleRegion region{bytes, type != 0 && !audio};
     region.physical_bytes = graphics ? 0 : bytes;
@@ -953,11 +988,15 @@ LPVOID WINAPI era_VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD pr
         requirements.Alignment = graphics_page;
         requirements.LowestStartingAddress = reinterpret_cast<void*>(0x100000000ull);
         requirements.HighestEndingAddress = reinterpret_cast<void*>(0xffffffffffull);
+        if (address) (void)take_kept_addresses(reinterpret_cast<std::uintptr_t>(address), size);
         MEM_EXTENDED_PARAMETER parameter{};
         parameter.Type = MemExtendedParameterAddressRequirements; parameter.Pointer = &requirements;
         result = allocate(GetCurrentProcess(), address, (size + 65535) & ~SIZE_T{65535}, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
                           PAGE_NOACCESS, address ? nullptr : &parameter, address ? 0 : 1);
-    } else result = VirtualAlloc(address, size, type & ~mem_title, protection);
+    } else {
+        if (address && (type & MEM_RESERVE)) (void)take_kept_addresses(reinterpret_cast<std::uintptr_t>(address), size);
+        result = VirtualAlloc(address, size, type & ~mem_title, protection);
+    }
     if (!result) memory_error(address, size, type, protection, GetLastError());
     if (result && ((type & MEM_RESERVE) || !address)) {
         MEMORY_BASIC_INFORMATION info{};
@@ -1547,6 +1586,19 @@ bool title_graphics_cpu_writable(const void* address,std::size_t bytes) {
 }
 static HRESULT import_existing_gpu_buffer(GpuBacking& region,std::uintptr_t base,ID3D12Device* device,
                                           D3D12_RESOURCE_FLAGS flags,bool aligned);
+void keep_title_addresses() {
+    std::lock_guard lock(memory_mutex);
+    const auto allocate = host_allocate2();
+    if (!allocate || !kept_addresses.empty()) return;
+    MEMORY_BASIC_INFORMATION info{};
+    for (auto at = title_range_low; at < title_range_end && VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof info);) {
+        const auto end = (std::min)(reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize, title_range_end);
+        const auto from = (at + 65535) & ~std::uintptr_t{65535}, to = end & ~std::uintptr_t{65535};
+        if (info.State == MEM_FREE && from < to && allocate(GetCurrentProcess(), reinterpret_cast<void*>(from), to - from, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0))
+            kept_addresses.emplace(from, to - from);
+        at = end;
+    }
+}
 bool title_large_pages(const void* address) {
     const auto at=reinterpret_cast<std::uintptr_t>(address);
     std::lock_guard lock(memory_mutex);auto found=title_regions.upper_bound(at);if(found==title_regions.begin())return false;--found;

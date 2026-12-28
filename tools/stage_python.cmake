@@ -13,6 +13,6 @@ if(NOT EXISTS "${runtime}/${sha}.ready" OR NOT EXISTS "${runtime}/python.exe"
     file(WRITE "${runtime}/python314._pth" "python314.zip\n.\n..\n")
     file(TOUCH "${runtime}/${sha}.ready")
 endif()
-foreach(script systemos_shell.py winrt_metadata.py)
+foreach(script systemos_shell.py winrt_metadata.py era_runtime.py)
     file(COPY_FILE "${CMAKE_CURRENT_LIST_DIR}/${script}" "${DEST}/${script}" ONLY_IF_DIFFERENT)
 endforeach()

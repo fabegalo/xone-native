@@ -251,6 +251,10 @@ bool argument_is(const auto* text, std::string_view expected) {
 }
 
 int run(int argc, const auto* const* argv) {
+    if (argc == 2 && argument_is(argv[1], "--version")) {
+        std::cout << NATIVE_VERSION << '\n';
+        return 0;
+    }
 #ifdef _WIN32
     if(argc==3 && argument_is(argv[1],"logs"))return xboxone::diagnostics::run_console(std::filesystem::path(argv[2]));
 #endif

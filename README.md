@@ -1,6 +1,6 @@
 # xone-native
 
-[Português (Brasil)](README.pt-BR.md) · [Setup guide](https://fabegalo.github.io/native-projects/tutorials/#xone-native) · [Test results](STATUS.md)
+[PortuguÃªs (Brasil)](README.pt-BR.md) Â· [Setup guide](https://fabegalo.github.io/native-projects/tutorials/#xone-native) Â· [Test results](STATUS.md)
 
 Explore Xbox One software on Windows x64 with the console's original dashboard, a read-only inspector and the experimental xone-era runtime.
 
@@ -13,7 +13,7 @@ Explore Xbox One software on Windows x64 with the console's original dashboard, 
 
 ## Current status
 
-The original SystemOS boot and full commercial gameplay are still under investigation. This project currently builds from source.
+The original SystemOS boot and full commercial gameplay are still under investigation. A Windows x64 technical preview is available from [Releases](https://github.com/fabegalo/xone-native/releases).
 
 ## Try the current M0 inspector
 
@@ -52,8 +52,8 @@ xone-native
 
 Titles start from the dashboard through `xone-era`, which must be built next to `xone-native` (MSVC x64), and stay in place. The Guide button opens the console's own Guide over the dashboard or a running title; its Home entry, or Home on the keyboard, returns to the dashboard. Accounts, the network and the store do not work. Profiles, the library and title saves live in `%LOCALAPPDATA%\xone-native` (override with `XONE_NATIVE_HOME`).
 
-There are **no downloadable user releases** at this stage. Do not present the repository source archive as a playable application.
+Open `xone-launcher.exe` in the extracted release. The launcher offers Microsoft's out-of-support Visual C++ 2012 x64 runtime if missing. Windows may ask for permission. Game performance, graphics and audio remain experimental.
 
-[Documentation](docs/README.md) · [Runtime progress](docs/M1-STATUS.md) · [Contributing](CONTRIBUTING.md)
+[Documentation](docs/README.md) Â· [Runtime progress](docs/M1-STATUS.md) Â· [Contributing](CONTRIBUTING.md)
 
 Original xone-native code is under [BSD-3-Clause](LICENSE). Third-party components retain their own terms; none are vendored at M0. See the public research in [Xbox One Research](https://github.com/xboxoneresearch/wiki), [WinDurango](https://github.com/WinDurango/WinDurango) and public [Azimuth](https://almost-there-games.itch.io/azimuth) documentation. Azimuth's source is not available for reuse here. [x360-native](https://github.com/fabegalo/x360-native) is a separate, inspirational project.

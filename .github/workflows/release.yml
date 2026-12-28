@@ -1,0 +1,70 @@
+name: Windows release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 55
+    outputs:
+      number: ${{ steps.compute.outputs.number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - id: compute
+        shell: pwsh
+        run: |
+          $number = python .github/release/version.py
+          if ($LASTEXITCODE -or !$number) { throw "invalid version" }
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA -or (git rev-parse origin/main) -ne $env:GITHUB_SHA) { throw "not on main" }
+          if ($env:GITHUB_REF.StartsWith("refs/tags/") -and (git rev-parse "$($env:GITHUB_REF)^{commit}") -ne $env:GITHUB_SHA) { throw "wrong tag" }
+          "number=$number" >> $env:GITHUB_OUTPUT
+          "PROJECT_VERSION=$number" >> $env:GITHUB_ENV
+      - name: Build and test the Windows x64 package
+        shell: pwsh
+        run: .github/release/build.ps1
+      - name: Verify distribution, dependencies and clean use
+        run: python .github/release/package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-windows-x64
+          path: .local/artifacts/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 5
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'fabegalo/xone-native'
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+      artifact-metadata: write
+    env:
+      PROJECT_VERSION: ${{ needs.verify.outputs.number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: package-windows-x64
+          path: packages
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: packages/*.zip
+      - name: Verify attestation and compare draft bytes before publishing
+        run: bash .github/release/publish.sh
+        env:
+          GH_TOKEN: ${{ github.token }}

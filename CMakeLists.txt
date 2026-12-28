@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 project(xone_native LANGUAGES CXX)
+set(NATIVE_VERSION "0.94.0-dev" CACHE STRING "Version supplied by the package workflow")
+
 
 option(XBOXONE_NATIVE_BUILD_TESTS "Build M0 regression tests" ON)
 
@@ -19,6 +21,7 @@ endif()
 
 add_executable(xone-native src/main.cpp)
 target_link_libraries(xone-native PRIVATE xboxone_inspection)
+target_compile_definitions(xone-native PRIVATE NATIVE_VERSION="${NATIVE_VERSION}")
 
 if(XBOXONE_NATIVE_BUILD_TESTS)
     enable_testing()
@@ -84,7 +87,7 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
     add_executable(xone-launcher WIN32 src/launcher/launcher.cpp src/launcher/launcher.manifest src/launcher/app-icon.rc)
     set_property(SOURCE src/launcher/app-icon.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/launcher/app-icon.ico")
     target_compile_options(xone-launcher PRIVATE /W4 /permissive- /utf-8 /bigobj)
-    target_compile_definitions(xone-launcher PRIVATE NOMINMAX UNICODE)
+    target_compile_definitions(xone-launcher PRIVATE NOMINMAX UNICODE NATIVE_VERSION="${NATIVE_VERSION}")
     target_link_libraries(xone-launcher PRIVATE xboxone_console windowsapp user32 dwmapi shell32 shcore shlwapi ole32 xinput)
     # Only the build machine fetches the private Python distribution.
     set(shell_tools "$<TARGET_FILE_DIR:xone-native>/tools")

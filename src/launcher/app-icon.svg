@@ -1,13 +1,21 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
   <defs>
-    <linearGradient id="tile" x2=".2" y2="1">
-      <stop stop-color="#173c2b"/><stop offset="1" stop-color="#04120c"/>
+    <linearGradient id="tile" x1=".12" y1="0" x2=".85" y2="1">
+      <stop stop-color="#21ca58"/><stop offset=".57" stop-color="#008737"/><stop offset="1" stop-color="#004d24"/>
     </linearGradient>
-    <linearGradient id="light" x2=".5" y2="1">
-      <stop stop-color="#adff73"/><stop offset="1" stop-color="#15d55b"/>
+    <radialGradient id="ball" cx=".39" cy=".22" r=".81">
+      <stop stop-color="#fff"/><stop offset=".63" stop-color="#fbfffd"/><stop offset=".89" stop-color="#dcebe3"/><stop offset="1" stop-color="#a7cdb8"/>
+    </radialGradient>
+    <linearGradient id="cut" x1=".25" y1="0" x2=".74" y2="1">
+      <stop stop-color="#025129"/><stop offset=".56" stop-color="#0b9e34"/><stop offset="1" stop-color="#49d320"/>
     </linearGradient>
   </defs>
-  <rect width="238" height="238" x="9" y="9" rx="57" fill="url(#tile)" stroke="#20c660" stroke-width="5"/>
-  <path fill="url(#light)" d="M37 68H72L98 106 124 68H159L116 127 161 189H125L98 148 70 189H35L80 127Z"/>
-  <path fill="#f2fff5" d="M165 89L192 67H214V189H187V101L165 117Z"/>
+  <rect x="6" y="6" width="244" height="244" rx="57" fill="url(#tile)" stroke="#4de37c" stroke-width="3"/>
+  <path d="M8 151V62Q8 8 63 8H192Q211 8 226 20Z" fill="#fff" opacity=".07"/>
+  <circle cx="128" cy="135" r="97" fill="#003a21" opacity=".43"/>
+  <circle cx="128" cy="127" r="97" fill="url(#cut)"/>
+  <path fill="url(#ball)" d="M67 52A97 97 0 0 1 189 52C171 42 147 51 128 62C109 51 85 42 67 52Z
+    M60 58A97 97 0 0 0 54 190C48 165 75 120 108 83C89 65 69 53 60 58Z
+    M196 58A97 97 0 0 1 202 190C208 165 181 120 148 83C167 65 187 53 196 58Z
+    M59 195A97 97 0 0 0 197 195C199 174 157 128 128 107C99 128 57 174 59 195Z"/>
 </svg>

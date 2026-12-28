@@ -357,12 +357,12 @@ private:
     }
     void prepare() {
         const auto tool = library::program_folder() / "tools" / "systemos_shell.py";
-        if (!fs::is_regular_file(tool)) return say(text(L"tools/systemos_shell.py was not found near the program", L"tools/systemos_shell.py nÃ£o foi encontrado perto do programa"));
-        const auto image = choose_folder(window_, text(L"Choose the extracted console system (the folder with C, X and Y)", L"Escolha o sistema extraÃ­do do console (a pasta com C, X e Y)"));
+        if (!fs::is_regular_file(tool)) return say(text(L"tools/systemos_shell.py was not found near the program", L"tools/systemos_shell.py não foi encontrado perto do programa"));
+        const auto image = choose_folder(window_, text(L"Choose the extracted console system (the folder with C, X and Y)", L"Escolha o sistema extraído do console (a pasta com C, X e Y)"));
         if (!image) return;
         std::error_code ec;
         for (const auto* needed : {L"C", L"X", L"Y"})
-            if (!fs::is_directory(*image / needed, ec)) return say(join(text(L"That folder does not have ", L"Essa pasta nÃ£o tem "), needed));
+            if (!fs::is_directory(*image / needed, ec)) return say(join(text(L"That folder does not have ", L"Essa pasta não tem "), needed));
         work(text(L"Preparing the original dashboard. This takes a few minutes", L"Preparando a dash original. Leva alguns minutos"), [this, tool, image = *image] {
             std::string said, source, error;
             const bool done = prepare_dashboard(tool, image, root_, said);
@@ -370,7 +370,7 @@ private:
             return [this, done, said, ready, source, error] {
                 prepared_ = ready;
                 dashboard_ = ready ? source : error;
-                if (!done) say(join(text(L"The preparation failed: ", L"A preparaÃ§Ã£o falhou: "), wide(said)));
+                if (!done) say(join(text(L"The preparation failed: ", L"A preparação falhou: "), wide(said)));
             };
         });
     }
@@ -392,7 +392,7 @@ private:
         console_.attach(process.hProcess);
         open_ = true;
         if (!title.empty()) selected_ = title;
-        say(text(L"The original dashboard is open. This window comes back when it closes", L"A dash original estÃ¡ aberta. Esta janela volta quando ela fechar"));
+        say(text(L"The original dashboard is open. This window comes back when it closes", L"A dash original está aberta. Esta janela volta quando ela fechar"));
         show(page_);
     }
     void watch_session() {
@@ -405,7 +405,7 @@ private:
         const bool ours = console_ && WaitForSingleObject(console_.get(), 0) == WAIT_TIMEOUT, open = ours || xboxone::shell::session_open();
         if (open == open_) return;
         open_ = open;
-        if (open) say(text(L"The original dashboard is open", L"A dash original estÃ¡ aberta"));
+        if (open) say(text(L"The original dashboard is open", L"A dash original está aberta"));
         else {
             const bool returned = static_cast<bool>(console_);
             console_.close();
@@ -492,7 +492,7 @@ private:
         if (order.empty()) {
             first_ = add;
             part<TextBlock>(games_, L"Name").Text(text(L"Add your first game", L"Adicione seu primeiro jogo"));
-            part<TextBlock>(games_, L"Facts").Text(text(L"The games stay in their folder; nothing is copied.", L"Os jogos ficam na pasta deles; nada Ã© copiado."));
+            part<TextBlock>(games_, L"Facts").Text(text(L"The games stay in their folder; nothing is copied.", L"Os jogos ficam na pasta deles; nada é copiado."));
         } else select(selected_);
         return games_;
     }
@@ -503,16 +503,16 @@ private:
         if (id == selected_ && actions.Size()) return;
         selected_ = id;
         part<TextBlock>(games_, L"Name").Text(winrt::to_hstring(title->name));
-        auto facts = join(text(L"Version ", L"VersÃ£o "), wide(title->version));
+        auto facts = join(text(L"Version ", L"Versão "), wide(title->version));
         if (title->play_count) {
             std::tm day{};
             const auto when = static_cast<std::time_t>(title->last_played);
             localtime_s(&day, &when);
             wchar_t date[32];
             wcsftime(date, std::size(date), text(L"%m/%d/%Y", L"%d/%m/%Y"), &day);
-            facts += join(text(L"  Â·  Last played ", L"  Â·  Jogado em "), date);
+            facts += join(text(L"  ·  Last played ", L"  ·  Jogado em "), date);
         }
-        if (title->readiness == console::Readiness::blocked) facts += text(L"  Â·  Needs something this version does not have", L"  Â·  Precisa de algo que esta versÃ£o ainda nÃ£o tem");
+        if (title->readiness == console::Readiness::blocked) facts += text(L"  ·  Needs something this version does not have", L"  ·  Precisa de algo que esta versão ainda não tem");
         part<TextBlock>(games_, L"Facts").Text(facts);
         part<TextBlock>(games_, L"Detail").Text(title->readiness == console::Readiness::blocked ? winrt::to_hstring(title->check_detail) : hstring{});
         const auto* profile = current_profile();
@@ -532,7 +532,7 @@ private:
         for (const auto& profile : state_.profiles) {
             const bool chosen = current && current->id == profile.id;
             const auto use = button(chosen ? text(L"In use", L"Em uso") : text(L"Use", L"Usar"), !chosen && !locked(), [this, name = profile.name] { use_profile(name); });
-            items.Append(card(wide(profile.name), chosen ? text(L"The dashboard opens with this profile", L"A dash abre com este perfil") : text(L"Has saves of its own", L"Tem saves prÃ³prios"), {use}));
+            items.Append(card(wide(profile.name), chosen ? text(L"The dashboard opens with this profile", L"A dash abre com este perfil") : text(L"Has saves of its own", L"Tem saves próprios"), {use}));
         }
         items.Append(button(text(L"New profile", L"Novo perfil"), !locked(), [this] { new_profile(); }));
         return view;
@@ -552,7 +552,7 @@ private:
         const auto items = part<controls::StackPanel>(view, L"Items").Children();
         std::error_code missing;
         const auto status = prepared_ ? join(text(L"Ready: ", L"Pronta: "), wide(dashboard_)) : dashboard_.empty() ? std::wstring(text(L"Checking", L"Conferindo"))
-                          : !fs::exists(root_ / "systemos", missing) ? std::wstring(text(L"Not prepared yet. It comes from a console system you extracted", L"Ainda nÃ£o preparada. Ela vem de um sistema de console que vocÃª extraiu")) : wide(dashboard_);
+                          : !fs::exists(root_ / "systemos", missing) ? std::wstring(text(L"Not prepared yet. It comes from a console system you extracted", L"Ainda não preparada. Ela vem de um sistema de console que você extraiu")) : wide(dashboard_);
         items.Append(card(text(L"Original dashboard", L"Dash original"), status,
                           {button(text(L"Open", L"Abrir"), prepared_ && !locked(), [this] { open_console({}); }, true),
                            button(prepared_ ? text(L"Prepare again", L"Preparar de novo") : text(L"Prepare", L"Preparar"), !locked(), [this] { prepare(); })}));
@@ -566,15 +566,15 @@ private:
             made.Toggled([this, made, apply](auto&&...) { change([value = made.IsOn(), apply](console::State& state) { apply(state, value); }, false); }); // the switch already shows it
             return made;
         };
-        items.Append(card(text(L"Original graphics driver", L"Driver grÃ¡fico original"),
+        items.Append(card(text(L"Original graphics driver", L"Driver gráfico original"),
                           text(L"Games use the console's own driver, which comes in their package. Off: the project's earlier graphics path.",
-                               L"Os jogos usam o driver do prÃ³prio console, que vem no pacote deles. Desligado: o caminho grÃ¡fico anterior do projeto."),
-                          {toggle(text(L"Original graphics driver", L"Driver grÃ¡fico original"), state_.settings.original_driver, [](console::State& state, bool on) { state.settings.original_driver = on; })}));
-        items.Append(card(text(L"Navigation sounds", L"Sons de navegaÃ§Ã£o"), text(L"Sounds of this window", L"Sons desta janela"),
-                          {toggle(text(L"Navigation sounds", L"Sons de navegaÃ§Ã£o"), state_.settings.ui_sounds, [](console::State& state, bool on) { state.settings.ui_sounds = on; })}));
+                               L"Os jogos usam o driver do próprio console, que vem no pacote deles. Desligado: o caminho gráfico anterior do projeto."),
+                          {toggle(text(L"Original graphics driver", L"Driver gráfico original"), state_.settings.original_driver, [](console::State& state, bool on) { state.settings.original_driver = on; })}));
+        items.Append(card(text(L"Navigation sounds", L"Sons de navegação"), text(L"Sounds of this window", L"Sons desta janela"),
+                          {toggle(text(L"Navigation sounds", L"Sons de navegação"), state_.settings.ui_sounds, [](console::State& state, bool on) { state.settings.ui_sounds = on; })}));
         const bool portuguese = state_.settings.language == "pt-BR";
-        items.Append(card(text(L"Language", L"Idioma"), portuguese ? L"PortuguÃªs" : L"English",
-                          {button(portuguese ? L"English" : L"PortuguÃªs", !locked(), [this, portuguese] { change([portuguese](console::State& state) { state.settings.language = portuguese ? "en" : "pt-BR"; }); })}));
+        items.Append(card(text(L"Language", L"Idioma"), portuguese ? L"Português" : L"English",
+                          {button(portuguese ? L"English" : L"Português", !locked(), [this, portuguese] { change([portuguese](console::State& state) { state.settings.language = portuguese ? "en" : "pt-BR"; }); })}));
         items.Append(card(text(L"Data folder", L"Pasta de dados"), root_.wstring(),
                           {button(text(L"Open folder", L"Abrir pasta"), true, [this] { ShellExecuteW(window_, L"explore", root_.c_str(), nullptr, nullptr, SW_SHOWNORMAL); })}));
         return view;
@@ -597,7 +597,7 @@ private:
         if (!title || asking_) co_return;
         const auto question = dialog(join(text(L"Remove ", L"Remover "), wide(title->name)) + L"?", text(L"Remove", L"Remover"));
         question.Content(winrt::box_value(text(L"Only the entry in the list goes. The game's files and its saves stay where they are.",
-                                               L"SÃ³ sai da lista. Os arquivos do jogo e os saves ficam onde estÃ£o.")));
+                                               L"Só sai da lista. Os arquivos do jogo e os saves ficam onde estão.")));
         question.DefaultButton(controls::ContentDialogButton::Close);
         asking_ = true;
         const auto answer = co_await question.ShowAsync();

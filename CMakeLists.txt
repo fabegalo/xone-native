@@ -86,7 +86,20 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
     target_compile_options(xone-launcher PRIVATE /W4 /permissive- /utf-8 /bigobj)
     target_compile_definitions(xone-launcher PRIVATE NOMINMAX UNICODE)
     target_link_libraries(xone-launcher PRIVATE xboxone_console windowsapp user32 dwmapi shell32 shcore shlwapi ole32 xinput)
-    add_dependencies(xone-launcher xone-native)
+    # Only the build machine fetches the private Python distribution.
+    set(shell_tools "$<TARGET_FILE_DIR:xone-native>/tools")
+    add_custom_target(xone_shell_tools
+        COMMAND "${CMAKE_COMMAND}" "-DDEST=${shell_tools}" "-DCACHE_DIR=${CMAKE_BINARY_DIR}/_deps"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/stage_python.cmake"
+        VERBATIM)
+    add_dependencies(xone-launcher xone-native xone_shell_tools)
+    if(XBOXONE_NATIVE_BUILD_TESTS)
+        add_test(NAME launcher.private_python COMMAND "${shell_tools}/python/python.exe"
+            -I -B "${shell_tools}/systemos_shell.py" --help)
+        set_tests_properties(launcher.private_python PROPERTIES
+            ENVIRONMENT "PATH=;PYTHONHOME=missing;PYTHONPATH=missing"
+            PASS_REGULAR_EXPRESSION "usage:" TIMEOUT 15)
+    endif()
 endif()
 
 if(XBOXONE_NATIVE_BUILD_TESTS)

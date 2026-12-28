@@ -39,10 +39,10 @@ Use only files you have permission to use. Games, console firmware and keys are 
 
 ### Original dashboard
 
-The retail Xbox One dashboard runs from console files you extracted yourself. It needs Windows 11 x64 with Developer Mode on and Python 3. Prepare it once, choose a profile and add folders with extracted title packages (each with its `AppxManifest.xml`):
+The retail Xbox One dashboard runs from console files you extracted yourself. It needs Windows 11 x64 with Developer Mode on. The launcher includes a private Python runtime in the adjacent `tools/` directory. Prepare it once, choose a profile and add folders with extracted title packages (each with its `AppxManifest.xml`):
 
 ```sh
-python tools/systemos_shell.py /path/to/extracted/Xbox
+.\tools\python\python.exe -I -B .\tools\systemos_shell.py /path/to/extracted/Xbox
 xone-native profile "Player"
 xone-native import /path/to/games
 xone-native

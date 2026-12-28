@@ -162,14 +162,6 @@ std::wstring quoted(const fs::path& path) { // folder names cannot hold quotes; 
     return L'"' + text + L'"';
 }
 
-fs::path preparation_tool() { // beside the program, or in the source folder it was built in
-    for (auto folder = library::program_folder();; folder = folder.parent_path()) {
-        std::error_code ec;
-        if (const auto tool = folder / "tools" / "systemos_shell.py"; fs::is_regular_file(tool, ec)) return tool;
-        if (folder == folder.parent_path()) return {};
-    }
-}
-
 // Runs the preparation and returns whether it worked, with the last thing it said.
 bool prepare_dashboard(const fs::path& tool, const fs::path& image, const fs::path& root, std::string& said) {
     std::error_code ec;
@@ -182,9 +174,10 @@ bool prepare_dashboard(const fs::path& tool, const fs::path& image, const fs::pa
     startup.dwFlags = STARTF_USESTDHANDLES;
     startup.hStdOutput = startup.hStdError = output.get();
     PROCESS_INFORMATION process{};
-    auto command = L"python.exe -B " + quoted(tool) + L' ' + quoted(image) + L" --root " + quoted(root);
-    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
-        said = GetLastError() == ERROR_FILE_NOT_FOUND ? "Python 3 was not found" : "Win32 " + std::to_string(GetLastError());
+    const auto python = tool.parent_path() / "python" / "python.exe";
+    auto command = quoted(python) + L" -I -B " + quoted(tool) + L' ' + quoted(image) + L" --root " + quoted(root);
+    if (!CreateProcessW(python.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, tool.parent_path().c_str(), &startup, &process)) {
+        said = GetLastError() == ERROR_FILE_NOT_FOUND ? "Incomplete installation: tools/python/python.exe is missing" : "Win32 " + std::to_string(GetLastError());
         return false;
     }
     CloseHandle(process.hThread);
@@ -334,8 +327,8 @@ private:
         });
     }
     void prepare() {
-        const auto tool = preparation_tool();
-        if (tool.empty()) return say(text(L"tools/systemos_shell.py was not found near the program", L"tools/systemos_shell.py não foi encontrado perto do programa"));
+        const auto tool = library::program_folder() / "tools" / "systemos_shell.py";
+        if (!fs::is_regular_file(tool)) return say(text(L"tools/systemos_shell.py was not found near the program", L"tools/systemos_shell.py não foi encontrado perto do programa"));
         const auto image = choose_folder(window_, text(L"Choose the extracted console system (the folder with C, X and Y)", L"Escolha o sistema extraído do console (a pasta com C, X e Y)"));
         if (!image) return;
         std::error_code ec;

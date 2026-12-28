@@ -41,10 +41,10 @@ Use somente arquivos que você tem autorização para usar. O projeto não inclu
 
 ### Dashboard original
 
-A dashboard original do Xbox One roda a partir dos arquivos de console que você mesmo extraiu. É preciso Windows 11 x64 com o Modo de Desenvolvedor ligado e Python 3. Prepare uma vez, escolha um perfil e adicione pastas com pacotes de títulos extraídos (cada um com seu `AppxManifest.xml`):
+A dashboard original do Xbox One roda a partir dos arquivos de console que você mesmo extraiu. É preciso Windows 11 x64 com o Modo de Desenvolvedor ligado. O launcher inclui o Python na pasta `tools/` ao lado do executável. Prepare uma vez, escolha um perfil e adicione pastas com pacotes de títulos extraídos (cada um com seu `AppxManifest.xml`):
 
 ```sh
-python tools/systemos_shell.py /caminho/para/Xbox-extraido
+.\tools\python\python.exe -I -B .\tools\systemos_shell.py /caminho/para/Xbox-extraido
 xone-native profile "Jogador"
 xone-native import /caminho/para/jogos
 xone-native

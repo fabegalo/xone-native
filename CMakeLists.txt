@@ -1,5 +1,22 @@
 cmake_minimum_required(VERSION 3.21)
 project(xone_native LANGUAGES CXX)
+if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
+    if(NOT (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND
+            CMAKE_CXX_COMPILER_VERSION VERSION_EQUAL "23.1.7" AND
+            CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC" AND MSVC))
+        message(FATAL_ERROR "Windows x64 requires clang-cl 23.1.7 with the MSVC ABI. Use tools/build-windows.ps1.")
+    endif()
+    # These __try blocks must catch faults in the same frame, including inlined
+    # reads of title memory. Keep asynchronous handling local to those sources.
+    set_source_files_properties(
+        src/era/session/era_host.cpp
+        src/era/session/era_main.cpp
+        src/graphics/original/renderer.cpp
+        src/graphics/original/shader_programs.cpp
+        src/systemos/shell/compositor.cpp
+        src/systemos/shell/compositor_application.cpp
+        PROPERTIES COMPILE_OPTIONS /EHa)
+endif()
 set(NATIVE_VERSION "0.94.0-dev" CACHE STRING "Version supplied by the package workflow")
 
 

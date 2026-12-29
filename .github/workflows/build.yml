@@ -21,10 +21,15 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-      - name: Build
-        run: cmake --build build --config Release --parallel 2
+      - name: Build Windows x64 with clang-cl
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/build-windows.ps1 -BuildDirectory build
+      - name: Build portable targets
+        if: runner.os != 'Windows'
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release --parallel 2
       - name: Install title CRT host runtime
         if: runner.os == 'Windows'
         # ERA binds title MSVCR110/MSVCP110 imports to the host VC++ 2012 runtime in System32 (src/era_host.cpp).
@@ -44,9 +49,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Build bootstrap and owned component
-        run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --config Release --target xboxone-systemos appmodel_component --parallel 2
+        shell: pwsh
+        run: ./tools/build-windows.ps1 -BuildDirectory build -Targets xboxone-systemos,appmodel_component
       - name: Report prerequisites
         shell: pwsh
         run: |
@@ -70,7 +74,7 @@ jobs:
           $cmd = Join-Path $out 'run.cmd'
           @(
             'set GITHUB_ACTIONS=true', 'set RUNNER_ENVIRONMENT=github-hosted',
-            "`"$python`" `"$PWD\tests\appmodel_disposable_test.py`" --disposable --bootstrap `"$PWD\build\Release\xboxone-systemos.exe`" --component `"$PWD\build\Release\appmodel_component.exe`" --evidence `"$out\evidence.json`" > `"$out\stdout.txt`" 2> `"$out\stderr.txt`"",
+            "`"$python`" `"$PWD\tests\appmodel_disposable_test.py`" --disposable --bootstrap `"$PWD\build\xboxone-systemos.exe`" --component `"$PWD\build\appmodel_component.exe`" --evidence `"$out\evidence.json`" > `"$out\stdout.txt`" 2> `"$out\stderr.txt`"",
             "echo %ERRORLEVEL% > `"$out\exit.txt`""
           ) | Set-Content -Encoding ascii $cmd
           $credential = [pscredential]::new('xontest', $secret)

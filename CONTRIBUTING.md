@@ -6,7 +6,9 @@ Read the relevant current sections of [STATUS.md](STATUS.md) and [docs/NEXT-TASK
 
 ## Build and test
 
-Use CMake and a C++20 compiler. The current repository has no mandatory external runtime dependency:
+On Windows x64, run `./tools/build-windows.ps1` in PowerShell 7 to build all targets with clang-cl 23.1.7, then run `ctest --test-dir build-clang --output-on-failure`. Use `-LlvmRoot <path>` for an existing LLVM 23.1.7 installation. The Windows SDK, Visual Studio C++ build tools, Ninja and CMake are build-time prerequisites.
+
+For the portable inspector on Linux or macOS, use CMake and a C++20 compiler.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

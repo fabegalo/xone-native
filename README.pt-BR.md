@@ -15,9 +15,16 @@ Explore software do Xbox One no Windows x64 com a dashboard original do console,
 
 A inicialização do SystemOS original e a jogabilidade de títulos comerciais seguem em pesquisa. A [prévia técnica para Windows x64](https://github.com/fabegalo/xone-native/releases) está disponível para download.
 
-## Experimente o inspetor M0
+## Compilar a partir do código-fonte
 
-O inspetor somente leitura é uma **ferramenta para desenvolvedores** disponível junto da dashboard. É necessário CMake e compilador C++20. Na raiz do repositório:
+No Windows x64, use PowerShell 7, CMake 3.21+, Ninja e as ferramentas C++ do Visual Studio com o SDK do Windows. O script baixa e verifica o LLVM 23.1.7 na máquina de compilação. O launcher distribuído dispensa o compilador.
+
+```powershell
+./tools/build-windows.ps1
+ctest --test-dir build-clang --output-on-failure
+```
+
+No Linux e no macOS, compile o inspetor somente leitura com um compilador C++20.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -32,9 +39,7 @@ Analise somente arquivos que você possui legalmente e está autorizado a examin
 ./build/xone-native inspect /caminho/para/componente.exe
 ```
 
-No Windows, com gerador multiconfiguração, o executável normalmente fica em `build\Release\xone-native.exe`; confirme o diretório de saída do gerador. O inspetor **não** copia, extrai, descriptografa, autentica, modifica nem executa o arquivo. Identificar PE32+ sozinho não comprova que o binário pertence ao Xbox One.
-
-**Não existem Releases para usuários** neste estágio. O arquivo de código-fonte do GitHub não é um aplicativo jogável.
+No Windows, use `build-clang/xone-native.exe`. O inspetor **não** copia, extrai, descriptografa, autentica, modifica nem executa o arquivo. Identificar PE32+ sozinho não comprova que o binário pertence ao Xbox One.
 
 
 Use somente arquivos que você tem autorização para usar. O projeto não inclui jogos, firmware do console ou chaves.
@@ -52,7 +57,7 @@ xone-native
 
 O `xone-launcher` faz o mesmo por uma janela: adiciona jogos, escolhe o perfil, prepara a dash, escolhe o driver gráfico e inicia um jogo pela dash.
 
-Os títulos iniciam pela dashboard através do `xone-era`, que precisa estar compilado ao lado do `xone-native` (MSVC x64), e permanecem na pasta de origem. O botão Guia abre o Guide original do console sobre a dashboard ou o título em execução; "Início", nele, ou Home no teclado, volta para a dashboard. Contas, rede e loja não funcionam. Perfis, biblioteca e saves ficam em `%LOCALAPPDATA%\xone-native` (altere com `XONE_NATIVE_HOME`).
+Os títulos iniciam pela dashboard através do `xone-era`, que precisa estar compilado ao lado do `xone-native` (Windows x64), e permanecem na pasta de origem. O botão Guia abre o Guide original do console sobre a dashboard ou o título em execução; "Início", nele, ou Home no teclado, volta para a dashboard. Contas, rede e loja não funcionam. Perfis, biblioteca e saves ficam em `%LOCALAPPDATA%\xone-native` (altere com `XONE_NATIVE_HOME`).
 
 [Documentação](docs/README.md) · [Progresso](docs/M1-STATUS.md) · [Contribuir](CONTRIBUTING.md)
 

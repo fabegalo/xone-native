@@ -3,6 +3,7 @@
 #include "xboxone_native/era_loader.h"
 #include "../src/platform/file_path.h"
 #include "../src/content/sha256.h"
+#include <unknwn.h>  // Declare classic COM before C++/WinRT for IBufferByteAccess.
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Storage.Streams.h>

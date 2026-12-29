@@ -2412,7 +2412,7 @@ HRESULT STDMETHODCALLTYPE device_create_placement_texture3d(Device* self, const 
 BufferView::~BufferView() {
     if (metadata_texture) texture_release(metadata_texture);
     if (counter_buffer) buffer_release(counter_buffer);
-    if (resource) reinterpret_cast<ULONG (STDMETHODCALLTYPE*)(GraphicsObject*)>(resource->vtable[2])(resource);
+    if (resource) std::bit_cast<ULONG (STDMETHODCALLTYPE*)(GraphicsObject*)>(resource->vtable[2])(resource);
 }
 HRESULT STDMETHODCALLTYPE view_query(BufferView* self, REFIID iid, void** out) {
     if (self->view_type == 0)
@@ -2440,7 +2440,7 @@ void STDMETHODCALLTYPE view_get_device(BufferView* self, void** out) {
 }
 void STDMETHODCALLTYPE view_get_resource(BufferView* self, void** out) {
     if (!out) return;
-    reinterpret_cast<ULONG (STDMETHODCALLTYPE*)(GraphicsObject*)>(self->resource->vtable[1])(self->resource); *out = self->resource;
+    std::bit_cast<ULONG (STDMETHODCALLTYPE*)(GraphicsObject*)>(self->resource->vtable[1])(self->resource); *out = self->resource;
 }
 void STDMETHODCALLTYPE uav_get_desc(BufferView* self, D3D11_UNORDERED_ACCESS_VIEW_DESC* out) { if (out) *out = self->desc; }
 void STDMETHODCALLTYPE srv_get_desc(BufferView* self, D3D11_SHADER_RESOURCE_VIEW_DESC* out) { if (out) *out = self->srv_desc; }

@@ -1706,6 +1706,12 @@ bool prepare_title_memory_buffer(std::uintptr_t& from, ID3D12Device* device, ULO
         }
     return false;
 }
+// Keep the faulting instruction in its own frame. clang-cl can inline memmove
+// under /EHsc, bypassing the caller's SEH filter. /EHa on this whole unit
+// would also let unrelated C++ catch-all handlers consume hardware faults.
+__declspec(noinline) static void move_title_bytes(void* destination,const void* source,std::size_t bytes) {
+    std::memmove(destination,source,bytes);
+}
 HRESULT copy_title_cpu_memory(void* destination,const void* source,std::size_t bytes) {
     if(!bytes)return S_OK;
     if(!destination || !source || bytes>UINTPTR_MAX-reinterpret_cast<std::uintptr_t>(destination) ||
@@ -1713,7 +1719,7 @@ HRESULT copy_title_cpu_memory(void* destination,const void* source,std::size_t b
     const auto error=GetLastError();HRESULT hr=S_OK;
     __try {
         // User-mode faults enter the existing GPU/page-watch ownership handlers even if a recorder rearmed the page.
-        std::memmove(destination,source,bytes);
+        move_title_bytes(destination,source,bytes);
     } __except(GetExceptionCode()==EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER:EXCEPTION_CONTINUE_SEARCH) {
         hr=E_INVALIDARG;
     }

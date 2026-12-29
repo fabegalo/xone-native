@@ -5,11 +5,11 @@
 Explore Xbox One software on Windows x64 with the console's original dashboard, a read-only inspector and the experimental xone-era runtime.
 
 <p align="center">
-  <img src="docs/assets/screenshots/sonic-mania-title.png" alt="Sonic Mania title screen" width="49%" />
-  <img src="docs/assets/screenshots/forza-horizon-2-title.webp" alt="Forza Horizon 2 title screen" width="49%" />
+  <img src="docs/assets/screenshots/sonic-mania-angel-island.png" alt="Sonic and Tails on Angel Island in Sonic Mania" width="49%" />
+  <img src="docs/assets/screenshots/forza-horizon-2-coast.png" alt="A Lamborghini approaching a tunnel in Forza Horizon 2" width="49%" />
 </p>
 
-*Sonic Mania and Forza Horizon 2 reached their title screens through xone-era.*
+*Sonic Mania and Forza Horizon 2 running in xone-era on December 24, 2026.*
 
 ## Current status
 

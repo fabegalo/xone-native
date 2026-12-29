@@ -5,15 +5,15 @@
 Explore software do Xbox One no Windows x64 com a dashboard original do console, um inspetor de arquivos e o ambiente experimental xone-era.
 
 <p align="center">
-  <img src="docs/assets/screenshots/sonic-mania-title.png" alt="Tela inicial de Sonic Mania" width="49%" />
-  <img src="docs/assets/screenshots/forza-horizon-2-title.webp" alt="Tela inicial de Forza Horizon 2" width="49%" />
+  <img src="docs/assets/screenshots/sonic-mania-angel-island.png" alt="Sonic e Tails em Angel Island em Sonic Mania" width="49%" />
+  <img src="docs/assets/screenshots/forza-horizon-2-coast.png" alt="Lamborghini a caminho de um túnel em Forza Horizon 2" width="49%" />
 </p>
 
-*Sonic Mania e Forza Horizon 2 chegaram às telas de título pelo xone-era.*
+*Sonic Mania e Forza Horizon 2 em execução no xone-era em 24 de dezembro de 2026.*
 
 ## Estado atual
 
-A inicialização do SystemOS original e a jogabilidade de títulos comerciais seguem em pesquisa. Por enquanto, é preciso compilar o projeto.
+A inicialização do SystemOS original e a jogabilidade de títulos comerciais seguem em pesquisa. A [prévia técnica para Windows x64](https://github.com/fabegalo/xone-native/releases) está disponível para download.
 
 ## Experimente o inspetor M0
 

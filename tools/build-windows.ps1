@@ -10,7 +10,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$build = [IO.Path]::GetFullPath($BuildDirectory, $PWD.Path)
+# Combine first so this resolves on Windows PowerShell 5.1 too (its GetFullPath
+# has no two-argument base overload); Combine keeps an already-absolute path.
+$build = [IO.Path]::GetFullPath([IO.Path]::Combine($PWD.Path, $BuildDirectory))
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (!$vs) { throw 'Visual Studio C++ build tools and the Windows SDK are required on the build host.' }

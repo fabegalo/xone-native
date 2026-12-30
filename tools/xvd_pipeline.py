@@ -293,12 +293,26 @@ def verify_hash_tree(f, geo, hdr):
     return checked, ok
 
 
-def decrypt_region(f, geo, hdr, cik):
-    """Decrypt every stored data page with the CIK; returns the plaintext bytes
-    of the logical drive region. cik = 32 bytes (tweak16 || data16)."""
+def sniff_container(first_sectors):
+    """Name the on-disk container a decrypted drive region begins with. A wrong
+    or synthetic key yields none of these (random-looking bytes)."""
+    b = first_sectors
+    if len(b) >= 0x208 and b[0x200:0x208] == b"EFI PART":
+        return "gpt"
+    if len(b) >= 0x0b and b[3:0x0b] == b"NTFS    ":
+        return "ntfs"
+    if len(b) >= 0x200 and b[0x1fe:0x200] == b"\x55\xaa":
+        return "mbr_or_bootsector"
+    return "unrecognized"
+
+
+def decrypt_region(f, geo, hdr, cik, max_pages=None):
+    """Decrypt stored data pages with the CIK; returns plaintext bytes of the
+    logical drive region (up to max_pages). cik = 32 bytes (tweak16 || data16)."""
     tweak_key, data_key = cik[:16], cik[16:]
     out = bytearray()
-    for i in range(geo["data_pages_in_file"]):
+    total = geo["data_pages_in_file"] if max_pages is None else min(max_pages, geo["data_pages_in_file"])
+    for i in range(total):
         page_off = geo["data_offset"] + i * PAGE
         f.seek(page_off)
         page = f.read(PAGE)
@@ -342,11 +356,22 @@ def describe(path, odk_dir=None):
             tree_pages=geo["tree_pages"], data_pages=geo["data_pages_in_file"],
             key_material_all_zero=(hdr["key_material"] == bytes(0x20)),
         )
+        # This validator models the FIXED layout (contiguous drive pages), as
+        # built and round-tripped by --selftest. A DYNAMIC volume places its
+        # drive pages through the block allocation table in the dynamic header,
+        # so a linear read lands on the wrong page and both the hash check and a
+        # decrypt would be meaningless regardless of the key. Do not emit a
+        # verdict we cannot stand behind; the native verify-xvd-metadata is the
+        # authority for dynamic-volume integrity.
+        dynamic = bool(hdr["type"])
         if not hdr["encrypted"]:
-            checked, ok = verify_hash_tree(f, geo, hdr)
             row["stage"] = "readable_plaintext"
-            row["hash_tree_checked_pages"] = checked
-            row["hash_tree_ok"] = ok
+            if dynamic:
+                row["hash_tree"] = "not reproduced here (dynamic/BAT); use native verify-xvd-metadata"
+            else:
+                checked, ok = verify_hash_tree(f, geo, hdr)
+                row["hash_tree_checked_pages"] = checked
+                row["hash_tree_ok"] = ok
             return row
         odk = _load_odk(odk_dir, hdr["odk_keyslot"]) if odk_dir else None
         if odk is None:
@@ -354,12 +379,26 @@ def describe(path, odk_dir=None):
             row["needs"] = "32-byte ODK bytes for slot %d (%s); not present on this PC" % (
                 hdr["odk_keyslot"], row["odk"])
             return row
+        # Unwrapping the CIK is header+key only (AES-256-ECB of KeyMaterial): it
+        # always yields 32 bytes, but those bytes are only correct when the ODK
+        # is genuine, which cannot be confirmed without a valid decrypt.
         cik = unwrap_cik(hdr, odk)
+        row["cik_unwrapped"] = True
+        if dynamic:
+            row["stage"] = "decrypt_pending_bat_translation"
+            row["note"] = ("supplied ODK accepted structurally; dynamic volume needs "
+                           "BAT translation (not implemented in this validator) before "
+                           "decrypt/verify can confirm the key")
+            return row
         checked, ok = verify_hash_tree(f, geo, hdr)
         row["stage"] = "decrypted_with_supplied_odk"
         row["hash_tree_ok"] = ok
-        plain = decrypt_region(f, geo, hdr, cik)
+        # Decrypt only the first pages: enough to read the drive's boot area and
+        # tell a genuine key (a real container) from a wrong one (random bytes).
+        plain = decrypt_region(f, geo, hdr, cik, max_pages=2)
         row["plaintext_prefix_hex"] = plain[:16].hex()
+        row["container"] = sniff_container(plain)
+        row["key_appears_genuine"] = row["container"] != "unrecognized"
         return row
 
 

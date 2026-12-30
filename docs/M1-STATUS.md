@@ -12,6 +12,21 @@ Composição exata dos 62 volumes por slot de ODK (`0x49c`): **58 usam slot 0 `S
 
 **Dependência mínima (corrigida):** para ler os volumes do dashboard falta um único insumo — os 32 bytes da **ODK retail (slot 0 `StandardOdk`)**, uma chave AES global jamais publicada pela Microsoft, mantida no PSP e liberada só no contexto hypervisor/SP; os 4 firmwares pedem a ODK dev (slot 2 `RedOdk`). Não é chave por console. `STATUS_NO_USER_KEYS` do `xvdd.sys` do PC é consistente com a ausência dessa ODK global na pilha Gaming Services (que serve MSIXVC por licença), não com vínculo por aparelho. Com a ODK correta, o restante da cadeia já está implementado e validado. Nenhum segredo foi extraído, derivado ou necessário para esta análise; nada foi decifrado dos volumes retail.
 
+## 2026-12-30 — Tradução BAT e volumes dinâmicos: árvore de hash validada nos OSU reais
+
+Os 62 volumes OSU são **dinâmicos** (`type=1`): as páginas do drive são colocadas pela **BAT** (block allocation table) no cabeçalho dinâmico. A primeira versão de `tools/xvd_pipeline.py` só modelava o layout fixo (páginas contíguas), então sua verificação linear de árvore e o decrypt não se aplicavam a volume dinâmico. Corrigido a partir da fonte autoritativa `emoose/xvdtool` (`LibXboxOne` `XVDFile.cs`/`XvdMath.cs`):
+
+- **Geometria exata**: região hashed/cifrada contígua a partir de `UserDataOffset`; `hashed = user_pages + xvc_pages + drive_pages`; número de páginas da árvore por `CalculateNumberHashPages`.
+- **Offset de hash multinível** (`CalculateHashBlockNumForBlockNum`): os níveis superiores ficam **primeiro** na árvore (a página de topo é o bloco de hash 0); as entradas de nível 0 vêm depois. Era esse o bug — ler `hash_offset + block*PAGE` pegava a raiz, não o nível 0, e falhava em toda árvore multinível.
+- **Árvore de hash e decrypt iteram páginas físicas** (de `UserDataOffset` até o fim), com `dataUnit` nos últimos 4 bytes da entrada de nível 0; **não** precisam da BAT. A verificação independe de chave (hasheia o ciphertext).
+- **BAT e tradução lógico→físico** (`ReadBat`/`VirtualToLogicalDriveOffset`): uma entrada u32 por bloco (`ceil(DriveSize/0xAA000)`), valor = página inicial do bloco (`0xFFFFFFFF` = buraco não alocado). **A BAT fica dentro da região cifrada**, logo ler a BAT e mapear páginas lógicas também depende da ODK — mais um ponto preso à mesma chave.
+
+Resultado-chave, com os seus próprios arquivos e **sem chave nenhuma**: a árvore SHA-256 corrigida **valida os volumes OSU reais** (ex.: `hddfw` todas as 3570 páginas armazenadas + raiz; `system.xvd` por amostragem em todo o arquivo + raiz; `hash_tree_ok=True` em `system/host/updater/hddfw`). Isso prova que a geometria e a árvore multinível estão corretas contra o formato real.
+
+`--selftest` passou a construir um XVD **dinâmico** com BAT real (um bloco alocado, um buraco) e CIK/ODK próprios, e lê de volta a cadeia inteira: árvore de hash, desembrulho da CIK, **tradução BAT lógico→físico**, buraco lendo zeros, e sniff de contêiner (NTFS) através da BAT — `all_ok=true`. Numa ODK sintética fornecida (`sinteticos/2.odk`, slot 2), o pipeline roda até o fim e reporta honestamente `container=unrecognized`/`key_appears_genuine=false`: distingue chave genuína de chave errada, sem afirmar o que não pode provar.
+
+Dependência mínima inalterada: falta só a **ODK retail do slot 0** (global, não por console) para o dashboard, e a **RedOdk** genuína (slot 2) para os 4 firmwares. Tudo o mais da cadeia dinâmica está implementado e validado; nada retail foi decifrado e nenhuma chave foi extraída, derivada ou necessária para a validação.
+
 ## 2026-12-16 — Provedor de disco do extrator
 
 O extrator externo agora separa a abertura do disco da leitura de partições e NTFS por `ISystemOsDiskProvider`. O único provedor compilado, `libxboxone-plaintext`, atende XVD SystemOS fixo ou dinâmico legível. Ele mantém o original aberto para leitura, valida a imagem de trabalho e entrega um fluxo lógico durante a chamada. A interface é interna ao projeto. Não há compatibilidade binária demonstrada com o console.

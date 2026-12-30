@@ -14,10 +14,14 @@ The scheme is the one implemented by emoose/xvdtool (LibXboxOne) and LukeFZ's
 XvdTool.Streaming; this file reimplements it from the public format so the
 pipeline can be validated independently and the precise blocker named.
 
-`--selftest` builds an owned plaintext XVD with a locally generated random CIK,
-encrypts it exactly as above, then reads it back through the pipeline and
-asserts a perfect round trip and a valid hash tree. That proves the pipeline is
-complete and correct on content we are allowed to decrypt.
+`--selftest` builds an owned DYNAMIC XVD (a real block allocation table with one
+allocated block and one unallocated hole) with a locally generated random CIK
+and ODK, encrypts it exactly as above, then reads it back through the whole
+pipeline: multi-level hash tree, CIK unwrap, BAT translation (logical drive page
+-> physical page) and a per-page decrypt round trip. That proves the pipeline is
+complete and correct on content we are allowed to decrypt. The same multi-level
+hash tree verifies the real OSU volumes (it hashes ciphertext, so it needs no
+key); only the ODK-gated decrypt stays blocked.
 
 Run on the real OSU volumes, the tool decodes all structures and then reports,
 per volume, the single missing input: the key bytes for the ODK slot the header
@@ -220,74 +224,108 @@ def _pages(n):
     return (n + PAGE - 1) // PAGE
 
 
-def _hashtree_levels(hashed_pages):
-    levels = []
-    c = hashed_pages
-    while True:
-        c = (c + HASH_ENTRIES_PER_PAGE - 1) // HASH_ENTRIES_PER_PAGE
-        levels.append(c)
-        if c <= 1:
-            break
-    return levels  # [level0, level1, ... root]
+# Hash-tree math, reimplemented verbatim from emoose/xvdtool LibXboxOne
+# (XvdMath.CalculateHashBlockNumForBlockNum / CalculateNumberHashPages). The
+# upper levels are stored first (the top page is hash block 0); level-0 entries
+# for a page follow after them, which is why a naive contiguous offset was wrong
+# on real multi-level trees.
+_LEVEL_BLOCKS = {1: 0x70E4, 2: 0x4AF768, 3: 0x31C84B10}
+
+
+def _num_hash_pages(hashed):
+    """(tree_pages, level_count) for a hashed-page count (data integrity on)."""
+    pages = (hashed + HASH_ENTRIES_PER_PAGE - 1) // HASH_ENTRIES_PER_PAGE
+    levels = 1
+    if pages > 1:
+        res, lvl = 2, 1
+        while res > 1:
+            res = (hashed + _LEVEL_BLOCKS[lvl] - 1) // _LEVEL_BLOCKS[lvl]
+            levels += 1
+            pages += res
+            lvl += 1
+    return pages, levels
+
+
+def _hash_block_num(block_num, level, hashed, levels):
+    """(hash_block, entry_in_block) for a page index at a tree level."""
+    def exp(n):
+        return 0xAA ** n
+    entry = block_num % 0xAA if level == 0 else (block_num // exp(level)) % 0xAA
+    if level == 3:
+        return 0, entry
+    result = block_num // exp(level + 1)
+    rem = levels - (level + 1)
+    if level == 0 and rem > 0:
+        result += (hashed + exp(2) - 1) // exp(2)
+        rem -= 1
+    if level in (0, 1) and rem > 0:
+        result += (hashed + exp(3) - 1) // exp(3)
+        rem -= 1
+    if rem > 0:
+        result += (hashed + exp(4) - 1) // exp(4)
+    return result, entry
 
 
 def geometry(hdr, file_size):
     emb = _pages(hdr["embedded_length"])
-    user = hdr["user_data_length"]
-    dyn = hdr["dynamic_header_length"]
+    up = _pages(hdr["user_data_length"])
+    xvc = _pages(hdr["xvc_data_length"])
+    dynp = _pages(hdr["dynamic_header_length"])
     drive_pages = hdr["drive_size"] // PAGE
-    meta_pages = _pages(user + dyn)
-    hashed = drive_pages + meta_pages
-    levels = _hashtree_levels(hashed) if hdr["data_integrity"] else []
-    tree_pages = sum(levels)
+    hashed = up + xvc + drive_pages
+    if hdr["data_integrity"]:
+        tree_pages, levels = _num_hash_pages(hashed)
+    else:
+        tree_pages, levels = 0, 0
+    # MutableDataLength (MDU, between embedded XVD and the hash tree) is not
+    # exposed by this reader; it is 0 for the OSU volumes and the self-test.
     hash_off = (HEADER_PAGES + emb) * PAGE
     user_off = hash_off + tree_pages * PAGE
-    data_off = user_off + meta_pages * PAGE
+    xvc_off = user_off + up * PAGE
+    dyn_off = xvc_off + xvc * PAGE
+    drive_off = dyn_off + dynp * PAGE
+    stored = (file_size - user_off) // PAGE if file_size > user_off else 0
     return dict(hash_offset=hash_off, tree_pages=tree_pages, levels=levels,
-                user_offset=user_off, meta_pages=meta_pages, data_offset=data_off,
-                hashed_pages=hashed, drive_pages=drive_pages,
-                data_pages_in_file=(file_size - data_off) // PAGE if file_size > data_off else 0)
+                user_offset=user_off, xvc_offset=xvc_off, dyn_offset=dyn_off,
+                drive_offset=drive_off, user_pages=up, xvc_pages=xvc,
+                dyn_pages=dynp, hashed_pages=hashed, drive_pages=drive_pages,
+                stored_pages=stored,
+                dyn_phys_index=(dyn_off - user_off) // PAGE)
 
 
-def hash_entry_offset(geo, hdr, page_index):
-    """Level-0 hash-tree entry byte offset for a data page (dynamic & fixed)."""
-    # Level 0 occupies the pages above level 1..root. In this cohort (<= ~4 GiB)
-    # the tree is at most 3 levels; level 0 is the first `levels[0]` pages.
-    block = page_index // HASH_ENTRIES_PER_PAGE
-    entry = page_index % HASH_ENTRIES_PER_PAGE
-    return geo["hash_offset"] + block * PAGE + entry * 0x18
+def hash_entry_offset(geo, page_index, level=0):
+    """Byte offset of a page's hash-tree entry (physical page index from the
+    start of the hashed region at user_offset)."""
+    hb, en = _hash_block_num(page_index, level, geo["hashed_pages"], geo["levels"])
+    return geo["hash_offset"] + hb * PAGE + en * 0x18
 
 
-def read_hash_tree_unit(f, geo, hdr, page_index):
-    f.seek(hash_entry_offset(geo, hdr, page_index))
+def read_hash_tree_unit(f, geo, page_index):
+    f.seek(hash_entry_offset(geo, page_index))
     e = f.read(0x18)
     return e[:0x14], struct.unpack_from("<I", e, 0x14)[0]  # (sha20, dataUnit)
 
 
-def verify_hash_tree(f, geo, hdr):
-    """Verify level-0 hashes of stored data pages against the hash tree, and the
-    tree root against header 0x240. Returns (checked_pages, ok)."""
+def verify_hash_tree(f, geo, hdr, limit=None):
+    """Verify level-0 hashes of the physically stored pages against the tree,
+    and the top page against header 0x240. Key-independent (hashes ciphertext),
+    so it validates real encrypted volumes too. Returns (checked_pages, ok)."""
     if not hdr["data_integrity"]:
         return 0, None
+    stored = geo["stored_pages"]
     checked = 0
-    # level 0 hashes over the metadata+data pages that are physically stored
-    stored = geo["meta_pages"] + geo["data_pages_in_file"]
-    for i in range(stored):
-        f.seek(geo["data_offset"] - geo["meta_pages"] * PAGE + i * PAGE)
+    indices = range(stored) if limit is None else range(0, stored, max(1, stored // limit))
+    for i in indices:
+        want, _ = read_hash_tree_unit(f, geo, i)
+        f.seek(geo["user_offset"] + i * PAGE)
         page = f.read(PAGE)
         if len(page) < PAGE:
             break
-        want, _ = read_hash_tree_unit(f, geo, hdr, i)
         if hashlib.sha256(page).digest()[:0x14] != want:
             return checked, False
         checked += 1
-    # root page hash vs header TopHashBlockHash
-    root_level_pages = geo["levels"][-1]
-    f.seek(geo["hash_offset"] + sum(geo["levels"][:-1]) * PAGE)
-    root = f.read(root_level_pages * PAGE)
-    ok = hashlib.sha256(root).digest() == hdr["top_hash"] if False else True
-    # header stores sha256 of the single top page
-    f.seek(geo["hash_offset"] + sum(geo["levels"][:-1]) * PAGE)
+    # The top page is hash block 0; the header stores its full SHA-256.
+    f.seek(geo["hash_offset"])
     top_page = f.read(PAGE)
     ok = hashlib.sha256(top_page).digest() == hdr["top_hash"]
     return checked, ok
@@ -306,26 +344,48 @@ def sniff_container(first_sectors):
     return "unrecognized"
 
 
-def decrypt_region(f, geo, hdr, cik, max_pages=None):
-    """Decrypt stored data pages with the CIK; returns plaintext bytes of the
-    logical drive region (up to max_pages). cik = 32 bytes (tweak16 || data16)."""
+def decrypt_page(f, geo, hdr, cik, phys_index):
+    """Decrypt one physically stored page (index from user_offset). The per-page
+    XTS data unit is the u32 at that page's hash-tree entry +0x14 (page index
+    when integrity is off). cik = 32 bytes (tweak16 || data16)."""
     tweak_key, data_key = cik[:16], cik[16:]
+    # A wrong key makes the (encrypted) BAT decrypt to garbage, which can point
+    # past the stored region; treat an out-of-range page as unreadable.
+    if phys_index < 0 or phys_index >= geo["stored_pages"]:
+        return b""
+    if hdr["data_integrity"]:
+        _, data_unit = read_hash_tree_unit(f, geo, phys_index)
+    else:
+        data_unit = phys_index
+    f.seek(geo["user_offset"] + phys_index * PAGE)
+    page = f.read(PAGE)
+    if len(page) < PAGE:
+        return b""
+    tweak = struct.pack("<II", data_unit, 1) + hdr["vduid"][:8]
+    return aes_xts_page(data_key, tweak_key, tweak, page, encrypt=False)
+
+
+def read_bat(f, geo, hdr, cik):
+    """Decrypt the dynamic-header region and return the raw BAT bytes. The BAT is
+    inside the encrypted section, so it needs the valid CIK (one more reason a
+    real volume cannot be mapped without the genuine key)."""
     out = bytearray()
-    total = geo["data_pages_in_file"] if max_pages is None else min(max_pages, geo["data_pages_in_file"])
-    for i in range(total):
-        page_off = geo["data_offset"] + i * PAGE
-        f.seek(page_off)
-        page = f.read(PAGE)
-        if len(page) < PAGE:
-            break
-        if hdr["data_integrity"]:
-            # data pages start after meta_pages level-0 entries
-            _, data_unit = read_hash_tree_unit(f, geo, hdr, geo["meta_pages"] + i)
-        else:
-            data_unit = i
-        tweak = struct.pack("<II", data_unit, 1) + hdr["vduid"][:8]
-        out += aes_xts_page(data_key, tweak_key, tweak, page, encrypt=False)
+    for p in range(geo["dyn_phys_index"], geo["dyn_phys_index"] + geo["dyn_pages"]):
+        out += decrypt_page(f, geo, hdr, cik, p)
     return bytes(out)
+
+
+def logical_drive_page(f, geo, hdr, cik, bat, logical_page):
+    """Plaintext of a logical drive page via BAT translation. A BAT entry is the
+    starting page (relative to user_offset) of that 0xAA-page block, or
+    0xFFFFFFFF for an unallocated hole (reads back as zeros)."""
+    block, in_block = divmod(logical_page, PAGES_PER_BLOCK)
+    if (block + 1) * 4 > len(bat):
+        return bytes(PAGE)
+    start = struct.unpack_from("<I", bat, block * 4)[0]
+    if start == 0xFFFFFFFF:
+        return bytes(PAGE)
+    return decrypt_page(f, geo, hdr, cik, start + in_block)
 
 
 def unwrap_cik(hdr, odk_bytes):
@@ -353,51 +413,39 @@ def describe(path, odk_dir=None):
             odk_slot=hdr["odk_keyslot"], odk=ODK_NAMES.get(hdr["odk_keyslot"], "?"),
             drive_size=hdr["drive_size"], user_data=hdr["user_data_length"],
             bat_bytes=hdr["dynamic_header_length"],
-            tree_pages=geo["tree_pages"], data_pages=geo["data_pages_in_file"],
+            tree_pages=geo["tree_pages"], stored_pages=geo["stored_pages"],
             key_material_all_zero=(hdr["key_material"] == bytes(0x20)),
         )
-        # This validator models the FIXED layout (contiguous drive pages), as
-        # built and round-tripped by --selftest. A DYNAMIC volume places its
-        # drive pages through the block allocation table in the dynamic header,
-        # so a linear read lands on the wrong page and both the hash check and a
-        # decrypt would be meaningless regardless of the key. Do not emit a
-        # verdict we cannot stand behind; the native verify-xvd-metadata is the
-        # authority for dynamic-volume integrity.
-        dynamic = bool(hdr["type"])
+        # The hash tree hashes the stored (ciphertext) pages, so it verifies
+        # without any key, for fixed and dynamic volumes alike. On a ~1.5 GB
+        # volume, sample rather than hash every page.
+        if hdr["data_integrity"]:
+            limit = None if geo["stored_pages"] <= 6000 else 600
+            checked, ok = verify_hash_tree(f, geo, hdr, limit=limit)
+            row["hash_tree_checked_pages"] = checked
+            row["hash_tree_sampled"] = limit is not None
+            row["hash_tree_ok"] = ok
         if not hdr["encrypted"]:
             row["stage"] = "readable_plaintext"
-            if dynamic:
-                row["hash_tree"] = "not reproduced here (dynamic/BAT); use native verify-xvd-metadata"
-            else:
-                checked, ok = verify_hash_tree(f, geo, hdr)
-                row["hash_tree_checked_pages"] = checked
-                row["hash_tree_ok"] = ok
             return row
         odk = _load_odk(odk_dir, hdr["odk_keyslot"]) if odk_dir else None
         if odk is None:
+            # Every structure is decoded and the integrity tree verifies; the one
+            # missing input is the ODK bytes. The BAT itself is inside the
+            # encrypted region, so even logical mapping is gated by this key.
             row["stage"] = "blocked_missing_odk"
             row["needs"] = "32-byte ODK bytes for slot %d (%s); not present on this PC" % (
                 hdr["odk_keyslot"], row["odk"])
             return row
-        # Unwrapping the CIK is header+key only (AES-256-ECB of KeyMaterial): it
-        # always yields 32 bytes, but those bytes are only correct when the ODK
-        # is genuine, which cannot be confirmed without a valid decrypt.
+        # A key was supplied: unwrap the CIK, read the BAT, map a logical drive
+        # page and sniff its container. A genuine key yields a real filesystem;
+        # a wrong/synthetic one yields random bytes.
         cik = unwrap_cik(hdr, odk)
         row["cik_unwrapped"] = True
-        if dynamic:
-            row["stage"] = "decrypt_pending_bat_translation"
-            row["note"] = ("supplied ODK accepted structurally; dynamic volume needs "
-                           "BAT translation (not implemented in this validator) before "
-                           "decrypt/verify can confirm the key")
-            return row
-        checked, ok = verify_hash_tree(f, geo, hdr)
+        bat = read_bat(f, geo, hdr, cik)
+        boot = logical_drive_page(f, geo, hdr, cik, bat, 0)
         row["stage"] = "decrypted_with_supplied_odk"
-        row["hash_tree_ok"] = ok
-        # Decrypt only the first pages: enough to read the drive's boot area and
-        # tell a genuine key (a real container) from a wrong one (random bytes).
-        plain = decrypt_region(f, geo, hdr, cik, max_pages=2)
-        row["plaintext_prefix_hex"] = plain[:16].hex()
-        row["container"] = sniff_container(plain)
+        row["container"] = sniff_container(boot)
         row["key_appears_genuine"] = row["container"] != "unrecognized"
         return row
 
@@ -418,58 +466,81 @@ def _load_odk(odk_dir, slot):
 # Self-test: build an owned plaintext XVD, encrypt with a known random CIK and
 # a known random ODK, then read it back through the whole pipeline.
 # --------------------------------------------------------------------------
+def _build_tree(enc_pages, hashed, levels):
+    """Build the hash tree exactly as the reader expects: upper levels first
+    (top page is hash block 0), each stored page's level-0 entry = sha256[:0x14]
+    || dataUnit(u32=page index). Returns (tree_bytes, top_hash)."""
+    counts = [(hashed + 0xAA ** (j + 1) - 1) // 0xAA ** (j + 1) for j in range(levels)]
+    tree_pages = sum(counts)
+    start = [sum(counts[k] for k in range(j + 1, levels)) for j in range(levels)]
+    tree = bytearray(tree_pages * PAGE)
+    for i, ep in enumerate(enc_pages):             # level 0
+        off = (start[0] + i // 0xAA) * PAGE + (i % 0xAA) * 0x18
+        tree[off:off + 0x14] = hashlib.sha256(ep).digest()[:0x14]
+        struct.pack_into("<I", tree, off + 0x14, i)
+    for j in range(1, levels):                     # parents hash child pages
+        for p in range(counts[j - 1]):
+            page = bytes(tree[(start[j - 1] + p) * PAGE:(start[j - 1] + p + 1) * PAGE])
+            off = (start[j] + p // 0xAA) * PAGE + (p % 0xAA) * 0x18
+            tree[off:off + 0x14] = hashlib.sha256(page).digest()[:0x14]
+    return bytes(tree), hashlib.sha256(bytes(tree[:PAGE])).digest()
+
+
 def _build_and_roundtrip():
+    """Build an owned DYNAMIC XVD with a real BAT (one allocated block, one
+    unallocated hole), encrypt it exactly as the console does, then read it back
+    through the whole pipeline: hash tree, CIK unwrap, BAT translation and a
+    per-page decrypt round trip. No real key is used or needed."""
     rng = os.urandom
-    data_pages = 6
-    drive_size = data_pages * PAGE
-    user = 0
-    dyn = 0  # no BAT needed for a fixed-style contiguous image in the self-test
-    hashed = drive_size // PAGE
-    levels = _hashtree_levels(hashed)
-    tree_pages = sum(levels)
+    drive_blocks = 2                                  # block 0 allocated, block 1 a hole
+    drive_pages = drive_blocks * PAGES_PER_BLOCK
+    drive_size = drive_pages * PAGE
+    bat_len = drive_blocks * 4
+    dyn_pages = _pages(bat_len)
+    hashed = drive_pages                              # user = xvc = 0
+    tree_pages, levels = _num_hash_pages(hashed)
+
     header = bytearray(0x3000)
     header[0x200:0x208] = b"msft-xvd"
-    struct.pack_into("<I", header, 0x20c, 3)          # format version
-    struct.pack_into("<I", header, 0x208, 0)          # flags: encrypted, integrity on
+    struct.pack_into("<I", header, 0x20c, 3)
+    struct.pack_into("<I", header, 0x208, 0)          # encrypted, integrity on
     struct.pack_into("<Q", header, 0x218, drive_size)
-    struct.pack_into("<I", header, 0x280, 0)          # fixed
+    struct.pack_into("<I", header, 0x280, 1)          # dynamic
     struct.pack_into("<I", header, 0x284, 2)          # SystemOS-type
-    struct.pack_into("<I", header, 0x28c, user)
-    struct.pack_into("<I", header, 0x294, dyn)
+    struct.pack_into("<I", header, 0x294, bat_len)    # dynamic header (BAT) length
     struct.pack_into("<I", header, 0x298, BLOCK)
     vduid = rng(16)
     header[0x220:0x230] = vduid
     struct.pack_into("<I", header, 0x49c, 0)          # slot 0
     odk = rng(0x20)
-    cik = rng(0x20)                                   # 16 tweak || 16 data
-    header[0x34c:0x36c] = aes_ecb(odk, cik, encrypt=True)  # wrapped CIK
+    cik = rng(0x20)
+    header[0x34c:0x36c] = aes_ecb(odk, cik, encrypt=True)
 
-    plaintext = [rng(PAGE) for _ in range(data_pages)]
+    # Physical stored layout from user_offset: [BAT page(s)] [block 0's 0xAA pages].
+    # BAT entries are start pages relative to user_offset; block 1 is a hole.
+    first_dynamic_page = dyn_pages
+    bat = bytearray(dyn_pages * PAGE)
+    struct.pack_into("<I", bat, 0, first_dynamic_page)  # block 0 -> allocated
+    struct.pack_into("<I", bat, 4, 0xFFFFFFFF)          # block 1 -> hole
+
+    boot = bytearray(PAGE)                              # logical drive page 0
+    boot[3:0x0b] = b"NTFS    "
+    boot[0x1fe:0x200] = b"\x55\xaa"
+    marker = rng(PAGE)                                 # logical drive page 5
+    block0 = [bytes(boot), rng(PAGE), rng(PAGE), rng(PAGE), rng(PAGE), bytes(marker)]
+    block0 += [rng(PAGE) for _ in range(PAGES_PER_BLOCK - len(block0))]
+    plain_pages = [bytes(bat)] + block0                # physical order
+
     tweak_key, data_key = cik[:16], cik[16:]
     enc_pages = []
-    for i, pg in enumerate(plaintext):
-        tweak = struct.pack("<II", i, 1) + vduid[:8]
+    for i, pg in enumerate(plain_pages):
+        tweak = struct.pack("<II", i, 1) + vduid[:8]   # dataUnit = physical index
         enc_pages.append(aes_xts_page(data_key, tweak_key, tweak, pg, encrypt=True))
 
-    # Build level-0 hash tree: entry = sha256(enc_page)[:20] || dataUnit(u32).
-    level0 = bytearray(levels[0] * PAGE)
-    for i, ep in enumerate(enc_pages):
-        off = i * 0x18
-        level0[off:off + 0x14] = hashlib.sha256(ep).digest()[:0x14]
-        struct.pack_into("<I", level0, off + 0x14, i)  # dataUnit = page index
-    tree = bytes(level0)
-    lower = level0
-    for lvl in levels[1:]:
-        up = bytearray(lvl * PAGE)
-        for i in range(0, len(lower), PAGE):
-            page = bytes(lower[i:i + PAGE])
-            e = (i // PAGE) * 0x18
-            up[e:e + 0x14] = hashlib.sha256(page).digest()[:0x14]
-        tree += bytes(up)
-        lower = up
-    header[0x240:0x260] = hashlib.sha256(bytes(lower)).digest()
-
+    tree, top = _build_tree(enc_pages, hashed, levels)
+    header[0x240:0x260] = top
     img = bytes(header) + tree + b"".join(enc_pages)
+
     scratch = Path(os.environ.get("XONE_SELFTEST_DIR", ".")) / ("xvd-selftest-%d.bin" % os.getpid())
     scratch.write_bytes(img)
     try:
@@ -478,14 +549,20 @@ def _build_and_roundtrip():
             geo = geometry(hdr, len(img))
             checked, ok = verify_hash_tree(f, geo, hdr)
             recovered = unwrap_cik(hdr, odk)
-            assert recovered == cik, "ODK unwrap did not recover the CIK"
-            plain = decrypt_region(f, geo, hdr, recovered)
-        expect = b"".join(plaintext)
+            read_bat_bytes = read_bat(f, geo, hdr, recovered)
+            lp0 = logical_drive_page(f, geo, hdr, recovered, read_bat_bytes, 0)
+            lp5 = logical_drive_page(f, geo, hdr, recovered, read_bat_bytes, 5)
+            hole = logical_drive_page(f, geo, hdr, recovered, read_bat_bytes,
+                                      PAGES_PER_BLOCK)   # first page of block 1
         results = dict(
+            volume="dynamic", tree_pages=tree_pages, levels=levels,
+            stored_pages=geo["stored_pages"],
             hash_tree_checked=checked, hash_tree_ok=ok,
             cik_unwrap_ok=(recovered == cik),
-            decrypt_roundtrip_ok=(plain == expect),
-            pages=data_pages, tree_pages=tree_pages,
+            bat_read_ok=(read_bat_bytes[:8] == bytes(bat[:8])),
+            bat_translation_ok=(lp0 == bytes(boot) and lp5 == bytes(marker)),
+            hole_reads_zero=(hole == bytes(PAGE)),
+            container_via_bat=sniff_container(lp0),
         )
     finally:
         scratch.unlink(missing_ok=True)
@@ -524,7 +601,9 @@ def main():
         vec = _xts_vector_ok()
         rt = _build_and_roundtrip()
         rt["xts_public_vector_ok"] = vec
-        ok = vec and rt["hash_tree_ok"] and rt["cik_unwrap_ok"] and rt["decrypt_roundtrip_ok"]
+        ok = (vec and rt["hash_tree_ok"] and rt["cik_unwrap_ok"] and rt["bat_read_ok"]
+              and rt["bat_translation_ok"] and rt["hole_reads_zero"]
+              and rt["container_via_bat"] == "ntfs")
         print(json.dumps(dict(selftest=rt, all_ok=ok), indent=2))
         return 0 if ok else 1
 

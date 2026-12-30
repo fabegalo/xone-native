@@ -50,13 +50,22 @@ void print_report(const xboxone::inspection::Report& report, bool json) {
         if (report.kind == Kind::xvd) {
             const auto& x = report.xvd;
             std::cout << ",\"format_version\":" << x.format_version
+                      << ",\"xvd_type\":" << x.xvd_type
                       << ",\"volume_flags\":" << x.volume_flags
                       << ",\"content_type\":" << x.content_type
                       << ",\"block_size\":" << x.block_size
+                      << ",\"embedded_xvd_length\":" << x.embedded_xvd_length
+                      << ",\"user_data_length\":" << x.user_data_length
+                      << ",\"xvc_data_length\":" << x.xvc_data_length
+                      << ",\"dynamic_header_length\":" << x.dynamic_header_length
+                      << ",\"odk_keyslot\":" << x.odk_keyslot
                       << ",\"declared_drive_size\":" << x.declared_drive_size
                       << ",\"required_system_version\":" << x.required_system_version
                       << ",\"package_version_raw\":" << x.package_version_raw
                       << ",\"created_filetime_raw\":" << x.created_filetime_raw
+                      << ",\"sequence_number\":" << x.sequence_number
+                      << ",\"sandbox_id\":\"" << escape_json(x.sandbox_id) << '"'
+                      << ",\"encryption_disabled_by_header\":" << ((x.volume_flags & 2) ? "true" : "false")
                       << ",\"signature_verified\":false,\"decrypted\":false";
         } else {
             std::cout << ',';
@@ -70,11 +79,21 @@ void print_report(const xboxone::inspection::Report& report, bool json) {
         const auto& x = report.xvd;
         std::cout << "XVD header recognized (not authenticated/decrypted)\n"
                   << "Format version: " << x.format_version << "\n"
+                  << "Type: " << (x.xvd_type ? "dynamic" : "fixed") << "\n"
                   << "Content type: " << x.content_type << "\n"
                   << "Block size: " << x.block_size << "\n"
                   << "Declared drive size: " << x.declared_drive_size << "\n"
+                  << "User data length: " << x.user_data_length << "\n"
+                  << "XVC data length: " << x.xvc_data_length << "\n"
+                  << "Dynamic header length: " << x.dynamic_header_length << "\n"
+                  << "ODK keyslot: " << x.odk_keyslot
+                  << (x.odk_keyslot == 0 ? " (StandardOdk/retail, global)"
+                                         : x.odk_keyslot == 2 ? " (RedOdk/dev)"
+                                         : x.odk_keyslot == 1 ? " (GreenOdk/dev)" : "") << "\n"
+                  << "Sandbox id: " << (x.sandbox_id.empty() ? "(none)" : x.sandbox_id) << "\n"
                   << "Required system version (raw): " << x.required_system_version << "\n";
-        std::cout << "Volume flags (raw): " << x.volume_flags << "\n"
+        std::cout << "Volume flags (raw): " << x.volume_flags
+                  << (x.volume_flags & 2 ? " [encryption disabled]" : " [encrypted]") << "\n"
                   << "Package version (raw): " << x.package_version_raw << "\n"
                   << "Created FILETIME (raw): " << x.created_filetime_raw << "\n";
     } else {

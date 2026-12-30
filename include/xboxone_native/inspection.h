@@ -72,12 +72,23 @@ void write_pe_json_fields(std::ostream& out, const PeInfo& pe);
 struct XvdInfo {
     std::uint32_t volume_flags = 0;
     std::uint32_t format_version = 0;
+    std::uint32_t xvd_type = 0;            // 0 fixed, 1 dynamic (header 0x280).
     std::uint32_t content_type = 0;
     std::uint32_t block_size = 0;
+    std::uint32_t embedded_xvd_length = 0; // header 0x288.
+    std::uint32_t user_data_length = 0;    // header 0x28c (persistent local storage).
+    std::uint32_t xvc_data_length = 0;     // header 0x290 (0 for non-XVC system volumes).
+    std::uint32_t dynamic_header_length = 0; // header 0x294 (BAT bytes).
+    // Index of the Offline Distribution Key that wraps the 32-byte CIK at 0x34c.
+    // 0 StandardOdk (retail, global), 1 GreenOdk, 2 RedOdk (both dev). This is a
+    // global key index, not a per-console identity; the key bytes are not here.
+    std::uint32_t odk_keyslot = 0;         // header 0x49c.
     std::uint64_t declared_drive_size = 0;
     std::uint64_t required_system_version = 0;
     std::uint64_t package_version_raw = 0;
     std::uint64_t created_filetime_raw = 0;
+    std::uint64_t sequence_number = 0;     // header 0x48c.
+    std::string sandbox_id;                // header 0x38c, NUL-padded ASCII.
 };
 
 struct Report {

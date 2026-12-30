@@ -73,8 +73,17 @@ std::vector<std::uint8_t> xvd() {
     put32(b, 0x208, 9);        // read-only, legacy sector size; encryption not disabled
     put64(b, 0x210, 123456789); // synthetic FILETIME
     put64(b, 0x218, 0x40000);  // declared drive size
+    put32(b, 0x280, 1);        // dynamic type
     put32(b, 0x284, 1);        // content type
+    put32(b, 0x288, 0);        // embedded xvd length
+    put32(b, 0x28c, 0x1000);   // user data length
+    put32(b, 0x290, 0);        // xvc data length (non-XVC)
+    put32(b, 0x294, 0x200);    // dynamic header (BAT) length
     put32(b, 0x298, 0xaa000);  // block size
+    const char sandbox[] = "RETAIL";
+    for (std::size_t i = 0; i < 6; ++i) b[0x38c + i] = static_cast<std::uint8_t>(sandbox[i]);
+    put64(b, 0x48c, 0x2a);     // sequence number
+    put32(b, 0x49c, 0);        // ODK keyslot 0 (StandardOdk / retail, global)
     put64(b, 0x494, 10586);    // raw required system version
     put64(b, 0x3bc, 0x800a000065f425afULL); // synthetic opaque package version
     return b;
@@ -145,6 +154,10 @@ int main() {
     check(report.xvd.required_system_version == 10586, "XVD required version field");
     check(report.xvd.volume_flags == 9 && report.xvd.created_filetime_raw == 123456789 &&
           report.xvd.package_version_raw == 0x800a000065f425afULL, "XVD provenance metadata");
+    check(report.xvd.xvd_type == 1 && report.xvd.odk_keyslot == 0 &&
+          report.xvd.user_data_length == 0x1000 && report.xvd.xvc_data_length == 0 &&
+          report.xvd.dynamic_header_length == 0x200 && report.xvd.sequence_number == 0x2a &&
+          report.xvd.sandbox_id == "RETAIL", "XVD layout, keyslot and sandbox fields");
     check(xboxone::inspection::inspect_xvd_prefix(x, 0x100000000ULL, report, err) &&
           report.file_size == 0x100000000ULL, "in-memory prefix preserves caller-declared 64-bit size");
     {
@@ -153,6 +166,7 @@ int main() {
         std::copy_n(x.begin(), 0x300, volume.begin());
         put32(volume, 0x280, 1);
         put64(volume, 0x218, 4096);
+        put32(volume, 0x28c, 0); // this fixture uses no persistent-local-storage region
         put32(volume, 0x294, 4);
         const std::uint8_t leaf[] = {0xad, 0x7f, 0xac, 0xb2, 0x58, 0x6f, 0xc6, 0xe9, 0x66, 0xc0, 0x04, 0xd7, 0xd1, 0xd1, 0x6b, 0x02, 0x4f, 0x58, 0x05, 0xff};
         const std::uint8_t root[] = {0x7b, 0xee, 0x8b, 0xce, 0xb7, 0x8e, 0xc7, 0x81, 0xfe, 0x88, 0x68, 0x63, 0xc9, 0x65, 0xc6, 0x36, 0x2d, 0x45, 0x0c, 0xe5, 0x1a, 0x12, 0x96, 0xdf, 0xcb, 0x7e, 0x69, 0x63, 0xb8, 0x6b, 0x26, 0x03};

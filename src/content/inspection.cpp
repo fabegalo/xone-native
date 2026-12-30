@@ -549,10 +549,22 @@ bool inspect_xvd_prefix(std::span<const std::uint8_t> prefix, std::uint64_t decl
     report.xvd.format_version = u32(header + 0x0c);
     report.xvd.created_filetime_raw = u64(header + 0x10);
     report.xvd.declared_drive_size = u64(header + 0x18);
+    report.xvd.xvd_type = u32(header + 0x80);
     report.xvd.content_type = u32(header + 0x84);
+    report.xvd.embedded_xvd_length = u32(header + 0x88);
+    report.xvd.user_data_length = u32(header + 0x8c);
+    report.xvd.xvc_data_length = u32(header + 0x90);
+    report.xvd.dynamic_header_length = u32(header + 0x94);
     report.xvd.block_size = u32(header + 0x98);
     report.xvd.package_version_raw = u64(header + 0x1bc);
     report.xvd.required_system_version = u64(header + 0x294);
+    report.xvd.sequence_number = u64(header + 0x28c);
+    report.xvd.odk_keyslot = u32(header + 0x29c);
+    // SandboxId is a 16-byte NUL-padded ASCII field at header 0x18c.
+    const auto* sandbox = header + 0x18c;
+    std::size_t sandbox_len = 0;
+    while (sandbox_len < 16 && sandbox[sandbox_len] >= 0x20 && sandbox[sandbox_len] <= 0x7e) ++sandbox_len;
+    report.xvd.sandbox_id.assign(reinterpret_cast<const char*>(sandbox), sandbox_len);
     return true;
 }
 

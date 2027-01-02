@@ -17,19 +17,21 @@ A inicialização do SystemOS original e a jogabilidade de títulos comerciais s
 
 ## Compilar a partir do código-fonte
 
-No Windows x64, use PowerShell 7, CMake 3.21+, Ninja e as ferramentas C++ do Visual Studio com o SDK do Windows. O script baixa e verifica o LLVM 23.1.7 na máquina de compilação. O launcher distribuído dispensa o compilador.
+A compilação usa Python 3.12+ para baixar e verificar o CMake e o CTest 4.5.2 da Kitware em `.local/toolchains`. Para compilar offline, coloque ali o arquivo oficial do CMake para sua plataforma. O launcher distribuído dispensa essas ferramentas de compilação.
+
+No Windows x64, use PowerShell 7, Ninja e as ferramentas C++ do Visual Studio com o SDK do Windows. O script baixa e verifica o LLVM 23.1.7.
 
 ```powershell
 ./tools/build-windows.ps1
-ctest --test-dir build-clang --output-on-failure
+python tools/bootstrap_cmake.py ctest --test-dir build-clang --output-on-failure
 ```
 
 No Linux e no macOS, compile o inspetor somente leitura com um compilador C++20.
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
+python3 tools/bootstrap_cmake.py cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+python3 tools/bootstrap_cmake.py cmake --build build --config Release
+python3 tools/bootstrap_cmake.py ctest --test-dir build -C Release --output-on-failure
 ```
 
 Analise somente arquivos que você possui legalmente e está autorizado a examinar:

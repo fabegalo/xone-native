@@ -52,6 +52,8 @@ if(XBOXONE_NATIVE_BUILD_TESTS)
     add_test(NAME cli_help COMMAND xone-native --help)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME private_cmake_integrity
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_bootstrap_cmake.py")
         add_test(NAME update_zip_and_cli_regressions
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/update_zip_tests.py"
                     $<TARGET_FILE:xone-native>)

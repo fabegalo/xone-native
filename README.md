@@ -17,19 +17,21 @@ The original SystemOS boot and full commercial gameplay are still under investig
 
 ## Build from source
 
-On Windows x64, use PowerShell 7, CMake 3.21+, Ninja and the Visual Studio C++ build tools with the Windows SDK. The script downloads and verifies LLVM 23.1.7 for the build machine. The packaged launcher needs no compiler.
+Source builds use Python 3.12+ to fetch and verify Kitware CMake and CTest 4.5.2 in `.local/toolchains`. For offline use, place the official archive for the build host there first. The packaged launcher needs none of these build tools.
+
+On Windows x64, use PowerShell 7, Ninja and the Visual Studio C++ build tools with the Windows SDK. The script downloads and verifies LLVM 23.1.7.
 
 ```powershell
 ./tools/build-windows.ps1
-ctest --test-dir build-clang --output-on-failure
+python tools/bootstrap_cmake.py ctest --test-dir build-clang --output-on-failure
 ```
 
 On Linux and macOS, build the read-only inspector with a C++20 compiler.
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
+python3 tools/bootstrap_cmake.py cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+python3 tools/bootstrap_cmake.py cmake --build build --config Release
+python3 tools/bootstrap_cmake.py ctest --test-dir build -C Release --output-on-failure
 ```
 
 Run it on files that you lawfully possess and are authorized to analyze:

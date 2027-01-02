@@ -28,8 +28,8 @@ jobs:
       - name: Build portable targets
         if: runner.os != 'Windows'
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --config Release --parallel 2
+          python3 tools/bootstrap_cmake.py cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          python3 tools/bootstrap_cmake.py cmake --build build --config Release --parallel 2
       - name: Install title CRT host runtime
         if: runner.os == 'Windows'
         # ERA binds title MSVCR110/MSVCP110 imports to the host VC++ 2012 runtime in System32 (src/era_host.cpp).
@@ -37,7 +37,7 @@ jobs:
       - name: Test
         env:
           XBOXONE_REQUIRE_SYMLINKS: '1'
-        run: ctest --test-dir build -C Release --output-on-failure
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} tools/bootstrap_cmake.py ctest --test-dir build -C Release --output-on-failure --no-tests=error
 
   appmodel-disposable:
     # Opt-in only: registers an owned fixture package on an ephemeral GitHub VM, never on a user host.

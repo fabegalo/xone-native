@@ -13,6 +13,9 @@ $root = Split-Path $PSScriptRoot -Parent
 # Combine first so this resolves on Windows PowerShell 5.1 too (its GetFullPath
 # has no two-argument base overload); Combine keeps an already-absolute path.
 $build = [IO.Path]::GetFullPath([IO.Path]::Combine($PWD.Path, $BuildDirectory))
+$cmakeBin = & python "$PSScriptRoot/bootstrap_cmake.py"
+if ($LASTEXITCODE -or !$cmakeBin) { throw 'CMake bootstrap failed' }
+$cmake = Join-Path $cmakeBin 'cmake.exe'
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (!$vs) { throw 'Visual Studio C++ build tools and the Windows SDK are required on the build host.' }
@@ -39,7 +42,7 @@ if (!$LlvmRoot) {
             )
             Push-Location $stage
             try {
-                cmake -E tar xf $archive -- @components
+                & $cmake -E tar xf $archive -- @components
                 if ($LASTEXITCODE) { throw 'LLVM extraction failed' }
             } finally {
                 Pop-Location
@@ -54,10 +57,17 @@ if (!$LlvmRoot) {
 }
 $compiler = (Resolve-Path -LiteralPath "$LlvmRoot/bin/clang-cl.exe").Path
 $settings = @('-G','Ninja','-DCMAKE_BUILD_TYPE=Release',"-DCMAKE_CXX_COMPILER:FILEPATH=$compiler")
+# The selected C++ installation may not include Ninja. Use another VS
+# installation's Ninja when the developer shell does not provide it.
+if (!(Get-Command ninja.exe -ErrorAction SilentlyContinue)) {
+    $ninja = & $vswhere -all -products '*' -find 'Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe' | Select-Object -First 1
+    if (!$ninja) { throw 'Ninja is required on the build host.' }
+    $settings += "-DCMAKE_MAKE_PROGRAM:FILEPATH=$ninja"
+}
 if ($Version) { $settings += "-DNATIVE_VERSION=$Version" }
-cmake -S $root -B $build @settings
+& $cmake -S $root -B $build @settings
 if ($LASTEXITCODE) { throw 'Windows configuration failed' }
 $buildArgs = @('--build',$build,'--parallel',$Parallel)
 if ($Targets) { $buildArgs += '--target'; $buildArgs += $Targets }
-cmake @buildArgs
+& $cmake @buildArgs
 if ($LASTEXITCODE) { throw 'Windows build failed' }
